@@ -12,6 +12,7 @@ import {
   resetSecondaryRateLimit,
 } from "../lib/secondary-rate-limit";
 import { fetchGitHubStatus, isGitHubApiOutage, getGitHubStatus } from "./github-status";
+import { checkForUpdate } from "../lib/version";
 import { config } from "../stores/config";
 import { user, onAuthCleared, identityEpoch, clearAuthOutageSuspension } from "../stores/auth";
 import { isUnauthorizedError } from "../lib/http-errors";
@@ -646,6 +647,7 @@ export function createPollCoordinator(
     if (!probedStatusThisTick) {
       void fetchGitHubStatus();
     }
+    void checkForUpdate();
 
     // Snapshot sources of notifications from previous cycle (for reconciliation)
     const previousSources = new Set(
