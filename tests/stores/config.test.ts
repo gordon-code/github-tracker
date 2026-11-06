@@ -64,6 +64,7 @@ describe("ConfigSchema", () => {
     expect(result.authMethod).toBe("oauth");
     expect(result.patExpiresAt).toBeNull();
     expect(result.enableActions).toBe(true);
+    expect(result.lastSeenVersion).toBeNull();
     expect(result.dependencies.excludedOrgs).toEqual([]);
     expect(result.dependencies.excludedRepos).toEqual([]);
   });
@@ -172,6 +173,34 @@ describe("ConfigSchema", () => {
       expect(ConfigSchema.safeParse({ patExpiresAt: "2026-04-31" }).success).toBe(false);
       expect(ConfigSchema.safeParse({ patExpiresAt: "2026/11/25" }).success).toBe(false);
       expect(ConfigSchema.safeParse({ patExpiresAt: "" }).success).toBe(false);
+    });
+  });
+
+  describe("lastSeenVersion", () => {
+    it("defaults to null and accepts valid version strings or null", () => {
+      expect(ConfigSchema.parse({}).lastSeenVersion).toBeNull();
+      expect(ConfigSchema.parse({ lastSeenVersion: null }).lastSeenVersion).toBeNull();
+      expect(ConfigSchema.parse({ lastSeenVersion: "0.1.0" }).lastSeenVersion).toBe("0.1.0");
+    });
+
+    it("rejects strings exceeding 32 characters", () => {
+      expect(() => ConfigSchema.parse({ lastSeenVersion: "v".repeat(33) })).toThrow(
+        /lastSeenVersion|Too big|<=32/i,
+      );
+    });
+
+    it("persists through loadConfig and updateConfig round-trip", () => {
+      const stored = ConfigSchema.parse({ lastSeenVersion: "0.1.1" });
+      localStorageMock.setItem(STORAGE_KEY, JSON.stringify(stored));
+      expect(loadConfig().lastSeenVersion).toBe("0.1.1");
+
+      createRoot((dispose) => {
+        resetConfig();
+        expect(config.lastSeenVersion).toBeNull();
+        updateConfig({ lastSeenVersion: "0.2.0" });
+        expect(config.lastSeenVersion).toBe("0.2.0");
+        dispose();
+      });
     });
   });
 });
