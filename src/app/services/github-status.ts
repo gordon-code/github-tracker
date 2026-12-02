@@ -1,6 +1,5 @@
 import { createSignal } from "solid-js";
 import * as z from "zod/mini";
-import { cachedFetch } from "../stores/cache";
 import { dismissNotificationBySource, pushNotification } from "../lib/errors";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -183,10 +182,9 @@ function notifyTransitions(summary: GitHubStatusSummary): void {
   _previousIncidents = currentIncidents;
 }
 
-// ── fetchGitHubStatus — network call via cachedFetch, signal ────────────────
+// ── fetchGitHubStatus — CORS-simple network fetch, signal ───────────────────
 
 const STATUS_API_URL = "https://www.githubstatus.com/api/v2/summary.json";
-const CACHE_KEY = "github-status:summary";
 
 const [_githubStatus, _setGitHubStatus] = createSignal<GitHubStatusSummary | null>(null);
 export function getGitHubStatus(): GitHubStatusSummary | null {
@@ -199,6 +197,7 @@ export function isGitHubApiOutage(): boolean {
 }
 
 let _inFlightFetch: Promise<void> | null = null;
+let _lastEtag: string | null = null;
 
 // Consecutive-failure gate for the catch block below (CR-002) — see comment there.
 const CONSECUTIVE_FAILURE_THRESHOLD = 3;
@@ -209,25 +208,30 @@ export function fetchGitHubStatus(): Promise<void> {
   let inFlight: Promise<void> | null = null;
   inFlight = (async () => {
     try {
-      const { data, fromCache } = await cachedFetch(CACHE_KEY, async (headers) => {
-        const reqHeaders: Record<string, string> = {};
-        if (headers.etag) reqHeaders["If-None-Match"] = headers.etag;
-        const res = await fetch(STATUS_API_URL, {
-          headers: reqHeaders,
-          credentials: "omit",
-          cache: "no-store",
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (res.status === 304) {
-          return { data: null, etag: headers.etag, lastModified: headers.lastModified, status: 304 };
-        }
-        const json = await res.json();
-        return { data: json, etag: res.headers.get("ETag"), lastModified: res.headers.get("Last-Modified"), status: res.status };
+      // Plain GET with no custom headers keeps this a CORS simple request (no
+      // OPTIONS preflight). Atlassian Statuspage / CloudFront caches preflight
+      // responses for 1h without `Vary: Access-Control-Request-Headers`, so
+      // sending `If-None-Match` fails whenever another client primes the PoP's
+      // preflight cache with a different header set. Instead, compare the
+      // exposed `ETag` response header in memory to avoid redundant signal
+      // updates on unchanged 200 responses.
+      const res = await fetch(STATUS_API_URL, {
+        credentials: "omit",
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
       });
+      if (!res.ok) {
+        void res.body?.cancel();
+        throw new Error(`HTTP ${res.status}`);
+      }
 
-      if (fromCache && _githubStatus() !== null && _consecutiveFailures === 0) {
+      const etag = res.headers.get("ETag");
+      if (etag !== null && etag === _lastEtag && _githubStatus() !== null && _consecutiveFailures === 0) {
+        void res.body?.cancel();
         return;
       }
+
+      const data: unknown = await res.json();
 
       // Validate the raw shape before parsing — catches API drift (e.g. a field
       // renamed/removed upstream) as a distinct, loud log message instead of an
@@ -243,6 +247,7 @@ export function fetchGitHubStatus(): Promise<void> {
       const summary = parseSummary(validated.data);
       notifyTransitions(summary);
       _setGitHubStatus(summary);
+      _lastEtag = etag;
       _consecutiveFailures = 0;
     } catch (err) {
       console.warn("[github-status] fetch failed:", err instanceof Error ? err.message : String(err));
@@ -285,5 +290,6 @@ export function resetGitHubStatusState(): void {
   _previousIncidents = new Map();
   _setGitHubStatus(null);
   _inFlightFetch = null;
+  _lastEtag = null;
   _consecutiveFailures = 0;
 }
