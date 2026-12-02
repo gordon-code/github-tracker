@@ -144,6 +144,28 @@ const SEARCH_REPO_BATCH_SIZE = 50;
 // retryable gateway/network error (e.g., CORS-masked 502/504 GraphQL timeout).
 export const MIN_SEARCH_REPO_SPLIT_SIZE = 10;
 
+// Max in-flight single-alias fallback queries. Recursive repo splitting across
+// every chunk, alias, and tracked user would otherwise fan out unbounded.
+export const MAX_FALLBACK_SEARCH_CONCURRENCY = 10;
+
+let _fallbackSlotsInUse = 0;
+const _fallbackSlotWaiters: Array<() => void> = [];
+
+async function withFallbackSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (_fallbackSlotsInUse >= MAX_FALLBACK_SEARCH_CONCURRENCY) {
+    await new Promise<void>((resolve) => { _fallbackSlotWaiters.push(resolve); });
+  } else {
+    _fallbackSlotsInUse++;
+  }
+  try {
+    return await task();
+  } finally {
+    const next = _fallbackSlotWaiters.shift();
+    if (next) next(); // hand the slot straight to the next waiter
+    else _fallbackSlotsInUse--;
+  }
+}
+
 // Max fork PRs per GraphQL batch for the statusCheckRollup fallback query.
 // Each alias looks up a single commit in the fork repo. Kept conservatively small
 // to avoid hitting query complexity limits when many fork PRs need fallback.
@@ -173,6 +195,48 @@ function extractRejectionError(reason: unknown): { statusCode: number | null; me
       : null;
   const message = reason instanceof Error ? reason.message : String(reason);
   return { statusCode, message };
+}
+
+function extractGraphqlResponseErrors(err: unknown): Array<{ type?: unknown; message?: unknown }> | null {
+  if (!err || typeof err !== "object") return null;
+  const rec = err as Record<string, unknown>;
+  if (Array.isArray(rec["errors"])) return rec["errors"] as Array<{ type?: unknown; message?: unknown }>;
+  const data = rec["data"];
+  if (data && typeof data === "object" && Array.isArray((data as Record<string, unknown>)["errors"])) {
+    return (data as Record<string, unknown>)["errors"] as Array<{ type?: unknown; message?: unknown }>;
+  }
+  const response = rec["response"];
+  if (response && typeof response === "object") {
+    const respData = (response as Record<string, unknown>)["data"];
+    if (respData && typeof respData === "object" && Array.isArray((respData as Record<string, unknown>)["errors"])) {
+      return (respData as Record<string, unknown>)["errors"] as Array<{ type?: unknown; message?: unknown }>;
+    }
+  }
+  return null;
+}
+
+/**
+ * Determines whether a failed GraphQL search call should trigger single-alias
+ * fallback / repo-chunk splitting. Excludes HTTP 4xx and deterministic HTTP-200
+ * GraphQL errors (RATE_LIMITED from @octokit/plugin-throttling, FORBIDDEN,
+ * INSUFFICIENT_SCOPES, schema errors) while allowing 5xx, CORS-masked network
+ * errors (`TypeError: Failed to fetch`), and transient GraphQL timeout errors.
+ */
+function isRetryableSearchError(err: unknown, statusCode: number | null): boolean {
+  if (statusCode !== null) return statusCode >= 500;
+  const gqlErrors = extractGraphqlResponseErrors(err);
+  if (gqlErrors) {
+    return (
+      gqlErrors.length > 0 &&
+      gqlErrors.every((e) => {
+        const type = typeof e?.type === "string" ? e.type : "";
+        const msg = typeof e?.message === "string" ? e.message : "";
+        return type === "INTERNAL" || type === "SERVICE_UNAVAILABLE" || /timed?\s*out/i.test(msg);
+      })
+    );
+  }
+  if (err instanceof Error && err.name === "GraphqlResponseError") return false;
+  return true;
 }
 
 
@@ -662,16 +726,18 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
   cap: number,
   source: ApiCallSource,
   startCursor?: string | null,
+  retries?: number,
 ): Promise<{ capReached: boolean }> {
   let cursor: string | null = startCursor ?? null;
   let capReached = false;
+  const request = retries === undefined ? { apiSource: source } : { apiSource: source, retries };
 
   while (true) {
     try {
       let response: TResponse;
       let isPartial = false;
       try {
-        response = await octokit.graphql<TResponse>(query, { q: queryString, cursor, request: { apiSource: source } });
+        response = await octokit.graphql<TResponse>(query, { q: queryString, cursor, request });
       } catch (err) {
         if (isUnauthorizedError(err)) throw err;
         const partial = extractSearchPartialData<TResponse>(err);
@@ -686,7 +752,7 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
             repo: batchLabel,
             statusCode,
             message,
-            retryable: statusCode === null || statusCode >= 500,
+            retryable: isRetryableSearchError(err, statusCode),
           });
           break;
         }
@@ -1029,20 +1095,59 @@ async function executeLightCombinedQuery(
   }
 }
 
+/**
+ * Outage-suppression state shared by every search over the same repo set.
+ * Only one chunk at a time (the gate holder) evaluates the fallback while nothing
+ * has resolved yet; the rest wait on `gate`, then either proceed (something
+ * resolved) or skip their own fan-out (`outage` confirmed).
+ */
 interface SearchSplitState {
   anyResolved: boolean;
-  probeAttempted: boolean;
-  probePromise: Promise<unknown> | null;
+  failedLeafSlices: number;
+  outage: { statusCode: number | null; message: string } | null;
+  unauthorizedError: unknown;
+  gate: Promise<void> | null;
+}
+
+function createSplitState(): SearchSplitState {
+  return { anyResolved: false, failedLeafSlices: 0, outage: null, unauthorizedError: null, gate: null };
+}
+
+function recordUnauthorized(splitState: SearchSplitState, err: unknown): void {
+  if (!splitState.unauthorizedError) splitState.unauthorizedError = err;
+}
+
+type BatchErrorReporter = (statusCode: number | null, message: string, retryable: boolean) => void;
+
+/**
+ * Records at most one error per batch. A later error with a concrete status code
+ * replaces an earlier status-less one (e.g. a partial-data error) so a real
+ * 502/403 from a sibling query is not masked.
+ */
+function createBatchErrorReporter(errors: ApiError[], batchLabel: string): BatchErrorReporter {
+  let recorded: ApiError | null = null;
+  return (statusCode, message, retryable) => {
+    if (recorded) {
+      if (recorded.statusCode === null && statusCode !== null) {
+        recorded.statusCode = statusCode;
+        recorded.message = message;
+        recorded.retryable = retryable;
+      }
+      return;
+    }
+    recorded = { repo: batchLabel, statusCode, message, retryable };
+    errors.push(recorded);
+  };
 }
 
 interface FallbackBatchContext {
   octokit: GitHubOctokit;
   batchLabel: string;
-  errors: ApiError[];
   cap: number;
   source: ApiCallSource;
   splitState: SearchSplitState;
-  reportBatchError: (statusCode: number | null, message: string, retryable: boolean) => void;
+  hasMultipleChunks: boolean;
+  reportBatchError: BatchErrorReporter;
 }
 
 type FallbackSearchAlias =
@@ -1065,13 +1170,13 @@ type SingleSearchOutcome =
 
 function settleAndReport(
   settled: PromiseSettledResult<unknown>[],
-  reportBatchError: (statusCode: number | null, message: string, retryable: boolean) => void,
+  reportBatchError: BatchErrorReporter,
 ): void {
   rethrowIfUnauthorized(settled);
   for (const outcome of settled) {
     if (outcome.status === "rejected") {
       const { statusCode, message } = extractRejectionError(outcome.reason);
-      reportBatchError(statusCode, message, statusCode === null || statusCode >= 500);
+      reportBatchError(statusCode, message, isRetryableSearchError(outcome.reason, statusCode));
     }
   }
 }
@@ -1081,6 +1186,7 @@ async function runSearchAlias(
   alias: FallbackSearchAlias,
   repos: RepoRef[],
 ): Promise<SingleSearchOutcome> {
+  if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   if (repos.length === 0 || alias.currentCount() >= ctx.cap) {
     return { ok: true };
   }
@@ -1096,13 +1202,17 @@ async function runSearchAlias(
   const executeSingle = async <TNode>(
     processNode: (node: TNode) => boolean,
   ): Promise<SingleSearchOutcome> => {
+    if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
     type SinglePageResponse = { search: SearchPageResult<TNode>; rateLimit?: GraphQLRateLimit };
     let response: SinglePageResponse;
     let isPartial = false;
     try {
       response = await ctx.octokit.graphql<SinglePageResponse>(query, { q, cursor: null, request });
     } catch (err) {
-      if (isUnauthorizedError(err)) throw err;
+      if (isUnauthorizedError(err)) {
+        recordUnauthorized(ctx.splitState, err);
+        throw err;
+      }
       const partial = extractSearchPartialData<SinglePageResponse>(err);
       if (partial && Array.isArray(partial.search?.nodes)) {
         response = partial;
@@ -1110,7 +1220,7 @@ async function runSearchAlias(
         ctx.reportBatchError(null, extractRejectionError(err).message, true);
       } else {
         const { statusCode, message } = extractRejectionError(err);
-        return { ok: false, statusCode, message, retryable: statusCode === null || statusCode >= 500 };
+        return { ok: false, statusCode, message, retryable: isRetryableSearchError(err, statusCode) };
       }
     }
 
@@ -1129,22 +1239,44 @@ async function runSearchAlias(
       }
       const pageInfo = response.search.pageInfo;
       if (!isPartial && pageInfo?.hasNextPage && pageInfo.endCursor && alias.currentCount() < ctx.cap) {
+        // Follow-up page failures go through the batch reporter (one error per batch)
+        // instead of being pushed straight into the shared errors array.
+        const pageErrors: ApiError[] = [];
         await paginateGraphQLSearch<SinglePageResponse, TNode>(
-          ctx.octokit, query, q, ctx.batchLabel, ctx.errors,
-          processNode, alias.currentCount, ctx.cap, ctx.source, pageInfo.endCursor,
+          ctx.octokit, query, q, ctx.batchLabel, pageErrors,
+          processNode, alias.currentCount, ctx.cap, ctx.source, pageInfo.endCursor, 0,
         );
+        for (const e of pageErrors) ctx.reportBatchError(e.statusCode, e.message, e.retryable);
       }
       return { ok: true };
     } catch (err) {
-      if (isUnauthorizedError(err)) throw err;
+      if (isUnauthorizedError(err)) {
+        recordUnauthorized(ctx.splitState, err);
+        throw err;
+      }
       const { statusCode, message } = extractRejectionError(err);
-      return { ok: false, statusCode, message, retryable: statusCode === null || statusCode >= 500 };
+      return { ok: false, statusCode, message, retryable: isRetryableSearchError(err, statusCode) };
     }
   };
 
-  return alias.kind === "issue"
-    ? executeSingle(alias.processNode)
-    : executeSingle(alias.processNode);
+  return withFallbackSlot(() =>
+    alias.kind === "issue" ? executeSingle(alias.processNode) : executeSingle(alias.processNode),
+  );
+}
+
+/** Splits `repos` in half and searches each half (recursively splitting on retryable failure). */
+async function splitRepoSearch(
+  ctx: FallbackBatchContext,
+  alias: FallbackSearchAlias,
+  repos: RepoRef[],
+): Promise<void> {
+  if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
+  const mid = Math.floor(repos.length / 2);
+  const settled = await Promise.allSettled([
+    runSingleSearchWithRepoSplit(ctx, alias, repos.slice(0, mid)),
+    runSingleSearchWithRepoSplit(ctx, alias, repos.slice(mid)),
+  ]);
+  settleAndReport(settled, ctx.reportBatchError);
 }
 
 async function runSingleSearchWithRepoSplit(
@@ -1152,21 +1284,121 @@ async function runSingleSearchWithRepoSplit(
   alias: FallbackSearchAlias,
   repos: RepoRef[],
 ): Promise<void> {
+  if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   const splittable = repos.length > MIN_SEARCH_REPO_SPLIT_SIZE;
   const result = await runSearchAlias(ctx, alias, repos);
   if (result.ok) return;
 
+  if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   if (result.retryable && splittable && ctx.splitState.anyResolved) {
-    const mid = Math.floor(repos.length / 2);
-    const subSettled = await Promise.allSettled([
-      runSingleSearchWithRepoSplit(ctx, alias, repos.slice(0, mid)),
-      runSingleSearchWithRepoSplit(ctx, alias, repos.slice(mid)),
-    ]);
-    settleAndReport(subSettled, ctx.reportBatchError);
+    await splitRepoSearch(ctx, alias, repos);
     return;
   }
 
   ctx.reportBatchError(result.statusCode, result.message, result.retryable);
+}
+
+/**
+ * Runs every alias independently over `chunk`, then binary-splits any alias that
+ * still fails retryably. While nothing has resolved yet, requires two disjoint
+ * failing leaf slices (e.g., head and tail, or a trailing leaf chunk plus the next
+ * chunk's head) before concluding a broad outage — unless this is the sole
+ * non-splittable chunk. Returns true when outage criteria are met.
+ */
+async function searchChunkWithFallback(
+  ctx: FallbackBatchContext,
+  aliases: FallbackSearchAlias[],
+  chunk: RepoRef[],
+  releaseGateIfResolved: () => void,
+): Promise<boolean> {
+  const { splitState, reportBatchError } = ctx;
+  const splittable = chunk.length > MIN_SEARCH_REPO_SPLIT_SIZE;
+  const initialSettled = await Promise.allSettled(
+    aliases.map((alias) => runSearchAlias(ctx, alias, chunk)),
+  );
+  rethrowIfUnauthorized(initialSettled);
+  if (splitState.anyResolved) releaseGateIfResolved();
+
+  const retryableFailed: FallbackSearchAlias[] = [];
+  let sawRetryableFailure = false;
+  let sawNonRetryable = false;
+
+  for (let i = 0; i < initialSettled.length; i++) {
+    const outcome = initialSettled[i];
+    if (outcome.status === "rejected") {
+      const { statusCode, message } = extractRejectionError(outcome.reason);
+      const retryable = isRetryableSearchError(outcome.reason, statusCode);
+      if (retryable) sawRetryableFailure = true;
+      else sawNonRetryable = true;
+      reportBatchError(statusCode, message, retryable);
+      continue;
+    }
+    const res = outcome.value;
+    if (res.ok) continue;
+    if (res.retryable) sawRetryableFailure = true;
+    if (res.retryable && splittable) {
+      retryableFailed.push(aliases[i]);
+    } else {
+      if (!res.retryable) sawNonRetryable = true;
+      reportBatchError(res.statusCode, res.message, res.retryable);
+    }
+  }
+
+  if (retryableFailed.length === 0) {
+    if (!splittable && !splitState.anyResolved && sawRetryableFailure && !sawNonRetryable) {
+      splitState.failedLeafSlices++;
+      return splitState.failedLeafSlices >= 2 || !ctx.hasMultipleChunks;
+    }
+    return false;
+  }
+
+  const [firstFailed, ...otherFailed] = retryableFailed;
+  let toSplit = retryableFailed;
+  let firstTask: Promise<void> | null = null;
+
+  if (!splitState.anyResolved) {
+    const head = chunk.slice(0, MIN_SEARCH_REPO_SPLIT_SIZE);
+    const rest = chunk.slice(MIN_SEARCH_REPO_SPLIT_SIZE);
+    const tail = rest.slice(-MIN_SEARCH_REPO_SPLIT_SIZE);
+    const middle = rest.slice(0, rest.length - tail.length);
+
+    const headRes = await runSearchAlias(ctx, firstFailed, head);
+    let tailRes: SingleSearchOutcome | null = null;
+    if (!headRes.ok && headRes.retryable && !splitState.anyResolved) {
+      splitState.failedLeafSlices++;
+      if (splitState.failedLeafSlices < 2) {
+        tailRes = await runSearchAlias(ctx, firstFailed, tail);
+        if (!tailRes.ok && tailRes.retryable && !splitState.anyResolved) {
+          splitState.failedLeafSlices++;
+        }
+      }
+    }
+    if (!headRes.ok) reportBatchError(headRes.statusCode, headRes.message, headRes.retryable);
+    if (tailRes && !tailRes.ok) reportBatchError(tailRes.statusCode, tailRes.message, tailRes.retryable);
+
+    if (!splitState.anyResolved && !headRes.ok) {
+      const probesRetryable = [headRes, tailRes].every((r) => r === null || r.ok || r.retryable);
+      return !sawNonRetryable && probesRetryable && splitState.failedLeafSlices >= 2;
+    }
+
+    if (splitState.anyResolved) releaseGateIfResolved();
+
+    // Slices already searched are done; whatever is left of the chunk still needs this alias.
+    const pending = tailRes ? middle : rest;
+    if (pending.length > MIN_SEARCH_REPO_SPLIT_SIZE) {
+      firstTask = splitRepoSearch(ctx, firstFailed, pending);
+    } else if (pending.length > 0) {
+      firstTask = runSingleSearchWithRepoSplit(ctx, firstFailed, pending);
+    }
+    toSplit = otherFailed;
+  }
+
+  const tasks: Promise<void>[] = toSplit.map((alias) => splitRepoSearch(ctx, alias, chunk));
+  if (firstTask) tasks.unshift(firstTask);
+  if (tasks.length > 0) {
+    settleAndReport(await Promise.allSettled(tasks), reportBatchError);
+  }
+  return false;
 }
 
 /**
@@ -1175,10 +1407,13 @@ async function runSingleSearchWithRepoSplit(
  * Runs each search alias independently first (cutting per-request work by 2-3x),
  * and recursively binary-splits `chunk` down to MIN_SEARCH_REPO_SPLIT_SIZE for
  * any alias that still times out. All fallback and split calls pass `retries: 0`
- * because the combined query already served as the first attempt. During a broad
- * outage (no query resolved yet), at most one leaf probe is attempted before
- * suppressing further fallback fan-out across concurrent chunks and tracked-user
- * searches over the same repo set.
+ * because the combined query already served as the first attempt, and at most
+ * MAX_FALLBACK_SEARCH_CONCURRENCY of them are in flight at once.
+ *
+ * While nothing has resolved, one chunk at a time holds the gate and evaluates
+ * the fallback; concurrent chunks and tracked-user searches over the same repo
+ * set wait for it. If it concludes an outage, the rest report the combined error
+ * without fanning out.
  */
 async function runFallbackSearches(
   ctx: FallbackBatchContext,
@@ -1188,114 +1423,43 @@ async function runFallbackSearches(
 ): Promise<void> {
   const { splitState, reportBatchError } = ctx;
 
-  if (!splitState.anyResolved && splitState.probePromise) {
-    try {
-      await splitState.probePromise;
-    } catch (err) {
-      if (isUnauthorizedError(err)) throw err;
-    }
+  // Wait while another chunk evaluates the fallback. The loop exit, the checks
+  // below, and claiming the gate must stay free of awaits so two chunks can never
+  // both claim it.
+  while (!splitState.anyResolved && !splitState.outage && !splitState.unauthorizedError && splitState.gate) {
+    await splitState.gate;
   }
-  if (!splitState.anyResolved && splitState.probeAttempted) {
+  if (splitState.unauthorizedError) throw splitState.unauthorizedError;
+  if (!splitState.anyResolved && splitState.outage) {
     reportBatchError(combinedError.statusCode, combinedError.message, true);
     return;
   }
 
-  const splittable = chunk.length > MIN_SEARCH_REPO_SPLIT_SIZE;
-  const initialSettled = await Promise.allSettled(
-    aliases.map((alias) => runSearchAlias(ctx, alias, chunk)),
-  );
-  rethrowIfUnauthorized(initialSettled);
-
-  const retryableFailed: Array<{
-    alias: FallbackSearchAlias;
-    statusCode: number | null;
-    message: string;
-  }> = [];
-  let leafRetryableFailures = 0;
-
-  for (let i = 0; i < initialSettled.length; i++) {
-    const outcome = initialSettled[i];
-    if (outcome.status === "rejected") {
-      const { statusCode, message } = extractRejectionError(outcome.reason);
-      reportBatchError(statusCode, message, statusCode === null || statusCode >= 500);
-      continue;
-    }
-    const res = outcome.value;
-    if (res.ok) continue;
-    if (res.retryable && splittable) {
-      retryableFailed.push({ alias: aliases[i], statusCode: res.statusCode, message: res.message });
-    } else {
-      if (res.retryable) leafRetryableFailures++;
-      reportBatchError(res.statusCode, res.message, res.retryable);
-    }
-  }
-
-  // If a non-splittable (leaf-sized) chunk failed every alias with retryable errors
-  // and nothing has resolved yet, mark the probe as attempted so subsequent tracked-user
-  // searches on the same repo set don't fan out into the same outage.
-  if (!splittable && !splitState.anyResolved && leafRetryableFailures === aliases.length) {
-    splitState.probeAttempted = true;
-  }
-
-  if (retryableFailed.length === 0) return;
-
-  const splitRepos = async (alias: FallbackSearchAlias, targetRepos: RepoRef[]): Promise<void> => {
-    const mid = Math.floor(targetRepos.length / 2);
-    const subSettled = await Promise.allSettled([
-      runSingleSearchWithRepoSplit(ctx, alias, targetRepos.slice(0, mid)),
-      runSingleSearchWithRepoSplit(ctx, alias, targetRepos.slice(mid)),
-    ]);
-    settleAndReport(subSettled, reportBatchError);
+  const holdsGate = !splitState.anyResolved;
+  let gateReleased = false;
+  let resolveGate: () => void = () => {};
+  const releaseGate = (): void => {
+    if (!holdsGate || gateReleased) return;
+    gateReleased = true;
+    splitState.gate = null;
+    resolveGate();
   };
-
-  let remaining = retryableFailed;
-  let firstRestTask: Promise<void> | null = null;
-  if (!splitState.anyResolved && splitState.probePromise) {
-    try {
-      await splitState.probePromise;
-    } catch (err) {
-      if (isUnauthorizedError(err)) throw err;
-    }
+  if (holdsGate) {
+    splitState.gate = new Promise<void>((resolve) => { resolveGate = resolve; });
   }
-  if (!splitState.anyResolved) {
-    if (splitState.probeAttempted) {
-      reportBatchError(retryableFailed[0].statusCode, retryableFailed[0].message, true);
-      return;
+  try {
+    const outageEvidence = await searchChunkWithFallback(ctx, aliases, chunk, releaseGate);
+    if (holdsGate && outageEvidence && !splitState.anyResolved) {
+      splitState.outage = combinedError;
     }
-    // Probe a leaf-sized slice of one failing alias first: a broad outage stops
-    // after 1 extra call instead of fanning out, while a genuine chunk-size
-    // timeout resolves the leaf, flips `anyResolved`, and unlocks splitting for
-    // the remaining repos and concurrent chunks.
-    splitState.probeAttempted = true;
-    const firstFailed = retryableFailed[0];
-    const leafProbe = runSearchAlias(ctx, firstFailed.alias, chunk.slice(0, MIN_SEARCH_REPO_SPLIT_SIZE));
-    splitState.probePromise = leafProbe;
-    let probeRes: SingleSearchOutcome;
-    try {
-      probeRes = await leafProbe;
-    } finally {
-      if (splitState.probePromise === leafProbe) splitState.probePromise = null;
+  } catch (err) {
+    if (isUnauthorizedError(err)) {
+      recordUnauthorized(splitState, err);
     }
-    if (!probeRes.ok) {
-      reportBatchError(probeRes.statusCode, probeRes.message, probeRes.retryable);
-      if (!splitState.anyResolved) return;
-    }
-    if (probeRes.ok || probeRes.retryable) {
-      const rest = chunk.slice(MIN_SEARCH_REPO_SPLIT_SIZE);
-      if (rest.length > MIN_SEARCH_REPO_SPLIT_SIZE) {
-        firstRestTask = splitRepos(firstFailed.alias, rest);
-      } else if (rest.length > 0) {
-        firstRestTask = runSingleSearchWithRepoSplit(ctx, firstFailed.alias, rest);
-      }
-    }
-    remaining = retryableFailed.slice(1);
+    throw err;
+  } finally {
+    releaseGate();
   }
-
-  const tasks: Promise<void>[] = remaining.map((f) => splitRepos(f.alias, chunk));
-  if (firstRestTask) tasks.unshift(firstRestTask);
-  if (tasks.length === 0) return;
-  const splitSettled = await Promise.allSettled(tasks);
-  settleAndReport(splitSettled, reportBatchError);
 }
 
 /** Cap-check, notify, and assemble a LightSearchResult from working collections. */
@@ -1343,13 +1507,30 @@ async function graphqlLightCombinedSearch(
     };
   }
 
+  if (repos.length === 0) return { issues: [], pullRequests: [], errors: [] };
+  if (sharedSplitState?.unauthorizedError) throw sharedSplitState.unauthorizedError;
+
+  // An earlier search over this repo set already confirmed an outage: skip the
+  // combined queries entirely instead of sending every chunk into it again.
+  // Use the `light-batch-1/N` label format so poll.ts recognizes it as a search
+  // error and auto-dismisses the notification on recovery.
+  if (sharedSplitState && !sharedSplitState.anyResolved && sharedSplitState.outage) {
+    const { statusCode, message } = sharedSplitState.outage;
+    const batchCount = Math.ceil(repos.length / SEARCH_REPO_BATCH_SIZE);
+    return {
+      issues: [],
+      pullRequests: [],
+      errors: [{ repo: `light-batch-1/${batchCount}`, statusCode, message, retryable: true }],
+    };
+  }
+
   const chunks = chunkArray(repos, SEARCH_REPO_BATCH_SIZE);
   const issueSeen = new Set<number>();
   const issues: Issue[] = [];
   const prMap = new Map<number, PullRequest>();
   const nodeIdMap = new Map<number, string>();
   const errors: ApiError[] = [];
-  const splitState: SearchSplitState = sharedSplitState ?? { anyResolved: false, probeAttempted: false, probePromise: null };
+  const splitState = sharedSplitState ?? createSplitState();
 
   const settled = await Promise.allSettled(chunks.map(async (chunk, chunkIdx) => {
     const repoQualifiers = buildRepoQualifiers(chunk);
@@ -1359,12 +1540,7 @@ async function graphqlLightCombinedSearch(
     const prInvQ = `is:pr is:open archived:false involves:${userLogin} ${repoQualifiers}`;
     const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
     const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
-    let batchErrorPushed = false;
-    const reportBatchError = (statusCode: number | null, message: string, retryable: boolean): void => {
-      if (batchErrorPushed) return;
-      batchErrorPushed = true;
-      errors.push({ repo: batchLabel, statusCode, message, retryable });
-    };
+    const reportBatchError = createBatchErrorReporter(errors, batchLabel);
 
     try {
       await executeLightCombinedQuery(
@@ -1373,9 +1549,12 @@ async function graphqlLightCombinedSearch(
       );
       splitState.anyResolved = true;
     } catch (err) {
-      if (isUnauthorizedError(err)) throw err;
+      if (isUnauthorizedError(err)) {
+        recordUnauthorized(splitState, err);
+        throw err;
+      }
       const { statusCode, message } = extractRejectionError(err);
-      const retryable = statusCode === null || statusCode >= 500;
+      const retryable = isRetryableSearchError(err, statusCode);
       if (!retryable) {
         reportBatchError(statusCode, message, false);
         return;
@@ -1383,7 +1562,7 @@ async function graphqlLightCombinedSearch(
 
       try {
         await runFallbackSearches(
-          { octokit, batchLabel, errors, cap: SEARCH_RESULT_CAP, source, splitState, reportBatchError },
+          { octokit, batchLabel, cap: SEARCH_RESULT_CAP, source, splitState, hasMultipleChunks: chunks.length > 1, reportBatchError },
           [
             {
               kind: "issue",
@@ -1408,9 +1587,12 @@ async function graphqlLightCombinedSearch(
           { statusCode, message },
         );
       } catch (fallbackErr) {
-        if (isUnauthorizedError(fallbackErr)) throw fallbackErr;
+        if (isUnauthorizedError(fallbackErr)) {
+          recordUnauthorized(splitState, fallbackErr);
+          throw fallbackErr;
+        }
         const fallbackInfo = extractRejectionError(fallbackErr);
-        reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, fallbackInfo.statusCode === null || fallbackInfo.statusCode >= 500);
+        reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
       }
     }
   }));
@@ -1442,19 +1624,14 @@ async function graphqlUnfilteredSearch(
   const prMap = new Map<number, PullRequest>();
   const nodeIdMap = new Map<number, string>();
   const errors: ApiError[] = [];
-  const splitState: SearchSplitState = { anyResolved: false, probeAttempted: false, probePromise: null };
+  const splitState = createSplitState();
 
   const settled = await Promise.allSettled(chunks.map(async (chunk, chunkIdx) => {
     const repoQualifiers = buildRepoQualifiers(chunk);
     const issueQ = `is:issue is:open archived:false ${repoQualifiers}`;
     const prQ = `is:pr is:open archived:false ${repoQualifiers}`;
     const batchLabel = `unfiltered-batch-${chunkIdx + 1}/${chunks.length}`;
-    let batchErrorPushed = false;
-    const reportBatchError = (statusCode: number | null, message: string, retryable: boolean): void => {
-      if (batchErrorPushed) return;
-      batchErrorPushed = true;
-      errors.push({ repo: batchLabel, statusCode, message, retryable });
-    };
+    const reportBatchError = createBatchErrorReporter(errors, batchLabel);
 
     try {
       let response: UnfilteredSearchResponse;
@@ -1465,7 +1642,10 @@ async function graphqlUnfilteredSearch(
           request: { apiSource: "unfilteredSearch", retries: 0 },
         });
       } catch (err) {
-        if (isUnauthorizedError(err)) throw err;
+        if (isUnauthorizedError(err)) {
+          recordUnauthorized(splitState, err);
+          throw err;
+        }
         const partial = extractPartialGraphqlData<UnfilteredSearchResponse>(err);
         if (partial && (partial.issues || partial.prs)) {
           response = {
@@ -1478,13 +1658,13 @@ async function graphqlUnfilteredSearch(
           reportBatchError(null, message, true);
         } else {
           const { statusCode, message } = extractRejectionError(err);
-          const retryable = statusCode === null || statusCode >= 500;
+          const retryable = isRetryableSearchError(err, statusCode);
           if (!retryable) {
             reportBatchError(statusCode, message, false);
             return;
           }
           await runFallbackSearches(
-            { octokit, batchLabel, errors, cap: SEARCH_RESULT_CAP, source: "unfilteredSearch", splitState, reportBatchError },
+            { octokit, batchLabel, cap: SEARCH_RESULT_CAP, source: "unfilteredSearch", splitState, hasMultipleChunks: chunks.length > 1, reportBatchError },
             [
               {
                 kind: "issue",
@@ -1540,9 +1720,12 @@ async function graphqlUnfilteredSearch(
         );
       }
     } catch (err) {
-      if (isUnauthorizedError(err)) throw err;
+      if (isUnauthorizedError(err)) {
+        recordUnauthorized(splitState, err);
+        throw err;
+      }
       const { statusCode, message } = extractRejectionError(err);
-      reportBatchError(statusCode, message, statusCode === null || statusCode >= 500);
+      reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode));
     }
   }));
 
@@ -2401,7 +2584,7 @@ export async function fetchIssuesAndPullRequests(
   };
 
   // Shared outage-suppression state across main + tracked-user searches over normalRepos
-  const normalReposSplitState: SearchSplitState = { anyResolved: false, probeAttempted: false, probePromise: null };
+  const normalReposSplitState = createSplitState();
 
   // Phase 1: main user light search over normalRepos (those not in monitoredRepos)
   if (normalRepos.length > 0 && userLogin) {

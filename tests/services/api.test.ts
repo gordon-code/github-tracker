@@ -22,6 +22,7 @@ import {
   HEAVY_BACKFILL_BATCH_SIZE,
   MIN_SPLIT_BATCH_SIZE,
   MIN_SEARCH_REPO_SPLIT_SIZE,
+  MAX_FALLBACK_SEARCH_CONCURRENCY,
   SPLIT_SUPPRESSION_BATCH_THRESHOLD,
   MIN_ENRICHMENT_CACHE_TTL_MS,
   setPREnrichmentCacheRefreshInterval,
@@ -3694,8 +3695,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // 1 combined + 3 individual (36 repos) + 1 leaf probe (10 repos) = 5 total; no further fan-out
-    expect(graphqlCalls).toBe(5);
+    // 1 combined + 3 individual (36 repos) + head and tail leaf probes (10 repos each) = 6 total; no further fan-out
+    expect(graphqlCalls).toBe(6);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
     ]);
@@ -3725,18 +3726,21 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
 
     await expect(fetchIssuesAndPullRequests(octokit401 as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
-    expect(calls401).toBeLessThanOrEqual(4);
+    // 1 combined + 3 concurrent single-alias fallbacks, all of which hit 401
+    expect(calls401).toBe(4);
   });
 
   it("falls back and splits repo chunks on 502 in graphqlUnfilteredSearch (monitoredRepos)", async () => {
     const monitoredRepos = makeRepos(20);
+    const unfilteredRetries: Array<number | undefined> = [];
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
-      const vars = variables as { q?: string; ids?: string[] };
+      const vars = variables as { q?: string; ids?: string[]; request?: { retries?: number } };
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
       if (query.includes("prs: search(")) {
+        unfilteredRetries.push(vars.request?.retries);
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
@@ -3755,6 +3759,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       monitoredRepos,
     });
 
+    expect(unfilteredRetries).toEqual([0]);
     expect(result.errors).toEqual([]);
     expect(result.issues.map((i) => i.id)).toEqual([701]);
     expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([800, 810]);
@@ -3876,7 +3881,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     ]);
   });
 
-  it("issues only one leaf probe across multiple top-level chunks during a broad outage and reports errors for each chunk", async () => {
+  it("bounds fallback probing to one chunk across multiple top-level chunks during a broad outage and reports errors for each chunk", async () => {
     // 70 repos -> 2 top-level chunks (50 + 20)
     const repos = makeRepos(70);
     const singleChunkSizes: number[] = [];
@@ -3891,9 +3896,10 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // Chunk 1 (3 singles of 50) + Chunk 2 (3 singles of 20) + exactly 1 leaf probe of 10
-    expect(singleChunkSizes.filter((n) => n === MIN_SEARCH_REPO_SPLIT_SIZE)).toHaveLength(1);
-    expect(singleChunkSizes).toHaveLength(7);
+    // Only one chunk evaluates the fallback (3 full-chunk singles + head and tail leaf probes of 10);
+    // the other waits on the gate and reports the combined error without sending its own singles.
+    expect(singleChunkSizes.filter((n) => n === MIN_SEARCH_REPO_SPLIT_SIZE)).toHaveLength(2);
+    expect(singleChunkSizes).toHaveLength(5);
     expect(result.errors.map((e) => e.repo).toSorted()).toEqual(["light-batch-1/2", "light-batch-2/2"]);
   });
 
@@ -4053,10 +4059,158 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       ],
     });
 
-    // Main user: 1 combined + 3 singles + 1 leaf probe = 5 calls (confirms outage).
-    // 3 tracked searches (alice, khepri-bot, khepri-bot[bot]): 1 combined call each, skipping fallback fan-out = 3 calls.
-    expect(graphqlCalls).toBe(8);
-    expect(result.errors.length).toBeGreaterThanOrEqual(1);
+    // Main user: 1 combined + 3 singles + 2 leaf probes (head + tail) = 6 calls (confirms outage).
+    // The 3 tracked searches (alice, khepri-bot, khepri-bot[bot]) skip the combined queries entirely.
+    expect(graphqlCalls).toBe(6);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("confirms an outage from a leaf-sized chunk and skips tracked-user searches", async () => {
+    const repos = makeRepos(MIN_SEARCH_REPO_SPLIT_SIZE);
+    let graphqlCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [
+        { login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" },
+      ],
+    });
+
+    // Main user: 1 combined + 3 leaf-sized singles = 4 calls; tracked search makes none.
+    expect(graphqlCalls).toBe(4);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("recovers healthy repos in a single chunk when one slow repo fails the head probe slice", async () => {
+    // 30 repos -> one chunk, so no other chunk can flip anyResolved. Any query containing repo-0 502s.
+    const repos = makeRepos(30);
+    const slowRepo = /repo:octocat\/repo-0(\s|$)/;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (slowRepo.test(q)) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1400 + firstRepo, `octocat/repo-${firstRepo}`)] } };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    // The head slice (repo-0..9) fails, the tail (repo-20..29) resolves, and the middle (repo-10..19) is recovered.
+    const issueIds = result.issues.map((i) => i.id);
+    expect(issueIds).toContain(1410);
+    expect(issueIds).toContain(1420);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("bounds in-flight fallback queries when splitting across many chunks", async () => {
+    const repos = makeRepos(1000);
+    let inFlight = 0;
+    let peak = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) return { nodes: [] };
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight--;
+      if (countRepoQualifiers(vars.q ?? "") > 13) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.errors).toEqual([]);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(MAX_FALLBACK_SEARCH_CONCURRENCY);
+  });
+
+  it("keeps a real 502 when a sibling alias returned partial data first", async () => {
+    const repos = makeRepos(MIN_SEARCH_REPO_SPLIT_SIZE);
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string };
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (q.startsWith("is:issue ")) {
+        throw Object.assign(new Error("Partial GraphQL timeout"), {
+          data: { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1500)] } },
+        });
+      }
+      if (q.includes("review-requested:")) {
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      }
+      throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.issues.map((i) => i.id)).toEqual([1500]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("reports follow-up page failures from a fallback query as a single batch error with retries: 0", async () => {
+    const repos = makeRepos(MIN_SEARCH_REPO_SPLIT_SIZE);
+    const pageRetries: Array<number | undefined> = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; cursor?: string | null; request?: { retries?: number } };
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (q.startsWith("is:issue ") && vars.cursor) {
+        pageRetries.push(vars.request?.retries);
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 2, pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [makeIssueNode(1600)] } };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(pageRetries).toEqual([0]);
+    expect(result.issues.map((i) => i.id)).toEqual([1600]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
   });
 
   it("does not split on non-retryable 403 inside fallback searches and records retryable: false", async () => {
@@ -4082,5 +4236,140 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
     ]);
+  });
+
+  it("propagates 401 from the gate-holding chunk to waiting chunks without extra fallback calls", async () => {
+    // 70 repos -> 2 top-level chunks (50 + 20). Both combined queries 502; chunk 1 holds the gate
+    // and hits 401 on its 3 singles. Chunk 2 must rethrow that 401 immediately without firing singles.
+    const repos = makeRepos(70);
+    let singleCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query) => {
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      singleCalls++;
+      throw Object.assign(new Error("Bad credentials"), { status: 401 });
+    });
+
+    await expect(fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
+    expect(singleCalls).toBe(3);
+  });
+
+  it("does not fall back or split on GraphQL RATE_LIMITED or non-partial GraphqlResponseError even after anyResolved", async () => {
+    // 70 repos -> 2 chunks (50 + 20). Chunk 1 succeeds (setting anyResolved = true);
+    // chunk 2 hits @octokit/plugin-throttling's GraphQL Rate Limit Exceeded (no .status).
+    const repos = makeRepos(70);
+    let chunk2Calls = 0;
+
+    const rateLimitOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { issueQ?: string; q?: string };
+      const q = vars.issueQ ?? vars.q ?? "";
+      if (q.includes("repo:octocat/repo-50")) {
+        chunk2Calls++;
+        const res = { data: { errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] } };
+        throw Object.assign(new Error("GraphQL Rate Limit Exceeded"), { response: res, data: res.data });
+      }
+      if (query.includes("prInvolves: search(")) {
+        return {
+          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      throw new Error(`Unexpected fallback query: ${q}`);
+    });
+
+    const rlResult = await fetchIssuesAndPullRequests(rateLimitOctokit as never, repos, "octocat");
+    expect(chunk2Calls).toBe(1);
+    expect(rlResult.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-2/2", statusCode: null, retryable: false }),
+    ]);
+
+    // Non-partial GraphqlResponseError (e.g. FORBIDDEN / SAML SSO) also must not fall back or split
+    let gqlErrCalls = 0;
+    const gqlErrOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      gqlErrCalls++;
+      const err = Object.assign(new Error("Resource protected by organization SAML enforcement"), {
+        name: "GraphqlResponseError",
+        errors: [{ type: "FORBIDDEN", message: "Resource protected by organization SAML enforcement" }],
+        data: null,
+      });
+      throw err;
+    });
+
+    const gqlResult = await fetchIssuesAndPullRequests(gqlErrOctokit as never, makeRepos(20), "octocat");
+    expect(gqlErrCalls).toBe(1);
+    expect(gqlResult.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: null, retryable: false }),
+    ]);
+  });
+
+  it("does not falsely declare a global outage when a small trailing chunk fails first in a multi-chunk search", async () => {
+    // 51 repos -> chunk 1 (50 healthy repos) + chunk 2 (1 slow repo: repo-50).
+    // Chunk 2's combined query fails immediately and acquires the gate first; chunk 1's combined
+    // query fails slightly later. Chunk 2 must not declare an outage and drop chunk 1.
+    const repos = makeRepos(51);
+    let releaseChunk1!: () => void;
+    const chunk1Gate = new Promise<void>((r) => { releaseChunk1 = r; });
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { issueQ?: string; q?: string; ids?: string[] };
+      if (vars.ids) return { nodes: [] };
+      const q = vars.issueQ ?? vars.q ?? "";
+      if (q.includes("repo:octocat/repo-50")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      if (query.includes("prInvolves: search(")) {
+        // Delay chunk 1 so chunk 2 (1 repo) completes its entire fallback first
+        await chunk1Gate;
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1700)] } };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const resultPromise = fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    // Give chunk 2 time to finish its combined + 3 leaf-sized fallback queries
+    await new Promise((r) => setTimeout(r, 10));
+    releaseChunk1();
+    const result = await resultPromise;
+
+    expect(result.issues.map((i) => i.id)).toEqual([1700]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-2/2", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("short-circuits queued post-anyResolved fallback splits when a 401 occurs", async () => {
+    // 250 repos -> 5 chunks. Chunk 1 succeeds (anyResolved = true); chunks 2-5 fail combined (502)
+    // and enter fallback (12 concurrent alias calls, exceeding MAX_FALLBACK_SEARCH_CONCURRENCY = 10).
+    // The first fallback call throws 401; queued calls waiting for slots must not execute.
+    const repos = makeRepos(250);
+    let fallbackCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { issueQ?: string; q?: string };
+      const q = vars.issueQ ?? vars.q ?? "";
+      if (query.includes("prInvolves: search(")) {
+        if (q.includes("repo:octocat/repo-0")) {
+          return {
+            issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          };
+        }
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      fallbackCalls++;
+      await new Promise((r) => setTimeout(r, 5));
+      throw Object.assign(new Error("Bad credentials"), { status: 401 });
+    });
+
+    await expect(fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
+    // At most the initial concurrent batch (<= MAX_FALLBACK_SEARCH_CONCURRENCY) started before 401 short-circuited waiters
+    expect(fallbackCalls).toBeLessThanOrEqual(MAX_FALLBACK_SEARCH_CONCURRENCY);
   });
 });
