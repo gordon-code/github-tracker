@@ -21,6 +21,7 @@ import {
   evictPREnrichmentCacheNode,
   HEAVY_BACKFILL_BATCH_SIZE,
   MIN_SPLIT_BATCH_SIZE,
+  MIN_SEARCH_REPO_SPLIT_SIZE,
   SPLIT_SUPPRESSION_BATCH_THRESHOLD,
   MIN_ENRICHMENT_CACHE_TTL_MS,
   setPREnrichmentCacheRefreshInterval,
@@ -3477,5 +3478,285 @@ describe("401 propagation and non-5xx retryability", () => {
       expect.objectContaining({ repo: "workflow-runs", statusCode: 403, retryable: false }),
       expect.objectContaining({ repo: "workflow-runs", statusCode: 500, retryable: true }),
     ]);
+  });
+});
+
+// ── Combined search 502 / CORS-masked timeout fallback & repo splitting ───────
+
+describe("combined search 502 / CORS-masked fallback and repo splitting", () => {
+  function makeRepos(count: number): RepoRef[] {
+    return Array.from({ length: count }, (_, i) => ({
+      owner: "octocat",
+      name: `repo-${i}`,
+      fullName: `octocat/repo-${i}`,
+    }));
+  }
+
+  function countRepoQualifiers(q: string): number {
+    return (q.match(/\brepo:/g) ?? []).length;
+  }
+
+  function makeIssueNode(id: number, repoFullName = "octocat/repo-0") {
+    return {
+      id: `I_${id}`,
+      databaseId: id,
+      number: id,
+      title: `Issue ${id}`,
+      state: "OPEN",
+      url: `https://github.com/${repoFullName}/issues/${id}`,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-02T00:00:00Z",
+      author: { login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/1" },
+      labels: { nodes: [] },
+      assignees: { nodes: [] },
+      repository: { nameWithOwner: repoFullName, stargazerCount: 5 },
+      comments: { totalCount: 0 },
+    };
+  }
+
+  function makeLightPRNode(id: number, repoFullName = "octocat/repo-0") {
+    return {
+      id: `PR_${id}`,
+      databaseId: id,
+      number: id,
+      title: `PR ${id}`,
+      state: "OPEN",
+      isDraft: false,
+      url: `https://github.com/${repoFullName}/pull/${id}`,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-02T00:00:00Z",
+      author: { login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/1" },
+      repository: { nameWithOwner: repoFullName, stargazerCount: 5 },
+      headRefName: "feat",
+      baseRefName: "main",
+      reviewDecision: null,
+      labels: { nodes: [] },
+    };
+  }
+
+  function makeHeavyNode(id: number) {
+    return {
+      id: `PR_${id}`,
+      databaseId: id,
+      headRefOid: "abc123",
+      headRepository: { owner: { login: "octocat" }, nameWithOwner: "octocat/repo-0" },
+      mergeStateStatus: "CLEAN",
+      assignees: { nodes: [] },
+      reviewRequests: { nodes: [] },
+      latestReviews: { totalCount: 0, nodes: [] },
+      additions: 1,
+      deletions: 0,
+      changedFiles: 1,
+      comments: { totalCount: 0 },
+      reviewThreads: { totalCount: 0 },
+      autoMergeRequest: null,
+      viewerLatestReview: null,
+      viewerLatestReviewRequest: null,
+      statusCheckRollup: { state: "SUCCESS" },
+    };
+  }
+
+  it("falls back from a 502 combined light search (retries: 0) to 3 individual queries and preserves viewerReviewRequested", async () => {
+    const repos = makeRepos(24);
+    const seenRetries: Array<{ kind: string; retries: number | undefined }> = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as {
+        q?: string;
+        ids?: string[];
+        request?: { retries?: number };
+      };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        seenRetries.push({ kind: "combined", retries: vars.request?.retries });
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      seenRetries.push({ kind: "single", retries: vars.request?.retries });
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(101)] } };
+      }
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(201)] } };
+      }
+      if (q.includes("review-requested:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(202)] } };
+      }
+      throw new Error(`Unexpected query: ${q}`);
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.errors).toEqual([]);
+    expect(result.issues.map((i) => i.id)).toEqual([101]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([201, 202]);
+    expect(result.pullRequests.find((p) => p.id === 202)?.viewerReviewRequested).toBe(true);
+    expect(result.pullRequests.find((p) => p.id === 201)?.viewerReviewRequested).toBe(false);
+    // Combined query and splittable (> MIN_SEARCH_REPO_SPLIT_SIZE) individual queries pass retries: 0
+    expect(seenRetries[0]).toEqual({ kind: "combined", retries: 0 });
+    expect(seenRetries.slice(1)).toEqual([
+      { kind: "single", retries: 0 },
+      { kind: "single", retries: 0 },
+      { kind: "single", retries: 0 },
+    ]);
+  });
+
+  it("binary-splits a failing individual search alias down to <= MIN_SEARCH_REPO_SPLIT_SIZE on CORS-masked Failed to fetch", async () => {
+    const repos = makeRepos(24);
+    const prInvChunkSizes: number[] = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        throw new TypeError("Failed to fetch");
+      }
+      const q = vars.q ?? "";
+      const repoCount = countRepoQualifiers(q);
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      }
+      if (q.includes("review-requested:")) {
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      }
+      if (q.includes("involves:")) {
+        prInvChunkSizes.push(repoCount);
+        if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
+          throw new TypeError("Failed to fetch");
+        }
+        const firstRepoMatch = q.match(/repo:octocat\/repo-(\d+)/);
+        const prId = 300 + Number(firstRepoMatch?.[1] ?? 0);
+        return {
+          search: {
+            issueCount: 1,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [makeLightPRNode(prId, `octocat/repo-${firstRepoMatch?.[1] ?? 0}`)],
+          },
+        };
+      }
+      throw new Error(`Unexpected query: ${q}`);
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.errors).toEqual([]);
+    // 24 -> [12, 12] -> [6, 6, 6, 6]
+    expect(prInvChunkSizes).toEqual([24, 12, 12, 6, 6, 6, 6]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([300, 306, 312, 318]);
+  });
+
+  it("unlocks remaining alias splits when the first probe split succeeds on smaller halves", async () => {
+    const repos = makeRepos(20);
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      const repoCount = countRepoQualifiers(q);
+      // Every 20-repo individual query fails, but 10-repo halves succeed
+      if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(400 + firstRepo)] } };
+      }
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(500 + firstRepo)] } };
+      }
+      return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(600 + firstRepo)] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.errors).toEqual([]);
+    expect(result.issues.map((i) => i.id).toSorted((a, b) => a - b)).toEqual([400, 410]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([500, 510, 600, 610]);
+  });
+
+  it("caps probe splits during a broad outage and records a single batch error", async () => {
+    const repos = makeRepos(36);
+    let graphqlCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    // 1 combined + 3 individual (36 repos) + 2 probe halves (18 + 18) = 6 total; no further fan-out
+    expect(graphqlCalls).toBe(6);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("does not fall back or split on non-retryable 403 and immediately rethrows 401", async () => {
+    const repos = makeRepos(20);
+    let calls403 = 0;
+    const octokit403 = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      calls403++;
+      throw Object.assign(new Error("Forbidden"), { status: 403 });
+    });
+
+    const res403 = await fetchIssuesAndPullRequests(octokit403 as never, repos, "octocat");
+    expect(calls403).toBe(1);
+    expect(res403.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
+    ]);
+
+    let calls401 = 0;
+    const octokit401 = makeOctokit(async () => ({ data: [], headers: {} }), async (query) => {
+      calls401++;
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      throw Object.assign(new Error("Bad credentials"), { status: 401 });
+    });
+
+    await expect(fetchIssuesAndPullRequests(octokit401 as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
+    expect(calls401).toBeLessThanOrEqual(4);
+  });
+
+  it("falls back and splits repo chunks on 502 in graphqlUnfilteredSearch (monitoredRepos)", async () => {
+    const monitoredRepos = makeRepos(20);
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prs: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      const repoCount = countRepoQualifiers(q);
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(701)] } };
+      }
+      if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
+      return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(800 + firstRepo)] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, monitoredRepos, "octocat", {
+      monitoredRepos,
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.issues.map((i) => i.id)).toEqual([701]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([800, 810]);
   });
 });
