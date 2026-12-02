@@ -3694,8 +3694,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // 1 combined + 3 individual (36 repos) + 2 probe halves (18 + 18) = 6 total; no further fan-out
-    expect(graphqlCalls).toBe(6);
+    // 1 combined + 3 individual (36 repos) + 1 leaf probe (10 repos) = 5 total; no further fan-out
+    expect(graphqlCalls).toBe(5);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
     ]);
@@ -3758,5 +3758,329 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     expect(result.errors).toEqual([]);
     expect(result.issues.map((i) => i.id)).toEqual([701]);
     expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([800, 810]);
+  });
+
+  it("awaits an in-flight probe split across multiple top-level chunks and unlocks splitting when the probe succeeds", async () => {
+    // 70 repos -> 2 top-level chunks: 50 + 20. Both chunks fail combined + full-chunk singles;
+    // chunk 1 starts the probe split while chunk 2 awaits it, then both chunks split and recover.
+    const repos = makeRepos(70);
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      const repoCount = countRepoQualifiers(q);
+      // Fail anything > 15 repos so chunk 1 (50 -> 25 -> 12/13) and chunk 2 (20 -> 10/10) both need splitting
+      if (repoCount > 15) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(900 + firstRepo)] } };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.errors).toEqual([]);
+    // Both chunk 1 (repos 0..49) and chunk 2 (repos 50..69) must have recovered issues
+    expect(result.issues.some((i) => i.id < 950)).toBe(true);
+    expect(result.issues.some((i) => i.id >= 950)).toBe(true);
+  });
+
+  it("paginates follow-up pages on fallback single-alias queries and preserves viewerReviewRequested", async () => {
+    const repos = makeRepos(12);
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; cursor?: string | null; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (q.includes("review-requested:")) {
+        if (!vars.cursor) {
+          return {
+            search: {
+              issueCount: 2,
+              pageInfo: { hasNextPage: true, endCursor: "rev-cursor-1" },
+              nodes: [makeLightPRNode(1001)],
+            },
+          };
+        }
+        expect(vars.cursor).toBe("rev-cursor-1");
+        return {
+          search: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [makeLightPRNode(1002)],
+          },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(result.errors).toEqual([]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([1001, 1002]);
+    expect(result.pullRequests.find((p) => p.id === 1001)?.viewerReviewRequested).toBe(true);
+    expect(result.pullRequests.find((p) => p.id === 1002)?.viewerReviewRequested).toBe(true);
+  });
+
+  it("ingests partial GraphQL search data during fallback, skips pagination, and records one retryable error", async () => {
+    const repos = makeRepos(12);
+    let page2Called = false;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; cursor?: string | null; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (vars.cursor) {
+        page2Called = true;
+      }
+      if (q.startsWith("is:issue ")) {
+        const partialErr = Object.assign(new Error("Partial GraphQL timeout"), {
+          data: {
+            search: {
+              issueCount: 2,
+              pageInfo: { hasNextPage: true, endCursor: "should-not-paginate" },
+              nodes: [makeIssueNode(1101)],
+            },
+          },
+        });
+        throw partialErr;
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(page2Called).toBe(false);
+    expect(result.issues.map((i) => i.id)).toEqual([1101]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: null, retryable: true }),
+    ]);
+  });
+
+  it("issues only one leaf probe across multiple top-level chunks during a broad outage and reports errors for each chunk", async () => {
+    // 70 repos -> 2 top-level chunks (50 + 20)
+    const repos = makeRepos(70);
+    const singleChunkSizes: number[] = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string };
+      if (!query.includes("prInvolves: search(") && vars.q) {
+        singleChunkSizes.push(countRepoQualifiers(vars.q));
+      }
+      throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    // Chunk 1 (3 singles of 50) + Chunk 2 (3 singles of 20) + exactly 1 leaf probe of 10
+    expect(singleChunkSizes.filter((n) => n === MIN_SEARCH_REPO_SPLIT_SIZE)).toHaveLength(1);
+    expect(singleChunkSizes).toHaveLength(7);
+    expect(result.errors.map((e) => e.repo).toSorted()).toEqual(["light-batch-1/2", "light-batch-2/2"]);
+  });
+
+  it("passes retries: 0 on non-splittable small chunks and leaf split calls without probing further", async () => {
+    const smallRepos = makeRepos(MIN_SEARCH_REPO_SPLIT_SIZE);
+    const smallRetries: Array<{ kind: string; retries: number | undefined }> = [];
+
+    const smallOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; request?: { retries?: number } };
+      if (query.includes("prInvolves: search(")) {
+        smallRetries.push({ kind: "combined", retries: vars.request?.retries });
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      smallRetries.push({ kind: "single", retries: vars.request?.retries });
+      if ((vars.q ?? "").startsWith("is:issue ")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const smallResult = await fetchIssuesAndPullRequests(smallOctokit as never, smallRepos, "octocat");
+    // 1 combined (retries: 0) + 3 individual leaf calls (retries: 0), no probe/split
+    expect(smallRetries).toEqual([
+      { kind: "combined", retries: 0 },
+      { kind: "single", retries: 0 },
+      { kind: "single", retries: 0 },
+      { kind: "single", retries: 0 },
+    ]);
+    expect(smallResult.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
+    ]);
+
+    // Also verify leaf halves produced by binary splitting pass retries: 0
+    const splitRepos = makeRepos(20);
+    const leafRetries: Array<number | undefined> = [];
+    const splitOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; request?: { retries?: number } };
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (q.includes("involves:") && q.startsWith("is:pr ")) {
+        const size = countRepoQualifiers(q);
+        if (size > MIN_SEARCH_REPO_SPLIT_SIZE) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        leafRetries.push(vars.request?.retries);
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const splitResult = await fetchIssuesAndPullRequests(splitOctokit as never, splitRepos, "octocat");
+    expect(splitResult.errors).toEqual([]);
+    expect(leafRetries).toEqual([0, 0]);
+  });
+
+  it("recovers remaining repos and aliases when a leaf probe fails after another chunk resolves", async () => {
+    // 65 repos -> chunk 1 (50: repo-0..repo-49) and chunk 2 (15: repo-50..repo-64).
+    // Chunk 1 starts leaf probe on repo-0..repo-9 which hits a slow outlier (fails 502),
+    // while chunk 2 resolves cleanly (flipping anyResolved = true). Chunk 1 must still
+    // recover repo-10..repo-49 and the other aliases instead of abandoning the whole chunk.
+    const repos = makeRepos(65);
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((r) => { signalProbeStarted = r; });
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((r) => { releaseProbe = r; });
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; issueQ?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        const issueQ = vars.issueQ ?? "";
+        if (issueQ.includes("repo:octocat/repo-50")) {
+          // Wait until chunk 1's leaf probe is in flight, then resolve chunk 2 (sets anyResolved = true)
+          await probeStarted;
+          queueMicrotask(() => releaseProbe());
+          return {
+            issues: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1250, "octocat/repo-50")] },
+            prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          };
+        }
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      const repoCount = countRepoQualifiers(q);
+      // Chunk 1 full-50 singles fail
+      if (repoCount > 25) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      // Chunk 1 leaf probe (repo-0..repo-9) signals chunk 2, waits for chunk 2 to resolve, then fails 502
+      if (q.startsWith("is:issue ") && q.includes("repo:octocat/repo-0") && repoCount === MIN_SEARCH_REPO_SPLIT_SIZE) {
+        signalProbeStarted();
+        await probeGate;
+        throw Object.assign(new Error("Slow monorepo 502"), { status: 502 });
+      }
+      const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
+      if (q.startsWith("is:issue ")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1200 + firstRepo)] } };
+      }
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(1300 + firstRepo)] } };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    // Chunk 2 issue (1250), chunk 1 remaining issues (repo-10..repo-49 -> 1210/1230), and chunk 1 PRs recovered
+    expect(result.issues.map((i) => i.id)).toContain(1250);
+    expect(result.issues.some((i) => i.id >= 1210 && i.id < 1250)).toBe(true);
+    expect(result.pullRequests.some((p) => p.id >= 1300)).toBe(true);
+    // The failed leaf probe still records a batch error for chunk 1
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/2", statusCode: 502, retryable: true }),
+    ]);
+  });
+
+  it("reports an error instead of silently swallowing malformed partial search data during fallback", async () => {
+    const repos = makeRepos(12);
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string };
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      if ((vars.q ?? "").startsWith("is:issue ")) {
+        throw Object.assign(new Error("Malformed partial"), {
+          status: 422,
+          data: { search: { nodes: null } },
+        });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 422, retryable: false }),
+    ]);
+  });
+
+  it("shares outage suppression across main and tracked-user searches over normalRepos", async () => {
+    const repos = makeRepos(36);
+    let graphqlCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [
+        { login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" },
+        { login: "khepri-bot", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "bot" },
+      ],
+    });
+
+    // Main user: 1 combined + 3 singles + 1 leaf probe = 5 calls (confirms outage).
+    // 3 tracked searches (alice, khepri-bot, khepri-bot[bot]): 1 combined call each, skipping fallback fan-out = 3 calls.
+    expect(graphqlCalls).toBe(8);
+    expect(result.errors.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not split on non-retryable 403 inside fallback searches and records retryable: false", async () => {
+    const repos = makeRepos(20);
+    let prInvCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string };
+      if (query.includes("prInvolves: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      if (q.includes("involves:") && q.startsWith("is:pr ")) {
+        prInvCalls++;
+        throw Object.assign(new Error("Forbidden"), { status: 403 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+
+    expect(prInvCalls).toBe(1);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
+    ]);
   });
 });

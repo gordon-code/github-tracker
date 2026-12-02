@@ -221,13 +221,13 @@ export function fetchGitHubStatus(): Promise<void> {
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {
-        void res.body?.cancel();
+        void res.body?.cancel().catch(() => {});
         throw new Error(`HTTP ${res.status}`);
       }
 
-      const etag = res.headers.get("ETag");
+      const etag = res.headers.get("ETag") || null;
       if (etag !== null && etag === _lastEtag && _githubStatus() !== null && _consecutiveFailures === 0) {
-        void res.body?.cancel();
+        void res.body?.cancel().catch(() => {});
         return;
       }
 

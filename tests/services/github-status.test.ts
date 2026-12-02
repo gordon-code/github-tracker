@@ -401,6 +401,42 @@ describe("fetchGitHubStatus", () => {
     expect(getGitHubStatus()).not.toBeNull();
   });
 
+  it("does not short-circuit on empty ETag headers", async () => {
+    const firstIncidents = [makeIncident({ id: "inc-1", name: "First", body: "a", componentNames: ["Actions"] })];
+    const secondIncidents = [makeIncident({ id: "inc-2", name: "Second", body: "b", componentNames: ["Actions"] })];
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(makeSummary({ incidents: firstIncidents })), { status: 200, headers: { "content-type": "application/json", ETag: "" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(makeSummary({ incidents: secondIncidents })), { status: 200, headers: { "content-type": "application/json", ETag: "" } }));
+    vi.stubGlobal("fetch", mockFetch);
+
+    await fetchGitHubStatus();
+    expect(getGitHubStatus()!.incidents[0].name).toBe("First");
+
+    await fetchGitHubStatus();
+    expect(getGitHubStatus()!.incidents[0].name).toBe("Second");
+  });
+
+  it("resets consecutive failure counter on identical-ETag 200 after 2 transient failures", async () => {
+    const incidents = [makeIncident({ id: "inc-keep", name: "Keep Me", body: "a", componentNames: ["Actions"] })];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }), { etag: "etag-stable" })));
+    await fetchGitHubStatus();
+
+    // 2 transient failures (< threshold of 3)
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await fetchGitHubStatus();
+    await fetchGitHubStatus();
+
+    // Recovery with the SAME ETag must NOT short-circuit before resetting _consecutiveFailures
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }), { etag: "etag-stable" })));
+    await fetchGitHubStatus();
+
+    // 1 subsequent failure must NOT cross the threshold of 3
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    mockDismissNotificationBySource.mockClear();
+    await fetchGitHubStatus();
+    expect(mockDismissNotificationBySource).not.toHaveBeenCalled();
+  });
+
   it("keeps the prior value on a single fetch failure and does not dismiss the notification (CR-002)", async () => {
     const incidents = [makeIncident({ id: "x", name: "X", body: "y", componentNames: ["Actions"] })];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }))));
