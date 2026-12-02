@@ -1,7 +1,5 @@
-import "fake-indexeddb/auto";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createEffect, createRoot } from "solid-js";
-import { clearCache } from "../../src/app/stores/cache";
 
 const mockPushNotification = vi.fn();
 const mockDismissNotificationBySource = vi.fn();
@@ -57,8 +55,7 @@ function jsonResponse(body: unknown, init?: { status?: number; etag?: string }) 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("fetchGitHubStatus", () => {
-  beforeEach(async () => {
-    await clearCache();
+  beforeEach(() => {
     resetGitHubStatusState();
     mockPushNotification.mockClear();
     mockDismissNotificationBySource.mockClear();
@@ -237,16 +234,22 @@ describe("fetchGitHubStatus", () => {
     expect(mockPushNotification).toHaveBeenCalledWith("github-status", xssName, expect.any(String), false);
   });
 
-  it("sends credentials: omit and cache: no-store on the outgoing fetch", async () => {
-    const mockFetch = vi.fn().mockResolvedValue(jsonResponse(makeSummary()));
+  it("sends credentials: omit and cache: no-store with no custom headers (CORS simple request) even across repeated polls", async () => {
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(makeSummary(), { etag: 'W/"etag-1"' }))
+      .mockResolvedValueOnce(jsonResponse(makeSummary(), { etag: 'W/"etag-1"' }));
     vi.stubGlobal("fetch", mockFetch);
 
     await fetchGitHubStatus();
+    await fetchGitHubStatus();
 
-    expect(mockFetch).toHaveBeenCalledWith(
-      "https://www.githubstatus.com/api/v2/summary.json",
-      expect.objectContaining({ credentials: "omit", cache: "no-store" })
-    );
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    for (const call of mockFetch.mock.calls) {
+      expect(call[0]).toBe("https://www.githubstatus.com/api/v2/summary.json");
+      const options = call[1] as RequestInit;
+      expect(options).toEqual(expect.objectContaining({ credentials: "omit", cache: "no-store" }));
+      expect(options.headers).toBeUndefined();
+    }
   });
 
   it("includes an AbortSignal (from AbortSignal.timeout) on the outgoing fetch call", async () => {
@@ -287,7 +290,7 @@ describe("fetchGitHubStatus", () => {
     expect(secondStatus).toBe(firstStatus);
   });
 
-  it("304 cache-hit path on cold start (_githubStatus() === null): reflects parseSummary run against the cached JSON, not empty/null", async () => {
+  it("parses a 200 response with the same ETag after cold start (resetGitHubStatusState)", async () => {
     const components = [...TRACKED_COMPONENT_NAMES].map((n) =>
       makeComponent(n, n === "Actions" ? "major_outage" : "operational")
     );
@@ -296,13 +299,11 @@ describe("fetchGitHubStatus", () => {
     await fetchGitHubStatus();
     expect(getGitHubStatus()!.incidents).toHaveLength(1);
 
-    // Simulate a cold start / page reload where IndexedDB retains the ETag + JSON
-    // while in-memory _githubStatus() is reset to null:
     resetGitHubStatusState();
     mockPushNotification.mockClear();
     expect(getGitHubStatus()).toBeNull();
 
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 304 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ components, incidents }), { etag: "etag-1" })));
     await fetchGitHubStatus();
 
     const result = getGitHubStatus();
@@ -311,7 +312,7 @@ describe("fetchGitHubStatus", () => {
     expect(mockPushNotification).toHaveBeenCalledWith("github-status", "Cached Incident", "error", false);
   });
 
-  it("short-circuits on a consecutive 304 without re-setting the signal or re-running notifyTransitions", async () => {
+  it("short-circuits on a consecutive 200 with identical ETag without re-setting the signal or re-running notifyTransitions", async () => {
     const incidents = [makeIncident({ id: "cached-1", name: "Cached Incident", body: "Investigating", componentNames: ["Actions"] })];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }), { etag: "etag-1" })));
     await fetchGitHubStatus();
@@ -333,7 +334,7 @@ describe("fetchGitHubStatus", () => {
       mockPushNotification.mockClear();
       mockDismissNotificationBySource.mockClear();
 
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 304 })));
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }), { etag: "etag-1" })));
       await fetchGitHubStatus();
 
       // Signal was not written again and notification transitions did not re-run
@@ -346,7 +347,7 @@ describe("fetchGitHubStatus", () => {
     }
   });
 
-  it("re-runs parseSummary and notifyTransitions on a 304 after 3 consecutive failures so a dismissed ongoing incident is re-shown", async () => {
+  it("re-runs parseSummary and notifyTransitions on an identical ETag after 3 consecutive failures so a dismissed ongoing incident is re-shown", async () => {
     const components = [...TRACKED_COMPONENT_NAMES].map((n) =>
       makeComponent(n, n === "Actions" ? "major_outage" : "operational")
     );
@@ -367,8 +368,8 @@ describe("fetchGitHubStatus", () => {
     mockPushNotification.mockClear();
     mockDismissNotificationBySource.mockClear();
 
-    // Recovery answered by 304 must take the full path and re-push the incident
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 304 })));
+    // Recovery answered with the same ETag must take the full path and re-push the incident
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ components, incidents }), { etag: "etag-inc" })));
     await fetchGitHubStatus();
 
     expect(mockPushNotification).toHaveBeenCalledTimes(1);
@@ -377,11 +378,63 @@ describe("fetchGitHubStatus", () => {
     expect(recoveredSummary).not.toBe(initialSummary);
     expect(recoveredSummary!.incidents[0].name).toBe("Actions Outage");
 
-    // Subsequent 304 now short-circuits normally because _consecutiveFailures was reset to 0
+    // Subsequent response with the same ETag now short-circuits normally because _consecutiveFailures was reset to 0
     mockPushNotification.mockClear();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ components, incidents }), { etag: "etag-inc" })));
     await fetchGitHubStatus();
     expect(mockPushNotification).not.toHaveBeenCalled();
     expect(getGitHubStatus()).toBe(recoveredSummary);
+  });
+
+  it("treats non-OK HTTP status (e.g. 502) as a fetch failure without poisoning ETag state", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Bad Gateway", { status: 502, headers: { ETag: "etag-bad" } })));
+
+    await expect(fetchGitHubStatus()).resolves.toBeUndefined();
+
+    expect(warnSpy).toHaveBeenCalledWith("[github-status] fetch failed:", "HTTP 502");
+    expect(getGitHubStatus()).toBeNull();
+
+    // Subsequent valid 200 with the same ETag must still be parsed, not short-circuited
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary(), { etag: "etag-bad" })));
+    await fetchGitHubStatus();
+    expect(getGitHubStatus()).not.toBeNull();
+  });
+
+  it("does not short-circuit on empty ETag headers", async () => {
+    const firstIncidents = [makeIncident({ id: "inc-1", name: "First", body: "a", componentNames: ["Actions"] })];
+    const secondIncidents = [makeIncident({ id: "inc-2", name: "Second", body: "b", componentNames: ["Actions"] })];
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(makeSummary({ incidents: firstIncidents })), { status: 200, headers: { "content-type": "application/json", ETag: "" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(makeSummary({ incidents: secondIncidents })), { status: 200, headers: { "content-type": "application/json", ETag: "" } }));
+    vi.stubGlobal("fetch", mockFetch);
+
+    await fetchGitHubStatus();
+    expect(getGitHubStatus()!.incidents[0].name).toBe("First");
+
+    await fetchGitHubStatus();
+    expect(getGitHubStatus()!.incidents[0].name).toBe("Second");
+  });
+
+  it("resets consecutive failure counter on identical-ETag 200 after 2 transient failures", async () => {
+    const incidents = [makeIncident({ id: "inc-keep", name: "Keep Me", body: "a", componentNames: ["Actions"] })];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }), { etag: "etag-stable" })));
+    await fetchGitHubStatus();
+
+    // 2 transient failures (< threshold of 3)
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await fetchGitHubStatus();
+    await fetchGitHubStatus();
+
+    // Recovery with the SAME ETag must NOT short-circuit before resetting _consecutiveFailures
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ incidents }), { etag: "etag-stable" })));
+    await fetchGitHubStatus();
+
+    // 1 subsequent failure must NOT cross the threshold of 3
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    mockDismissNotificationBySource.mockClear();
+    await fetchGitHubStatus();
+    expect(mockDismissNotificationBySource).not.toHaveBeenCalled();
   });
 
   it("keeps the prior value on a single fetch failure and does not dismiss the notification (CR-002)", async () => {
@@ -577,7 +630,7 @@ describe("fetchGitHubStatus", () => {
       expect(isGitHubApiOutage()).toBe(false);
     });
 
-    it("restores apiSeverity and isGitHubApiOutage on cold-start 304 cache hit and clears on recovery to operational", async () => {
+    it("restores apiSeverity and isGitHubApiOutage after cold start with the same ETag and clears on recovery to operational", async () => {
       const outageComponents = [...TRACKED_COMPONENT_NAMES].map((n) =>
         makeComponent(n, n === "API Requests" ? "partial_outage" : "operational")
       );
@@ -588,7 +641,7 @@ describe("fetchGitHubStatus", () => {
       resetGitHubStatusState();
       expect(isGitHubApiOutage()).toBe(false);
 
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 304 })));
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(makeSummary({ components: outageComponents }), { etag: "etag-api" })));
       await fetchGitHubStatus();
       expect(getGitHubStatus()!.apiSeverity).toBe("major");
       expect(isGitHubApiOutage()).toBe(true);
