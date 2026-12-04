@@ -1,7 +1,13 @@
 import { createSignal, createEffect, createRoot, untrack, onCleanup } from "solid-js";
 import { captureException } from "../lib/sentry-facade";
 import { getClient, fetchRateLimitDetails } from "./github";
-import { isSecondaryRateLimited, resetSecondaryRateLimit } from "../lib/secondary-rate-limit";
+import {
+  isSecondaryRateLimited,
+  isSecondaryRateLimitError,
+  extractRetryAfterSeconds,
+  recordSecondaryRateLimit,
+  resetSecondaryRateLimit,
+} from "../lib/secondary-rate-limit";
 import { fetchGitHubStatus, isGitHubApiOutage, getGitHubStatus } from "./github-status";
 import { config } from "../stores/config";
 import { user, onAuthCleared, identityEpoch, clearAuthOutageSuspension } from "../stores/auth";
@@ -876,21 +882,41 @@ export async function fetchHotData(priorConsecutiveFailures = 0): Promise<{
     // Items stay in _hotPRs for retry next cycle
   }
 
-  // Workflow run fetches — bounded concurrency via pooledAllSettled
-  const runEntries = [..._hotRuns.entries()];
-  const runTasks = runEntries.map(
-    ([runId, descriptor]) => async () => fetchWorkflowRunById(octokit, { id: runId, ...descriptor })
-  );
-  const runResults = await pooledAllSettled(runTasks, HOT_RUNS_CONCURRENCY);
-  for (const result of runResults) {
-    if (result.status === "fulfilled") {
-      runUpdates.set(result.value.id, result.value);
-    } else {
-      if (isUnauthorizedError(result.reason)) throw result.reason;
-      hadErrors = true;
-      console.warn("[hot-poll] Workflow run fetch failed:", result.reason);
-      if (reportToSentry) {
-        captureException(result.reason, { tags: { source: "hot-poll-run-fetch" } });
+  // Workflow run fetches — bounded concurrency via pooledAllSettled; skip if a
+  // secondary rate limit triggered during the PR status fetch or an earlier run.
+  if (isSecondaryRateLimited()) {
+    if (_hotRuns.size > 0) hadErrors = true;
+  } else {
+    const runEntries = [..._hotRuns.entries()];
+    const runTasks = runEntries.map(([runId, descriptor]) => async () => {
+      if (isSecondaryRateLimited()) return null;
+      try {
+        return await fetchWorkflowRunById(octokit, { id: runId, ...descriptor });
+      } catch (err) {
+        if (isSecondaryRateLimitError(err)) {
+          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+        }
+        throw err;
+      }
+    });
+    const runResults = await pooledAllSettled(runTasks, HOT_RUNS_CONCURRENCY);
+    for (const result of runResults) {
+      if (result.status === "fulfilled") {
+        if (result.value === null) {
+          hadErrors = true;
+        } else {
+          runUpdates.set(result.value.id, result.value);
+        }
+      } else {
+        if (isUnauthorizedError(result.reason)) throw result.reason;
+        if (isSecondaryRateLimitError(result.reason)) {
+          recordSecondaryRateLimit(extractRetryAfterSeconds(result.reason));
+        }
+        hadErrors = true;
+        console.warn("[hot-poll] Workflow run fetch failed:", result.reason);
+        if (reportToSentry) {
+          captureException(result.reason, { tags: { source: "hot-poll-run-fetch" } });
+        }
       }
     }
   }

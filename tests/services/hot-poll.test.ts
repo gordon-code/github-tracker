@@ -2382,4 +2382,32 @@ describe("createHotPollCoordinator secondary rate limit pause", () => {
       vi.useRealTimers();
     }
   });
+
+  it("short-circuits hot workflow run fetches mid-tick when fetchHotPRStatus hits a secondary rate limit", async () => {
+    const requestFn = vi.fn(() => Promise.resolve({
+      data: { id: 10, status: "in_progress", conclusion: null, updated_at: "2026-01-01T00:05:00Z", completed_at: null },
+      headers: {},
+    }));
+    const graphqlFn = vi.fn(() => Promise.reject(
+      Object.assign(new Error("You have exceeded a secondary rate limit"), {
+        status: 403,
+        response: { status: 403, headers: { "retry-after": "60" } },
+      }),
+    ));
+    mockGetClient.mockReturnValue(makeOctokit(requestFn, graphqlFn));
+    rebuildHotSets({
+      ...emptyData,
+      pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_hot_rl" })],
+      workflowRuns: [makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" })],
+    });
+
+    try {
+      const result = await fetchHotData();
+      expect(result.hadErrors).toBe(true);
+      expect(graphqlFn).toHaveBeenCalledTimes(1);
+      expect(requestFn).not.toHaveBeenCalled();
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
 });

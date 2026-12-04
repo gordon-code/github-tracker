@@ -1580,7 +1580,8 @@ async function runSingleSearchWithRepoSplit(
  * still fails retryably. While nothing has resolved yet, requires two disjoint
  * failing leaf slices (e.g., head and tail, or a trailing leaf chunk plus the next
  * chunk's head) before concluding a broad outage — unless this is the sole
- * non-splittable chunk. Returns true when outage criteria are met.
+ * non-splittable chunk. Returns the failing error when outage criteria are met,
+ * or null otherwise.
  */
 async function searchChunkWithFallback(
   ctx: FallbackBatchContext,
@@ -3584,6 +3585,9 @@ export async function fetchWorkflowRuns(
   const targetRunsPerRepo = maxWorkflows * maxRuns;
   const perPage = Math.min(Math.max(targetRunsPerRepo + 5, 20), 100);
 
+  if (repos.length === 0) {
+    return { workflowRuns: [], errors: [] };
+  }
   if (isSecondaryRateLimited()) {
     return {
       workflowRuns: [],
@@ -3720,6 +3724,7 @@ export async function fetchHotPRStatus(
 ): Promise<{ results: Map<number, HotPRStatusUpdate>; hadErrors: boolean }> {
   const results = new Map<number, HotPRStatusUpdate>();
   if (nodeIds.length === 0) return { results, hadErrors: false };
+  if (isSecondaryRateLimited()) return { results, hadErrors: true };
 
   // Same batch size as heavy backfill: HOT_PR_STATUS_QUERY requests the same
   // mergeStateStatus + statusCheckRollup fields that time out at larger batch sizes.
@@ -3755,18 +3760,35 @@ export async function fetchHotPRStatus(
     }
   };
 
-  const settled = await Promise.allSettled(batches.map(async (batch) => {
-    const response = await octokit.graphql<HotPRStatusResponse>(HOT_PR_STATUS_QUERY, { ids: batch, request: { apiSource: "hotPRStatus" } });
-    if (response.rateLimit) {
-      updateGraphqlRateLimit(response.rateLimit);
-    }
-    ingestHotNodes(response.nodes);
-  }));
+  const settled = await pooledAllSettled(
+    batches.map((batch) => async () => {
+      if (isSecondaryRateLimited()) {
+        hadErrors = true;
+        return;
+      }
+      try {
+        const response = await octokit.graphql<HotPRStatusResponse>(HOT_PR_STATUS_QUERY, { ids: batch, request: { apiSource: "hotPRStatus" } });
+        if (response.rateLimit) {
+          updateGraphqlRateLimit(response.rateLimit);
+        }
+        ingestHotNodes(response.nodes);
+      } catch (err) {
+        if (isSecondaryRateLimitError(err)) {
+          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+        }
+        throw err;
+      }
+    }),
+    MAX_FALLBACK_SEARCH_CONCURRENCY,
+  );
 
   for (const s of settled) {
     if (s.status === "rejected") {
       // Token is invalid — let the caller trigger re-auth instead of retrying forever.
       if (isUnauthorizedError(s.reason)) throw s.reason;
+      if (isSecondaryRateLimitError(s.reason)) {
+        recordSecondaryRateLimit(extractRetryAfterSeconds(s.reason));
+      }
       hadErrors = true;
       console.warn("[hot-poll] PR status batch failed:", s.reason);
       if (options?.reportToSentry) {
