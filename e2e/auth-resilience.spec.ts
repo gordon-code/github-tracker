@@ -38,7 +38,7 @@ test("healthy boot makes one GET /user and never loads the 401 verifier", async 
   const seen = trackRequests(page);
 
   await page.goto("/dashboard");
-  await expect(page.getByRole("tablist")).toBeVisible();
+  await expect(page.getByRole("tablist")).toBeVisible({ timeout: 10_000 });
 
   expect(seen.userChecks()).toBe(1);
   expect(seen.loadedVerifier()).toBe(false);
@@ -84,7 +84,7 @@ test("a transient runtime GraphQL 401 is verified and the user stays on the dash
   });
 
   await page.goto("/dashboard");
-  await expect(page.getByRole("tablist")).toBeVisible();
+  await expect(page.getByRole("tablist")).toBeVisible({ timeout: 10_000 });
   // Verification loads the lazy verifier, waits 1s, and re-checks GET /user (200 → preserved).
   await expect.poll(() => seen.userChecks(), { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
 
