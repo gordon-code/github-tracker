@@ -12,6 +12,8 @@ import {
 import { getClient } from "../../src/app/services/github";
 import { pushNotification, dismissNotificationBySource } from "../../src/app/lib/errors";
 import { captureException } from "../../src/app/lib/sentry-facade";
+import { isSecondaryRateLimited, resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
+import { makeSecondaryRateLimitError } from "../helpers/index";
 
 const mockUpdateGraphqlRateLimit = vi.fn();
 vi.mock("../../src/app/services/github", () => ({
@@ -61,6 +63,25 @@ function makeOctokit(graphqlImpl: (query: string, variables: unknown) => Promise
 beforeEach(() => {
   vi.clearAllMocks();
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
+});
+
+describe("fetchDepPRBodies — secondary rate limit mid-fetch", () => {
+  it("records a GraphQL cooldown, does not split-retry, and reports every id as skipped", async () => {
+    const ids = Array.from({ length: NODES_BATCH_SIZE }, (_, i) => `PR_${i}`);
+    const octokit = makeOctokit(async () => {
+      throw makeSecondaryRateLimitError();
+    });
+
+    const result = await fetchDepPRBodies(octokit, ids);
+
+    expect(octokit.graphql).toHaveBeenCalledTimes(1);
+    expect(result.bodies.size).toBe(0);
+    expect(result.failedIds.size).toBe(0);
+    expect(result.skippedIds).toEqual(new Set(ids));
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(captureException).not.toHaveBeenCalled();
+  });
 });
 
 describe("fetchDepPRBodies — empty input", () => {

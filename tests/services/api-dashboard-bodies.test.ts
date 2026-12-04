@@ -13,6 +13,12 @@ import {
 import { getClient } from "../../src/app/services/github";
 import { pushNotification, dismissNotificationBySource } from "../../src/app/lib/errors";
 import { captureException } from "../../src/app/lib/sentry-facade";
+import { makeSecondaryRateLimitError } from "../helpers/index";
+import {
+  isSecondaryRateLimited,
+  recordSecondaryRateLimit,
+  resetSecondaryRateLimit,
+} from "../../src/app/lib/secondary-rate-limit";
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
@@ -67,9 +73,133 @@ function makeOctokit(graphqlImpl: (query: string, variables: unknown) => Promise
 beforeEach(() => {
   vi.clearAllMocks();
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
 });
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe("fetchDashboardIssueBodies — secondary rate limit", () => {
+  it("records a GraphQL cooldown, does not split-retry, and reports the batch as skipped (not failed) on a 403 secondary limit", async () => {
+    const ids = Array.from({ length: NODES_BATCH_SIZE }, (_, i) => `N_${i}`);
+    expect(ids.length).toBeGreaterThan(MIN_SPLIT_BATCH_SIZE); // would be split for a transient 5xx
+    const octokit = makeOctokit(async () => { throw makeSecondaryRateLimitError(403); });
+
+    const result = await fetchDashboardIssueBodies(octokit, ids);
+
+    expect(octokit.graphql).toHaveBeenCalledTimes(1);
+    expect(result.bodies.size).toBe(0);
+    expect(result.failedIds.size).toBe(0);
+    expect(result.skippedIds).toEqual(new Set(ids));
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(isSecondaryRateLimited("rest")).toBe(false);
+    expect(captureException).not.toHaveBeenCalled();
+  });
+
+  it("on HTTP 429 in one batch keeps the other batch's bodies and never splits", async () => {
+    const batchA = Array.from({ length: NODES_BATCH_SIZE }, (_, i) => `A_${i}`);
+    const batchB = Array.from({ length: NODES_BATCH_SIZE }, (_, i) => `B_${i}`);
+    const octokit = makeOctokit(async (_query, variables) => {
+      const { ids } = variables as { ids: string[] };
+      if (ids[0] === "A_0") throw makeSecondaryRateLimitError(429);
+      return { nodes: ids.map((id) => ({ id, body: `body-${id}` })), rateLimit: makeRateLimit() };
+    });
+
+    const result = await fetchDashboardIssueBodies(octokit, [...batchA, ...batchB]);
+
+    expect(octokit.graphql).toHaveBeenCalledTimes(2);
+    expect(result.skippedIds).toEqual(new Set(batchA));
+    expect(result.failedIds.size).toBe(0);
+    expect(result.bodies.size).toBe(batchB.length);
+    expect(result.bodies.get("B_0")).toBe("body-B_0");
+  });
+
+  it("does not count cooldown-skipped fetches toward the consecutive-failure notification", async () => {
+    recordSecondaryRateLimit("graphql", 60);
+    const octokit = makeOctokit(async () => ({ nodes: [], rateLimit: makeRateLimit() }));
+    vi.mocked(getClient).mockReturnValue(octokit);
+
+    for (let i = 0; i < BODY_FETCH_NOTIFICATION_THRESHOLD + 1; i++) {
+      const result = await fetchDashboardIssueBodies(octokit, ["N_1"]);
+      expect(result.skippedIds).toEqual(new Set(["N_1"]));
+    }
+
+    expect(octokit.graphql).not.toHaveBeenCalled();
+    expect(pushNotification).not.toHaveBeenCalled();
+  });
+
+  it("leaves the consecutive-failure streak unchanged across a cooldown-skipped call", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      resetBodyFetchFailures("dashboardBodies");
+      vi.mocked(dismissNotificationBySource).mockClear();
+      // A single id is <= MIN_SPLIT_BATCH_SIZE, so a 502 fails the id without a split retry.
+      expect(1).toBeLessThanOrEqual(MIN_SPLIT_BATCH_SIZE);
+      const failingOctokit = makeOctokit(async () => {
+        throw Object.assign(new Error("502 Bad Gateway"), { status: 502 });
+      });
+      vi.mocked(getClient).mockReturnValue(failingOctokit);
+
+      // Push the streak to THRESHOLD - 1 via real failures.
+      for (let i = 0; i < BODY_FETCH_NOTIFICATION_THRESHOLD - 1; i++) {
+        const failed = await fetchDashboardIssueBodies(failingOctokit, ["N_1"]);
+        expect(failed.failedIds).toEqual(new Set(["N_1"]));
+      }
+      expect(pushNotification).not.toHaveBeenCalled();
+      const callsBeforeSkip = vi.mocked(failingOctokit.graphql).mock.calls.length;
+
+      // A call that lands inside a cooldown makes no request and doesn't touch the streak.
+      recordSecondaryRateLimit("graphql", 60);
+      const skipped = await fetchDashboardIssueBodies(failingOctokit, ["N_1"]);
+      expect(skipped.skippedIds).toEqual(new Set(["N_1"]));
+      expect(skipped.failedIds.size).toBe(0);
+      expect(failingOctokit.graphql).toHaveBeenCalledTimes(callsBeforeSkip);
+      expect(pushNotification).not.toHaveBeenCalled();
+      expect(dismissNotificationBySource).not.toHaveBeenCalled();
+
+      // Once the cooldown clears, one more real failure reaches the threshold (streak was not reset
+      // by the skip, nor advanced past the threshold by it).
+      resetSecondaryRateLimit();
+      await fetchDashboardIssueBodies(failingOctokit, ["N_1"]);
+      expect(pushNotification).toHaveBeenCalledTimes(1);
+      expect(pushNotification).toHaveBeenCalledWith(
+        "dashboardBodies",
+        expect.stringContaining("could not be loaded"),
+        "warning",
+        true,
+        undefined,
+        { silentToast: true },
+      );
+    } finally {
+      resetBodyFetchFailures("dashboardBodies");
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("keeps bodies resolved from partial err.data.nodes and reports only the remaining ids as skipped when a batch rejects with a secondary limit", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const ids = Array.from({ length: NODES_BATCH_SIZE }, (_, i) => `N_${i}`);
+      const resolved = ids.slice(0, 10);
+      const octokit = makeOctokit(async () => {
+        throw Object.assign(makeSecondaryRateLimitError(), {
+          data: { nodes: resolved.map((id) => ({ id, body: `body-${id}` })) },
+        });
+      });
+
+      const result = await fetchDashboardIssueBodies(octokit, ids);
+
+      expect(octokit.graphql).toHaveBeenCalledTimes(1);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      expect([...result.bodies.keys()]).toEqual(resolved);
+      expect(result.bodies.get("N_0")).toBe("body-N_0");
+      expect(result.skippedIds).toEqual(new Set(ids.slice(10)));
+      expect(result.failedIds.size).toBe(0);
+      expect(captureException).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
 
 describe("fetchDashboardIssueBodies — empty input", () => {
   it("returns an empty Map immediately without calling graphql", async () => {

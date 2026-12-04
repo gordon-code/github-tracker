@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createSignal } from "solid-js";
 import { render, screen, waitFor, fireEvent } from "@solidjs/testing-library";
 import userEvent from "@testing-library/user-event";
-import { makeIssue, makePullRequest, makeWorkflowRun } from "../helpers/index";
+import { makeIssue, makePullRequest, makeWorkflowRun, makeSecondaryRateLimitError } from "../helpers/index";
 import type { DashboardData } from "../../src/app/services/poll";
 import type { HotPRStatusUpdate, HotWorkflowRunUpdate } from "../../src/app/services/api";
 import { GRAPHQL_BODY_FETCH_TIMEOUT_MS } from "../../src/app/services/api";
@@ -557,6 +557,218 @@ describe("DashboardPage — tab badge counts", () => {
 });
 
 describe("DashboardPage — data flow", () => {
+  const selectRepos = (...fullNames: string[]): void => {
+    configStore.updateConfig({
+      selectedRepos: fullNames.map((fullName) => {
+        const [owner, name] = fullName.split("/");
+        return { owner, name, fullName };
+      }),
+    });
+  };
+
+  it("keeps previously loaded items when a secondary rate limit interrupts a refresh", async () => {
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [
+        makeIssue({ id: 1, title: "Loaded issue alpha" }),
+        makeIssue({ id: 2, title: "Loaded issue beta" }),
+      ],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      screen.getByText("2 issues");
+    });
+
+    // The interrupted refresh only got as far as issue 2 (updated) and a new issue 3.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [
+        makeIssue({ id: 2, title: "Loaded issue beta (updated)" }),
+        makeIssue({ id: 3, title: "New issue gamma" }),
+      ],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+    await capturedFetchAll?.();
+
+    await waitFor(() => {
+      screen.getByText("3 issues");
+    });
+
+    // A clean refresh afterwards replaces the list as usual.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 3, title: "New issue gamma" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await capturedFetchAll?.();
+
+    await waitFor(() => {
+      screen.getByText("1 issue");
+    });
+  });
+
+  it("keeps previous workflow runs only for repos the REST-interrupted refresh skipped, and replaces issues", async () => {
+    const user = userEvent.setup();
+    selectRepos("owner/repo", "owner/other");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 1, title: "Issue one" }), makeIssue({ id: 2, title: "Issue two" })],
+      pullRequests: [],
+      workflowRuns: [
+        makeWorkflowRun({ id: 20, name: "CI pipeline", workflowId: 100 }),
+        makeWorkflowRun({ id: 21, name: "Deploy job", workflowId: 101, repoFullName: "owner/other" }),
+      ],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+    await user.click(screen.getByText("Actions"));
+    await user.click(await screen.findByText("owner/repo"));
+    await user.click(await screen.findByText("owner/other"));
+    await waitFor(() => {
+      expect(screen.getAllByText("CI pipeline").length).toBeGreaterThan(0);
+      expect(screen.getAllByText("Deploy job").length).toBeGreaterThan(0);
+    });
+
+    // REST was cut short: owner/repo returned a new run set, owner/other was skipped.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 3, title: "Issue three" })],
+      pullRequests: [],
+      workflowRuns: [makeWorkflowRun({ id: 22, name: "Lint job", workflowId: 102 })],
+      errors: [],
+      rateLimitInterrupted: { graphql: false, rest: true },
+    });
+    await capturedFetchAll?.();
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Lint job").length).toBeGreaterThan(0);
+      // owner/repo's fetched runs are authoritative, so its old run is dropped.
+      expect(screen.queryByText("CI pipeline")).toBeNull();
+      // owner/other returned nothing, so its previous run is kept.
+      expect(screen.getAllByText("Deploy job").length).toBeGreaterThan(0);
+      // Issues were not interrupted, so they are replaced rather than merged (2 -> 1).
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+  });
+
+  it("drops previously loaded items from repos that are no longer polled when merging an interrupted refresh", async () => {
+    selectRepos("owner/repo", "owner/gone");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [
+        makeIssue({ id: 1, title: "Kept issue" }),
+        makeIssue({ id: 2, title: "Deselected issue", repoFullName: "owner/gone" }),
+      ],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 3, title: "New issue" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+    await capturedFetchAll?.();
+
+    await waitFor(() => {
+      // Issue 1 (still polled) is kept, issue 2 (deselected repo) is dropped, issue 3 is new.
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+  });
+
+  it("stops keeping previous items after 3 interrupted refreshes in a row", async () => {
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 1, title: "Issue one" }), makeIssue({ id: 2, title: "Issue two" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 3, title: "Issue three" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+    for (let i = 0; i < 3; i++) await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("3");
+    });
+
+    // The 4th consecutive interrupted refresh shows only what was fetched.
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+  });
+
+  it("replaces workflow runs but keeps previous issues when only the GraphQL scope was interrupted", async () => {
+    const user = userEvent.setup();
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 1, title: "Issue one" }), makeIssue({ id: 2, title: "Issue two" })],
+      pullRequests: [],
+      workflowRuns: [
+        makeWorkflowRun({ id: 20, name: "CI pipeline", workflowId: 100 }),
+        makeWorkflowRun({ id: 21, name: "Deploy job", workflowId: 101 }),
+      ],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+    await user.click(screen.getByText("Actions"));
+    await user.click(await screen.findByText("owner/repo"));
+    await waitFor(() => {
+      expect(screen.getAllByText("CI pipeline").length).toBeGreaterThan(0);
+    });
+
+    // GraphQL was cut short; REST completed with a different set of runs.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 3, title: "Issue three" })],
+      pullRequests: [],
+      workflowRuns: [makeWorkflowRun({ id: 22, name: "Lint job", workflowId: 102 })],
+      errors: [],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+    await capturedFetchAll?.();
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Lint job").length).toBeGreaterThan(0);
+      // Runs come from the completed REST fetch, so earlier runs are dropped, not merged.
+      expect(screen.queryByText("CI pipeline")).toBeNull();
+      expect(screen.queryByText("Deploy job")).toBeNull();
+      // Issues were interrupted, so previous ones are kept (2 + 1 new).
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("3");
+    });
+  });
+
   it("passes fetched issues to IssuesTab", async () => {
     const issues = [
       makeIssue({ id: 1, title: "Fetched issue alpha" }),
@@ -1143,6 +1355,42 @@ describe("DashboardPage — tracked tab", () => {
     await waitFor(() => {
       expect(viewStore.viewState.trackedItems.length).toBe(0);
     });
+  });
+
+  it("does not prune tracked items after a refresh interrupted by a secondary rate limit", async () => {
+    // Item 998 is absent only because its search chunk was skipped — no error entries.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+    render(() => <DashboardPage />);
+    // Let the initial (interrupted) fetch land before tracking anything.
+    await waitFor(() => {
+      expect(pollService.fetchAllData).toHaveBeenCalledTimes(1);
+    });
+    await capturedFetchAll?.();
+    configStore.updateConfig({
+      enableTracking: true,
+      selectedRepos: [{ owner: "org", name: "repo", fullName: "org/repo" }],
+    });
+    viewStore.updateViewState({
+      trackedItems: [{
+        id: 998,
+        number: 98,
+        type: "issue" as const,
+        source: "github" as const,
+        repoFullName: "org/repo",
+        title: "Skipped by the rate limit",
+        addedAt: Date.now(),
+      }],
+    });
+    _resetHasFetchedFresh(true);
+    await capturedFetchAll?.();
+
+    expect(viewStore.viewState.trackedItems.map((t) => t.id)).toEqual([998]);
   });
 
   it("preserves tracked items from deselected repos", async () => {
@@ -3059,6 +3307,99 @@ describe("DashboardPage — pruneJiraCustomOrder on refresh", () => {
     await flushPromises();
 
     expect(freshView.viewState.jiraCustomOrder).toEqual(["PROJ-1", "PROJ-2", "PROJ-3"]);
+  });
+});
+
+// ── Dependencies tab — depBodies effect and GraphQL secondary rate limit ───────
+
+describe("DashboardPage — depBodies effect during a GraphQL secondary rate limit", () => {
+  function makeDepPR() {
+    return makePullRequest({
+      id: 100,
+      nodeId: "PR_A",
+      repoFullName: "owner/repo",
+      title: "Update dependency some-pkg",
+      userLogin: "dependabot[bot]",
+      headRef: "dependabot/npm_and_yarn/some-pkg",
+    });
+  }
+
+  function mockRefreshWith(depPR: ReturnType<typeof makeDepPR>) {
+    // Fresh array each time so Solid's store sees a reference change and re-runs the effect.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [],
+      pullRequests: [depPR],
+      workflowRuns: [],
+      errors: [],
+    });
+  }
+
+  it("does not call the body fetch while a GraphQL cooldown is active, and fetches on the next refresh once it clears", async () => {
+    const rl = await import("../../src/app/lib/secondary-rate-limit");
+    rl.resetSecondaryRateLimit();
+    rl.recordSecondaryRateLimit("graphql", 60);
+    try {
+      const graphqlSpy = vi.fn().mockResolvedValue({
+        nodes: [{ databaseId: 100, body: "not a renovate table" }],
+        rateLimit: null,
+      });
+      vi.mocked(githubService.getClient).mockReturnValue(
+        { graphql: graphqlSpy } as unknown as ReturnType<typeof githubService.getClient>,
+      );
+      const depPR = makeDepPR();
+      mockRefreshWith(depPR);
+
+      render(() => <DashboardPage />);
+      await waitFor(() => expect(pollService.fetchAllData).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 50));
+      expect(graphqlSpy).not.toHaveBeenCalled();
+
+      // A refresh during the cooldown still skips the fetch.
+      mockRefreshWith(depPR);
+      await capturedFetchAll?.();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(graphqlSpy).not.toHaveBeenCalled();
+
+      // Cooldown elapses; the next refresh re-evaluates the effect and fetches.
+      rl.resetSecondaryRateLimit();
+      mockRefreshWith(depPR);
+      await capturedFetchAll?.();
+      await waitFor(() => expect(graphqlSpy).toHaveBeenCalledTimes(1));
+    } finally {
+      rl.resetSecondaryRateLimit();
+    }
+  });
+
+  it("retries a PR whose body fetch was skipped by a secondary limit on the next refresh after the cooldown clears, without the failure cooldown", async () => {
+    const rl = await import("../../src/app/lib/secondary-rate-limit");
+    rl.resetSecondaryRateLimit();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const graphqlSpy = vi.fn()
+        .mockRejectedValueOnce(makeSecondaryRateLimitError())
+        .mockResolvedValue({ nodes: [{ databaseId: 100, body: "not a renovate table" }], rateLimit: null });
+      vi.mocked(githubService.getClient).mockReturnValue(
+        { graphql: graphqlSpy } as unknown as ReturnType<typeof githubService.getClient>,
+      );
+      const depPR = makeDepPR();
+      mockRefreshWith(depPR);
+
+      render(() => <DashboardPage />);
+      // First attempt is rejected with a secondary rate limit -> cooldown recorded, PR skipped.
+      await waitFor(() => expect(graphqlSpy).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(rl.isSecondaryRateLimited("graphql")).toBe(true));
+      await new Promise((r) => setTimeout(r, 100));
+
+      // Cooldown clears. DEP_BODY_FAILURE_COOLDOWN_MS has NOT elapsed (real clock), so a
+      // retry here proves the skipped PR wasn't put on the per-PR failure cooldown.
+      rl.resetSecondaryRateLimit();
+      mockRefreshWith(depPR);
+      await capturedFetchAll?.();
+      await waitFor(() => expect(graphqlSpy).toHaveBeenCalledTimes(2));
+    } finally {
+      warnSpy.mockRestore();
+      rl.resetSecondaryRateLimit();
+    }
   });
 });
 
@@ -5985,6 +6326,71 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
     await waitFor(() => expect(graphqlSpy).toHaveBeenCalledTimes(3));
   });
 
+  it("keeps existing abandonedDepsMap when a GraphQL secondary-rate-limit cooldown skips fetching a replaced dashboard issue's body", async () => {
+    const user = userEvent.setup();
+    const dashIssue = (id: number, nodeId: string) => makeIssue({
+      id,
+      number: id,
+      title: "Dependency Dashboard",
+      userLogin: "renovate[bot]",
+      nodeId,
+      repoFullName: "owner/repo",
+      state: "OPEN",
+      updatedAt: "2026-04-01T00:00:00Z",
+    });
+
+    const graphqlSpy = vi.fn().mockResolvedValueOnce({
+      nodes: [
+        {
+          id: "DASH_RL_OLD",
+          body: [
+            "## Abandoned",
+            "",
+            "| Datasource | Package | Last Updated |",
+            "| --- | --- | --- |",
+            "| npm | axios | 2020-01-01 |",
+          ].join("\n"),
+        },
+      ],
+      rateLimit: null,
+    });
+    vi.mocked(githubService.getClient).mockReturnValue(
+      { graphql: graphqlSpy } as unknown as ReturnType<typeof githubService.getClient>
+    );
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [dashIssue(27, "DASH_RL_OLD")],
+      pullRequests: [depPRInRepo()],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => expect(graphqlSpy).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("tab", { name: /Dependencies/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/abandoned/i)).toBeDefined();
+    });
+
+    const { recordSecondaryRateLimit, resetSecondaryRateLimit } = await import("../../src/app/lib/secondary-rate-limit");
+    try {
+      // Renovate replaced its dashboard issue (new, uncached node) while GraphQL is cooling down.
+      recordSecondaryRateLimit("graphql", 60);
+      vi.mocked(pollService.fetchAllData).mockResolvedValue({
+        issues: [dashIssue(28, "DASH_RL_NEW")],
+        pullRequests: [depPRInRepo()],
+        workflowRuns: [],
+        errors: [],
+      });
+      await capturedFetchAll!();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(graphqlSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/abandoned/i)).toBeDefined();
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
   it("persists parsed _dashboardBodyCache to localStorage ('github-tracker:dashboard-bodies'), hydrates via seedCachedDashboardBodies() before the first refresh resolves across vi.resetModules() with 0 GraphQL calls, and removes it on onAuthCleared", async () => {
     const user = userEvent.setup();
     const dashIssue = makeIssue({
@@ -8041,6 +8447,30 @@ describe("DashboardPage — GitHub API outage pause & recovery", () => {
     } finally {
       fetchOrgsSpy.mockRestore();
     }
+  });
+
+  it("clears the loading skeleton via onRateLimitPaused when a GraphQL cooldown blocks the first refresh", async () => {
+    let capturedOnRateLimitPaused: (() => void) | null = null;
+    vi.mocked(pollService.createPollCoordinator).mockImplementation(
+      (_getInterval, _fetchAll, options?: { onRateLimitPaused?: () => void }) => {
+        capturedOnRateLimitPaused = options?.onRateLimitPaused ?? null;
+        return {
+          isRefreshing: () => false,
+          lastRefreshAt: () => null,
+          manualRefresh: vi.fn(),
+          destroy: vi.fn(),
+        };
+      },
+    );
+
+    render(() => <DashboardPage />);
+    expect(capturedOnRateLimitPaused).toBeTypeOf("function");
+    expect(screen.getByRole("status")).toBeDefined();
+
+    capturedOnRateLimitPaused!();
+    await waitFor(() => {
+      expect(screen.queryByRole("status")).toBeNull();
+    });
   });
 
   it("preserves hydrated snapshot items and lastRefreshedAt when onOutagePaused() is invoked", async () => {

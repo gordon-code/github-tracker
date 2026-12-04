@@ -1864,7 +1864,9 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       expect(err1).toBeUndefined();
       expect(res1?.status).toBe(200);
       expect(mockFetch1).toHaveBeenCalledTimes(2);
-      expect(isSecondaryRateLimited()).toBe(false);
+      // The inline wait recorded a 5s REST cooldown, which has expired by the retry.
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
       expect(
         getNotifications().some(
           (n) => n.source === "rate-limit" && /Secondary rate limit — retrying in 5s/.test(n.message)
@@ -1895,14 +1897,17 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       expect(err2).toBeInstanceOf(Error);
       expect((err2 as Error).message).toMatch(/secondary rate limit/i);
       expect(mockFetch2).toHaveBeenCalledTimes(1);
-      expect(isSecondaryRateLimited()).toBe(true);
-      expect(getSecondaryRateLimitRemainingMs()).toBeGreaterThan(50_000);
+      expect(isSecondaryRateLimited("rest")).toBe(true);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+      expect(getSecondaryRateLimitRemainingMs("rest")).toBeGreaterThan(50_000);
       resetSecondaryRateLimit();
+      // Not retrying inline: the notification describes the pause, not a retry.
       expect(
         getNotifications().some(
-          (n) => n.source === "rate-limit" && /Secondary rate limit — retrying in 60s/.test(n.message)
+          (n) => n.source === "rate-limit" && /pausing REST sync for \d+s/.test(n.message)
         )
       ).toBe(true);
+      expect(getNotifications().some((n) => /retrying in 60s/.test(n.message))).toBe(false);
 
       clearNotifications();
 
@@ -1930,7 +1935,188 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       expect(err3).toBeInstanceOf(Error);
       expect((err3 as Error).message).toMatch(/secondary rate limit/i);
       expect(mockFetch3).toHaveBeenCalledTimes(1);
-      expect(isSecondaryRateLimited()).toBe(true);
+      expect(isSecondaryRateLimited("rest")).toBe(true);
+    } finally {
+      resetSecondaryRateLimit();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("pauses the request's API while an inline secondary-rate-limit retry waits", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const client = createGitHubClient("test-token");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+          status: 403,
+          headers: { "content-type": "application/json", "retry-after": "10" },
+        });
+      }
+      return new Response(JSON.stringify({ login: "octocat" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }));
+
+    try {
+      const pending = client.request("GET /user");
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Other REST callers see the cooldown while the throttled request waits to retry.
+      expect(isSecondaryRateLimited("rest")).toBe(true);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+      const { value, error } = await settleWithTimers(pending, 12_000);
+      expect(error).toBeUndefined();
+      expect(value?.status).toBe(200);
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+    } finally {
+      resetSecondaryRateLimit();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("escalates header-less secondary-limit cooldowns until a clean request succeeds", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const client = createGitHubClient("test-token");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const limited = () =>
+      new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+    const ok = () =>
+      new Response(JSON.stringify({ login: "octocat" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    try {
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.request("GET /user"), 1_000);
+      expect(getSecondaryRateLimitRemainingMs("rest")).toBeGreaterThan(55_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      // Second consecutive episode without a Retry-After doubles the cooldown.
+      await settleWithTimers(client.request("GET /user"), 1_000);
+      expect(getSecondaryRateLimitRemainingMs("rest")).toBeGreaterThan(115_000);
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      // A clean success ends the streak, so the next episode starts at 60s again.
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => ok()));
+      await settleWithTimers(client.request("GET /user"), 1_000);
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.request("GET /user"), 1_000);
+      const remaining = getSecondaryRateLimitRemainingMs("rest");
+      expect(remaining).toBeGreaterThan(55_000);
+      expect(remaining).toBeLessThanOrEqual(60_000);
+    } finally {
+      // afterEach restores real timers after advancing fakeTimeCursor past this test's clock.
+      resetSecondaryRateLimit();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("treats a 304 ETag revalidation as a clean request that resets the header-less backoff streak", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const client = createGitHubClient("test-token");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const limited = () =>
+      new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+    const notModified = () => new Response(null, { status: 304, headers: { etag: '"abc123"' } });
+
+    try {
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.request("GET /user"), 1_000);
+      expect(getSecondaryRateLimitRemainingMs("rest")).toBeGreaterThan(55_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+
+      // Conditional request answered with 304 between the two episodes.
+      const mockFetch304 = vi.fn().mockImplementation(async () => notModified());
+      vi.stubGlobal("fetch", mockFetch304);
+      const { error } = await settleWithTimers(
+        client.request("GET /user", { headers: { "If-None-Match": '"abc123"' } }),
+        1_000,
+      );
+      expect(mockFetch304).toHaveBeenCalledTimes(1);
+      expect((error as { status?: number } | undefined)?.status).toBe(304);
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+
+      // Second episode starts at 60s again rather than escalating to 120s.
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.request("GET /user"), 1_000);
+      const remaining = getSecondaryRateLimitRemainingMs("rest");
+      expect(remaining).toBeGreaterThan(55_000);
+      expect(remaining).toBeLessThanOrEqual(60_000);
+    } finally {
+      resetSecondaryRateLimit();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("only a clean GraphQL response resets the GraphQL backoff streak, not an HTTP 200 carrying errors", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const client = createGitHubClient("test-token");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const gqlOpts = { request: { retries: 0 } };
+    const limited = () =>
+      new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+    const jsonOk = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    const withErrors = () => jsonOk({ data: null, errors: [{ message: "x" }] });
+    const clean = () => jsonOk({ data: { viewer: { login: "x" } } });
+
+    try {
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.graphql("{ viewer { login } }", gqlOpts), 1_000);
+      expect(getSecondaryRateLimitRemainingMs("graphql")).toBeGreaterThan(55_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+
+      // HTTP 200 with a GraphQL errors array is not a clean response (it may hide a limit).
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => withErrors()));
+      await settleWithTimers(client.graphql("{ viewer { login } }", gqlOpts), 1_000);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+
+      // Streak survived, so the next header-less episode doubles to 120s.
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.graphql("{ viewer { login } }", gqlOpts), 1_000);
+      expect(getSecondaryRateLimitRemainingMs("graphql")).toBeGreaterThan(115_000);
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      // A clean data-only response ends the streak.
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => clean()));
+      const { value, error } = await settleWithTimers(client.graphql("{ viewer { login } }", gqlOpts), 1_000);
+      expect(error).toBeUndefined();
+      expect(value).toBeDefined();
+
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => limited()));
+      await settleWithTimers(client.graphql("{ viewer { login } }", gqlOpts), 1_000);
+      const remaining = getSecondaryRateLimitRemainingMs("graphql");
+      expect(remaining).toBeGreaterThan(55_000);
+      expect(remaining).toBeLessThanOrEqual(60_000);
+      // REST scope was never touched.
+      expect(isSecondaryRateLimited("rest")).toBe(false);
     } finally {
       resetSecondaryRateLimit();
       warnSpy.mockRestore();
@@ -1960,15 +2146,24 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       );
       expect(error).toBeInstanceOf(Error);
       expect((error as Error).message).toMatch(/Too Many Requests/i);
-      expect(isSecondaryRateLimited()).toBe(true);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+      // Honors the server's Retry-After (45s), less the time settleWithTimers advanced.
+      expect(getSecondaryRateLimitRemainingMs("graphql")).toBeGreaterThan(40_000);
+      expect(getSecondaryRateLimitRemainingMs("graphql")).toBeLessThanOrEqual(45_000);
 
-      // Token change via auth store resets the cooldown in syncClientWithToken
+      // The first client of a page load keeps a cooldown (restored from sessionStorage
+      // on reload); switching to a different token resets it in syncClientWithToken.
       const auth = await import("../../src/app/stores/auth");
-      recordSecondaryRateLimit(60);
-      expect(isSecondaryRateLimited()).toBe(true);
+      auth.setAuth({ access_token: "ghp_first_token" });
+      getClient();
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      recordSecondaryRateLimit("rest", 60);
+      expect(isSecondaryRateLimited("rest")).toBe(true);
       auth.setAuth({ access_token: "ghp_switched_token" });
       getClient();
-      expect(isSecondaryRateLimited()).toBe(false);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+      expect(isSecondaryRateLimited("rest")).toBe(false);
     } finally {
       vi.useRealTimers();
       const auth = await import("../../src/app/stores/auth");
