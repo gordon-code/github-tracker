@@ -37,6 +37,7 @@ import { resetSecondaryRateLimit, isSecondaryRateLimited, recordSecondaryRateLim
 import { clearCache } from "../../src/app/stores/cache";
 import { pushNotification } from "../../src/app/lib/errors";
 import { makePullRequest } from "../helpers/factories";
+import { makeSecondaryRateLimitError, waitUntilRateLimited } from "../helpers/secondary-rate-limit";
 
 import orgsFixture from "../fixtures/github-orgs.json";
 import reposFixture from "../fixtures/github-repos.json";
@@ -681,6 +682,79 @@ describe("fetchWorkflowRuns pagination", () => {
 
     // Only 1 page request should be made
     expect(requestCount).toBe(1);
+  });
+});
+
+// ── fetchWorkflowRuns secondary rate limit mid-flight ─────────────────────────
+
+describe("fetchWorkflowRuns secondary rate limit mid-flight", () => {
+  function makeRawRuns(count: number, startId: number) {
+    return Array.from({ length: count }, (_, i) => ({
+      id: startId + i,
+      name: `Workflow ${(i % 5) + 1}`,
+      status: "completed",
+      conclusion: "success",
+      event: "push",
+      workflow_id: 1001 + (i % 5),
+      head_sha: `sha-${startId + i}`,
+      head_branch: "main",
+      run_number: startId + i,
+      html_url: `https://github.com/octocat/x/actions/runs/${startId + i}`,
+      created_at: "2024-01-15T09:00:00Z",
+      updated_at: "2024-01-15T09:10:00Z",
+    }));
+  }
+
+  it("skips queued repos beyond the 20-wide pool and reports one paused error after an early repo hits a secondary limit", async () => {
+    const repos: RepoRef[] = Array.from({ length: 25 }, (_, i) => ({
+      owner: "octocat",
+      name: `rl-repo-${i}`,
+      fullName: `octocat/rl-repo-${i}`,
+    }));
+    const requestedRepos: string[] = [];
+    const octokit = {
+      request: vi.fn(async (_route: string, params?: unknown) => {
+        const { repo } = params as { repo: string };
+        requestedRepos.push(repo);
+        if (repo === "rl-repo-0") throw makeSecondaryRateLimitError();
+        await waitUntilRateLimited("rest");
+        return { data: { workflow_runs: makeRawRuns(1, 100), total_count: 1 }, headers: {} };
+      }),
+      paginate: { iterator: vi.fn() },
+    };
+
+    const res = await fetchWorkflowRuns(octokit as never, repos, 5, 3);
+
+    expect(isSecondaryRateLimited("rest")).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+    for (let i = 20; i < 25; i++) expect(requestedRepos).not.toContain(`rl-repo-${i}`);
+    expect(res.errors.filter((e) => /pausing workflow run fetches/.test(e.message))).toHaveLength(1);
+  });
+
+  it("does not request later pages once another repo hits a secondary limit", async () => {
+    // maxWorkflows=5, maxRuns=25 -> target 125 runs, per_page 100, so each repo wants page 2.
+    const repos: RepoRef[] = [
+      { owner: "octocat", name: "rl-a", fullName: "octocat/rl-a" },
+      { owner: "octocat", name: "rl-b", fullName: "octocat/rl-b" },
+    ];
+    const pagesRequested: string[] = [];
+    const octokit = {
+      request: vi.fn(async (_route: string, params?: unknown) => {
+        const { repo, page } = params as { repo: string; page: number };
+        pagesRequested.push(`${repo}:p${page}`);
+        if (repo === "rl-a" && page === 2) throw makeSecondaryRateLimitError();
+        if (repo === "rl-b") await waitUntilRateLimited("rest");
+        return { data: { workflow_runs: makeRawRuns(100, page * 1000), total_count: 150 }, headers: {} };
+      }),
+      paginate: { iterator: vi.fn() },
+    };
+
+    const res = await fetchWorkflowRuns(octokit as never, repos, 5, 25);
+
+    expect(pagesRequested).toContain("rl-a:p2");
+    expect(pagesRequested).toContain("rl-b:p1");
+    expect(pagesRequested).not.toContain("rl-b:p2");
+    expect(res.errors.filter((e) => /pausing workflow run fetches/.test(e.message))).toHaveLength(1);
   });
 });
 
@@ -1937,6 +2011,26 @@ describe("fetchPREnrichment — 25-node chunking, binary splitting, and light fa
         statusCode: 403,
         retryable: false,
       }),
+    ]);
+  });
+
+  it("reports a secondary rate limit as a non-retryable batch failure without sending it to Sentry", async () => {
+    const sentrySpy = vi.mocked(Sentry.captureException);
+    const octokit = makeOctokit(
+      async () => ({ data: {} }),
+      async () => {
+        throw makeSecondaryRateLimitError();
+      }
+    );
+
+    const nodeIds = Array.from({ length: 25 }, (_, i) => `PR_${i + 1}`);
+    const { errors } = await fetchPREnrichment(octokit as never, nodeIds);
+
+    expect(octokit.graphql).toHaveBeenCalledTimes(1);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(sentrySpy).not.toHaveBeenCalled();
+    expect(errors).toEqual([
+      expect.objectContaining({ repo: "backfill-batch-1/1", statusCode: 403, retryable: false }),
     ]);
   });
 
@@ -3606,6 +3700,86 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     ]);
   });
 
+  describe("search-window warning on the single-alias fallback path", () => {
+    const windowWarning = expect.stringMatching(/GitHub search returns only the first 1,000/);
+    const pageInfo = { hasNextPage: false, endCursor: null };
+
+    beforeEach(() => {
+      vi.mocked(pushNotification).mockClear();
+    });
+
+    /** Combined query 502s (retryable); each single-alias query reports the given issueCount. */
+    function makeFallbackOctokit(counts: { mixed: number; reviewRequested: number }) {
+      return makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+        const vars = variables as { q?: string; ids?: string[] };
+        if (vars.ids) {
+          return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+        }
+        if (query.includes("involved: search(")) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        const q = vars.q ?? "";
+        if (q.includes("involves:")) {
+          return {
+            search: {
+              issueCount: counts.mixed,
+              pageInfo,
+              nodes: [
+                { __typename: "Issue", ...makeIssueNode(101) },
+                { __typename: "PullRequest", ...makeLightPRNode(201) },
+              ],
+            },
+          };
+        }
+        if (q.includes("review-requested:")) {
+          return { search: { issueCount: counts.reviewRequested, pageInfo, nodes: [makeLightPRNode(202)] } };
+        }
+        throw new Error(`Unexpected query: ${q}`);
+      });
+    }
+
+    it("warns that items are hidden when the fallback's mixed (involves:) alias matched more than 1,000 items", async () => {
+      const octokit = makeFallbackOctokit({ mixed: 1200, reviewRequested: 1 });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(result.errors).toEqual([]);
+      expect(result.issues.map((i) => i.id)).toEqual([101]);
+      expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("does not warn when only the review-requested (kind: pr) alias matched more than 1,000 items", async () => {
+      const octokit = makeFallbackOctokit({ mixed: 1000, reviewRequested: 1200 });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(result.errors).toEqual([]);
+      expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([201, 202]);
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("does not warn for an unfiltered (monitored repos) search that matched more than 1,000 items", async () => {
+      const monitored = [{ owner: "org", name: "monitored", fullName: "org/monitored" }];
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+        const vars = variables as { ids?: string[] };
+        if (vars.ids) return { nodes: [] };
+        return {
+          issues: { issueCount: 1200, pageInfo, nodes: [makeIssueNode(701, "org/monitored")] },
+          prs: { issueCount: 1200, pageInfo, nodes: [] },
+          rateLimit: { limit: 5000, remaining: 4999, resetAt: "2026-01-01T01:00:00Z" },
+        };
+      });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, monitored, "octocat", {
+        monitoredRepos: monitored,
+      });
+
+      expect(result.errors).toEqual([]);
+      expect(result.issues.map((i) => i.id)).toEqual([701]);
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+  });
+
   it("binary-splits a failing individual search alias down to <= MIN_SEARCH_REPO_SPLIT_SIZE on CORS-masked Failed to fetch", async () => {
     const repos = makeRepos(20);
     const invChunkSizes: number[] = [];
@@ -4393,7 +4567,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
       // Only the very first combined call should hit GitHub; all tracked searches short-circuit immediately
       expect(graphqlCalls).toBe(1);
-      expect(isSecondaryRateLimited()).toBe(true);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
       expect(result.errors.some((e) => /secondary rate limit/i.test(e.message))).toBe(true);
 
       // fetchPREnrichment also short-circuits while secondary rate limit cooldown is active
@@ -4596,7 +4770,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
   it("pre-existing secondary rate limit cooldown prevents any search call from firing", async () => {
     resetSecondaryRateLimit();
-    recordSecondaryRateLimit(60);
+    recordSecondaryRateLimit("graphql", 60);
     let graphqlCalls = 0;
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
       graphqlCalls++;
@@ -4641,7 +4815,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
     expect(pageCalls).toBe(1);
-    expect(isSecondaryRateLimited()).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
     expect(result.issues.map((i) => i.id)).toEqual([2001]);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 429, retryable: false }),
@@ -4728,7 +4902,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       // Mid-flight 429 triggers cooldown
       throw429 = true;
       const rlRes = await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos });
-      expect(isSecondaryRateLimited()).toBe(true);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
       expect(rlRes.errors).toEqual([expect.objectContaining({ statusCode: 429, retryable: false })]);
     } finally {
       resetSecondaryRateLimit();
@@ -4922,7 +5096,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     }
   });
 
-  it("short-circuits runForkPRFallback (marking checkStatusStale), fetchDashboardIssueBodies, and fetchWorkflowRuns during secondary rate limit", async () => {
+  it("short-circuits runForkPRFallback (marking checkStatusStale) and fetchDashboardIssueBodies during a GraphQL secondary rate limit, but not REST workflow runs", async () => {
     const repos = makeRepos(2);
     let forkCalls = 0;
 
@@ -4959,7 +5133,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
       trackedUsers: [{ login: "alice", avatarUrl: "", name: null, type: "user" }],
     });
-    expect(isSecondaryRateLimited()).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
     expect(forkCalls).toBe(0);
     // Skipped fork PR must be marked checkStatusStale: true so it is not cached as settled
     expect(res.pullRequests[0].checkStatusStale).toBe(true);
@@ -4972,17 +5146,26 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
     const bodyRes = await fetchDashboardIssueBodies(bodyOctokit as never, ["I_1", "I_2"]);
     expect(bodyCalls).toBe(0);
-    expect(bodyRes.failedIds).toEqual(new Set(["I_1", "I_2"]));
+    // Skipped, not failed: no per-node failure cooldown and no failure streak.
+    expect(bodyRes.failedIds.size).toBe(0);
+    expect(bodyRes.skippedIds).toEqual(new Set(["I_1", "I_2"]));
 
-    // 3. fetchWorkflowRuns skips REST calls during cooldown
+    // 3. A GraphQL cooldown doesn't pause REST workflow run fetches
     let runsCalls = 0;
     const runsOctokit = makeOctokit(async () => {
       runsCalls++;
       return { data: { workflow_runs: [], total_count: 0 }, headers: {} };
     });
     const runsRes = await fetchWorkflowRuns(runsOctokit as never, repos, 5, 5);
+    expect(runsCalls).toBe(repos.length);
+    expect(runsRes.errors).toEqual([]);
+
+    // 4. A REST cooldown does
+    recordSecondaryRateLimit("rest", 60);
+    runsCalls = 0;
+    const pausedRes = await fetchWorkflowRuns(runsOctokit as never, [{ owner: "octocat", name: "paused-repo", fullName: "octocat/paused-repo" }], 5, 5);
     expect(runsCalls).toBe(0);
-    expect(runsRes.errors).toEqual([
+    expect(pausedRes.errors).toEqual([
       expect.objectContaining({ repo: "workflow-runs", statusCode: 403, retryable: false }),
     ]);
   });
@@ -5000,10 +5183,73 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
 
     const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
-    expect(isSecondaryRateLimited()).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
     expect(res.issues.map((i) => i.id)).toEqual([2401]);
     expect(res.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
     ]);
+  });
+
+  describe("involved search beyond GitHub's 1,000-result window", () => {
+    const windowWarning = expect.stringMatching(/GitHub search returns only the first 1,000/);
+
+    function involvedResponse(issueCount: number) {
+      return {
+        involved: {
+          issueCount,
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [{ __typename: "Issue", ...makeIssueNode(2501) }, { __typename: "PullRequest", ...makeLightPRNode(2502) }],
+        },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    }
+
+    beforeEach(() => {
+      vi.mocked(pushNotification).mockClear();
+    });
+
+    it("warns that items are hidden when the merged involved search matched more than 1,000 items", async () => {
+      // e.g. 600 issues + 600 PRs: neither type reaches SEARCH_RESULT_CAP, but GitHub returns only 1,000 combined.
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) =>
+        (variables as { ids?: string[] }).ids ? { nodes: [] } : involvedResponse(1200),
+      );
+
+      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("does not warn when the involved search matched 1,000 items or fewer", async () => {
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) =>
+        (variables as { ids?: string[] }).ids ? { nodes: [] } : involvedResponse(1000),
+      );
+
+      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("warns for a tracked `[bot]` variant's involved-only search", async () => {
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+        const vars = variables as { ids?: string[]; q?: string };
+        if (vars.ids) return { nodes: [] };
+        if (vars.q?.includes("involves:renovate[bot]")) {
+          return {
+            search: {
+              issueCount: 1500,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ __typename: "PullRequest", ...makeLightPRNode(2601) }],
+            },
+          };
+        }
+        return involvedResponse(1);
+      });
+
+      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat", {
+        trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
+      });
+
+      expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
   });
 });

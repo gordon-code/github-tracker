@@ -15,6 +15,7 @@ import * as githubMod from "../../src/app/services/github";
 import * as githubStatusMod from "../../src/app/services/github-status";
 import { recordSecondaryRateLimit, resetSecondaryRateLimit, isSecondaryRateLimited } from "../../src/app/lib/secondary-rate-limit";
 import { makePullRequest } from "../helpers/factories";
+import { pushApiErrors, rateLimitSkippedMessage } from "../../src/app/lib/api-errors";
 
 // Mock pushError and pushNotification so we can spy on them
 const mockPushError = vi.fn();
@@ -1487,24 +1488,197 @@ describe("createPollCoordinator", () => {
       });
     });
 
-    it("skips automatic polls during secondary rate limit cooldown and lets manualRefresh() bypass and clear it", async () => {
-      recordSecondaryRateLimit(60);
+    it("skips automatic polls and manualRefresh() during a GraphQL secondary rate limit cooldown, showing the time remaining", async () => {
+      recordSecondaryRateLimit("graphql", 60);
+      const fetchAll = makeFetchAll();
+      const onRateLimitPaused = vi.fn();
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(30), fetchAll, { onRateLimitPaused });
+          try {
+            await flushPromises();
+
+            // Initial automatic fetch skipped; with nothing loaded yet, the pause is explained
+            // and the dashboard's loading state is released.
+            expect(fetchAll).not.toHaveBeenCalled();
+            expect(onRateLimitPaused).toHaveBeenCalledTimes(1);
+            expect(mockPushNotification).toHaveBeenCalledWith(
+              "rate-limit",
+              expect.stringMatching(/refresh available in \d+s/),
+              "warning",
+              true,
+            );
+            mockPushNotification.mockClear();
+
+            // Manual refresh honors the cooldown: no fetch, cooldown intact, time remaining shown
+            coordinator.manualRefresh();
+            await flushPromises();
+            expect(fetchAll).not.toHaveBeenCalled();
+            expect(isSecondaryRateLimited("graphql")).toBe(true);
+            expect(mockPushNotification).toHaveBeenCalledWith(
+              "rate-limit",
+              expect.stringMatching(/refresh available in \d+s/),
+              "warning",
+              true,
+            );
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+      }
+    });
+
+    it("collapses every secondary-rate-limit error into one rate-limit warning, while other errors keep one entry per source", () => {
+      mockPushError.mockClear();
+      mockPushNotification.mockClear();
+      const paused = "GitHub secondary rate limit active — pausing search requests until cooldown expires";
+      pushApiErrors([
+        { repo: "light-batch-1/3", statusCode: 403, message: "You have exceeded a secondary rate limit", retryable: false },
+        { repo: "light-batch-2/3", statusCode: 403, message: paused, retryable: false },
+        { repo: "light-batch-3/3", statusCode: 403, message: paused, retryable: false },
+        { repo: "tracked-user:alice", statusCode: 403, message: paused, retryable: false },
+        { repo: "workflow-runs", statusCode: 403, message: "GitHub secondary rate limit active — pausing workflow run fetches until cooldown expires", retryable: false },
+        { repo: "org/a", statusCode: 502, message: "Bad Gateway", retryable: true },
+        { repo: "org/b", statusCode: 502, message: "Bad Gateway", retryable: true },
+      ]);
+
+      expect(mockPushError.mock.calls.map((c) => c[0])).toEqual(["org/a", "org/b"]);
+      expect(mockPushNotification).toHaveBeenCalledTimes(1);
+      // No cooldown active in this test, so the message has no countdown.
+      expect(mockPushNotification).toHaveBeenCalledWith("rate-limit", rateLimitSkippedMessage(0), "warning", true);
+      expect(rateLimitSkippedMessage(59_200)).toMatch(/will load in 60s$/);
+    });
+
+    it("shows one rate-limit warning when a poll cycle's fetchAll resolves with rate-limit errors under several repo labels", async () => {
+      mockPushError.mockClear();
+      mockPushNotification.mockClear();
+      const paused = "GitHub secondary rate limit active — pausing search requests until cooldown expires";
+      const fetchAll = makeFetchAll(() => Promise.resolve({
+        ...emptyData,
+        errors: [
+          { repo: "light-batch-1/3", statusCode: 403, message: paused, retryable: false },
+          { repo: "light-batch-2/3", statusCode: 403, message: paused, retryable: false },
+          { repo: "tracked-user:alice", statusCode: 403, message: paused, retryable: false },
+        ],
+      }));
+
+      await createRoot(async (dispose) => {
+        const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+        await flushPromises();
+
+        expect(fetchAll).toHaveBeenCalledTimes(1);
+        expect(mockPushError.mock.calls.filter((c) => c[1] === paused)).toHaveLength(0);
+        expect(mockPushNotification.mock.calls.filter((c) => c[0] === "rate-limit")).toEqual([
+          ["rate-limit", rateLimitSkippedMessage(0), "warning", true],
+        ]);
+
+        coordinator.destroy();
+        dispose();
+      });
+    });
+
+    it("keeps the automatic schedule when manualRefresh() is blocked by the GraphQL cooldown", async () => {
+      vi.useFakeTimers();
+      recordSecondaryRateLimit("graphql", 250);
+      const fetchAll = makeFetchAll();
+
+      try {
+        await createRoot(async (dispose) => {
+          // 300s interval: the first automatic tick lands at 270–330s (±30s jitter).
+          const coordinator = createPollCoordinator(makeGetInterval(300), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).not.toHaveBeenCalled();
+
+            vi.advanceTimersByTime(200_000);
+            coordinator.manualRefresh(); // blocked: cooldown runs until 250s
+            await flushPromises();
+            expect(fetchAll).not.toHaveBeenCalled();
+
+            // By 340s: the end-of-pause refresh (~251s) plus the original interval tick
+            // (270–330s). Restarting the timer at 200s would have pushed that tick to ~500s.
+            await vi.advanceTimersByTimeAsync(140_000);
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+            expect(fetchAll).toHaveBeenCalledWith(false);
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("refreshes once the GraphQL cooldown ends even when automatic refresh is Off", async () => {
+      vi.useFakeTimers();
+      recordSecondaryRateLimit("graphql", 90);
+      const fetchAll = makeFetchAll();
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(85_000);
+            expect(fetchAll).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+            expect(fetchAll).toHaveBeenCalledWith(false);
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("runs manualRefresh() normally once the GraphQL cooldown has expired", async () => {
+      vi.useFakeTimers();
+      recordSecondaryRateLimit("graphql", 30);
+      const fetchAll = makeFetchAll();
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          await flushPromises();
+          expect(fetchAll).not.toHaveBeenCalled();
+
+          vi.advanceTimersByTime(30_000);
+          coordinator.manualRefresh();
+          await flushPromises();
+          expect(fetchAll).toHaveBeenCalledTimes(1);
+          expect(fetchAll).toHaveBeenCalledWith(true);
+
+          coordinator.destroy();
+          dispose();
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not pause the full poll for a REST-only cooldown", async () => {
+      recordSecondaryRateLimit("rest", 60);
       const fetchAll = makeFetchAll();
 
       try {
         await createRoot(async (dispose) => {
           const coordinator = createPollCoordinator(makeGetInterval(30), fetchAll);
           await flushPromises();
-
-          // Initial automatic fetch skipped while secondary rate limit cooldown is active
-          expect(fetchAll).not.toHaveBeenCalled();
-
-          // Manual refresh clears the cooldown and executes fetchAll(true)
-          coordinator.manualRefresh();
-          await flushPromises();
-          expect(isSecondaryRateLimited()).toBe(false);
           expect(fetchAll).toHaveBeenCalledTimes(1);
-          expect(fetchAll).toHaveBeenCalledWith(true);
 
           coordinator.destroy();
           dispose();

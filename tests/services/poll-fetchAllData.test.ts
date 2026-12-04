@@ -169,6 +169,99 @@ describe("fetchAllData — first call", () => {
 
 // ── All fetches fail — errors aggregated ─────────────────────────────────────
 
+describe("fetchAllData — secondary rate limit interruption flag", () => {
+  async function setup() {
+    vi.resetModules();
+    const { getClient } = await import("../../src/app/services/github");
+    const api = await import("../../src/app/services/api");
+    const rl = await import("../../src/app/lib/secondary-rate-limit");
+    vi.mocked(getClient).mockReturnValue(makeMockOctokit() as unknown as ReturnType<typeof getClient>);
+    vi.mocked(api.fetchIssuesAndPullRequests).mockResolvedValue(emptyIssuesAndPrsResult);
+    vi.mocked(api.fetchWorkflowRuns).mockResolvedValue(emptyRunResult);
+    const { fetchAllData } = await import("../../src/app/services/poll");
+    return { api, rl, fetchAllData };
+  }
+
+  it("omits the flag on a clean fetch", async () => {
+    const { fetchAllData } = await setup();
+    const result = await fetchAllData();
+    expect(result.rateLimitInterrupted).toBeUndefined();
+  });
+
+  it("flags only GraphQL when a GraphQL secondary limit trips during the fetch", async () => {
+    const { api, rl, fetchAllData } = await setup();
+    vi.mocked(api.fetchIssuesAndPullRequests).mockImplementation(async () => {
+      rl.recordSecondaryRateLimit("graphql", 60);
+      return emptyIssuesAndPrsResult;
+    });
+
+    const result = await fetchAllData();
+
+    expect(result.rateLimitInterrupted).toEqual({ graphql: true, rest: false });
+  });
+
+  it("flags REST when a REST cooldown was already active at the start of the fetch", async () => {
+    const { rl, fetchAllData } = await setup();
+    rl.recordSecondaryRateLimit("rest", 60);
+
+    const result = await fetchAllData();
+
+    expect(result.rateLimitInterrupted).toEqual({ graphql: false, rest: true });
+  });
+
+  it("flags only REST when a REST secondary limit trips inside the workflow run fetch", async () => {
+    const { api, rl, fetchAllData } = await setup();
+    vi.mocked(api.fetchWorkflowRuns).mockImplementation(async () => {
+      rl.recordSecondaryRateLimit("rest", 60);
+      return emptyRunResult;
+    });
+
+    const result = await fetchAllData();
+
+    expect(result.rateLimitInterrupted).toEqual({ graphql: false, rest: true });
+  });
+
+  it("omits the REST flag when a REST cooldown is active but enableActions is false", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/app/stores/config", () => ({
+      config: {
+        selectedRepos: [{ owner: "octocat", name: "Hello-World", fullName: "octocat/Hello-World" }],
+        upstreamRepos: [],
+        trackedUsers: [],
+        maxWorkflowsPerRepo: 5,
+        maxRunsPerWorkflow: 3,
+        enableActions: false,
+      },
+    }));
+
+    try {
+      const { getClient } = await import("../../src/app/services/github");
+      const api = await import("../../src/app/services/api");
+      const rl = await import("../../src/app/lib/secondary-rate-limit");
+      vi.mocked(getClient).mockReturnValue(makeMockOctokit() as unknown as ReturnType<typeof getClient>);
+      vi.mocked(api.fetchIssuesAndPullRequests).mockResolvedValue(emptyIssuesAndPrsResult);
+      const { fetchAllData } = await import("../../src/app/services/poll");
+      rl.recordSecondaryRateLimit("rest", 60);
+
+      const result = await fetchAllData();
+
+      expect(api.fetchWorkflowRuns).not.toHaveBeenCalled();
+      // Actions are disabled, so REST isn't part of this fetch and can't have been interrupted.
+      expect(result.rateLimitInterrupted).toBeUndefined();
+    } finally {
+      // Restore the file-level config so later suites see the default (Actions enabled).
+      vi.doMock("../../src/app/stores/config", () => ({
+        config: {
+          selectedRepos: [{ owner: "octocat", name: "Hello-World", fullName: "octocat/Hello-World" }],
+          maxWorkflowsPerRepo: 5,
+          maxRunsPerWorkflow: 3,
+          enableActions: true,
+        },
+      }));
+    }
+  });
+});
+
 describe("fetchAllData — all fetches fail", () => {
   it("aggregates top-level errors when all fetches reject", async () => {
     vi.resetModules();

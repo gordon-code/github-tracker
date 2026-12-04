@@ -1065,9 +1065,39 @@ describe("createEventsPollCoordinator", () => {
     }
   });
 
-  it("skips events-poll ticks during secondary rate limit cooldown and resumes once cleared", async () => {
+  it("skips events-poll ticks during a REST secondary rate limit cooldown and resumes once cleared", async () => {
     mockFetchUserEvents.mockResolvedValue({ events: [], changed: false });
-    recordSecondaryRateLimit(60);
+    recordSecondaryRateLimit("rest", 60);
+
+    try {
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          vi.fn(),
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      expect(mockFetchUserEvents).not.toHaveBeenCalled();
+
+      resetSecondaryRateLimit();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+
+      coordinator!.destroy();
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("pauses the events feed during a GraphQL-only cooldown so new events aren't consumed without a targeted refresh", async () => {
+    mockFetchUserEvents.mockResolvedValue({ events: [], changed: false });
+    recordSecondaryRateLimit("graphql", 60);
 
     try {
       let coordinator: { destroy: () => void };
@@ -1105,7 +1135,51 @@ describe("createEventsPollCoordinator", () => {
       created_at: "2026-01-01T00:00:00Z",
     };
     mockFetchUserEvents.mockImplementation(async () => {
-      recordSecondaryRateLimit(60);
+      // A GraphQL cooldown alone still blocks the targeted (GraphQL search) refresh.
+      recordSecondaryRateLimit("graphql", 60);
+      return { events: [event], changed: true };
+    });
+    mockParseRepoEvents.mockReturnValue(
+      new Map([["owner/repo", makeRepoSummary({ repoFullName: "owner/repo" })]]),
+    );
+    const onTargetedData = vi.fn();
+
+    try {
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          onTargetedData,
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      coordinator!.destroy();
+
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+      expect(mockFetchIssuesAndPullRequests).not.toHaveBeenCalled();
+      expect(onTargetedData).not.toHaveBeenCalled();
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("skips targeted refresh when a REST secondary rate limit triggers while fetchUserEvents is in flight", async () => {
+    const event = {
+      id: "301",
+      type: "IssuesEvent",
+      actor: { id: 1, login: "user" },
+      repo: { id: 1, name: "owner/repo" },
+      payload: {},
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    mockFetchUserEvents.mockImplementation(async () => {
+      // The events feed itself is REST, so a REST cooldown tripping mid-fetch also blocks the refresh.
+      recordSecondaryRateLimit("rest", 60);
       return { events: [event], changed: true };
     });
     mockParseRepoEvents.mockReturnValue(

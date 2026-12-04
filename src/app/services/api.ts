@@ -146,6 +146,9 @@ export function mapWorkflowRun(run: RawWorkflowRun, repoFullName: string): Workf
 // while still minimizing round-trips for typical configs.
 export const SEARCH_REPO_BATCH_SIZE = 20;
 
+/** GitHub search returns at most the first 1,000 results of any single query. */
+const GITHUB_SEARCH_WINDOW = 1000;
+
 // Minimum repo-chunk size for binary splitting a search query that fails with a
 // retryable gateway/network error (e.g., CORS-masked 502/504 GraphQL timeout).
 export const MIN_SEARCH_REPO_SPLIT_SIZE = 10;
@@ -823,7 +826,7 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
   const request = retries === undefined ? { apiSource: source } : { apiSource: source, retries };
 
   while (true) {
-    if (isSecondaryRateLimited()) {
+    if (isSecondaryRateLimited("graphql")) {
       errors.push({ repo: batchLabel, ...makeRateLimitPausedError(), retryable: false });
       break;
     }
@@ -835,7 +838,7 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
       } catch (err) {
         if (isUnauthorizedError(err)) throw err;
         if (isSecondaryRateLimitError(err)) {
-          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+          recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
           const { statusCode, message } = extractRejectionError(err);
           errors.push({ repo: batchLabel, statusCode, message, retryable: false });
           break;
@@ -961,14 +964,14 @@ async function runForkPRFallback(
     }
   };
 
-  if (isSecondaryRateLimited()) {
+  if (isSecondaryRateLimited("graphql")) {
     markForkChunkStale(forkCandidates);
     return;
   }
 
   const forkChunks = chunkArray(forkCandidates, GRAPHQL_CHECK_BATCH_SIZE);
   const settled = await Promise.allSettled(forkChunks.map(async (forkChunk) => {
-    if (isSecondaryRateLimited()) {
+    if (isSecondaryRateLimited("graphql")) {
       markForkChunkStale(forkChunk);
       return;
     }
@@ -1011,7 +1014,7 @@ async function runForkPRFallback(
     } catch (err) {
       if (isUnauthorizedError(err)) throw err;
       if (isSecondaryRateLimitError(err)) {
-        recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+        recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
       }
       const errDataRaw = extractPartialGraphqlData<Record<string, unknown>>(err);
       if (errDataRaw?.rateLimit) {
@@ -1138,7 +1141,8 @@ function processMixedNode(
  * Executes a single 2-alias LIGHT_COMBINED_SEARCH_QUERY (`involved` + `prReviewReq`)
  * with partial-error handling, node processing, and pagination follow-ups. Uses
  * `retries: 0` so a gateway 502/504 timeout fails fast into the per-alias /
- * repo-splitting fallback in `graphqlLightCombinedSearch`.
+ * repo-splitting fallback in `graphqlLightCombinedSearch`. Resolves true when the
+ * `involved` search matched more items than GitHub's search window returns.
  */
 async function executeLightCombinedQuery(
   octokit: GitHubOctokit,
@@ -1153,7 +1157,7 @@ async function executeLightCombinedQuery(
   issueCap: number,
   prCap: number,
   source: ApiCallSource,
-): Promise<void> {
+): Promise<boolean> {
   let response: LightCombinedSearchResponse;
   let isPartial = false;
   try {
@@ -1165,7 +1169,7 @@ async function executeLightCombinedQuery(
   } catch (err) {
     const isSecondaryRl = isSecondaryRateLimitError(err);
     if (isSecondaryRl) {
-      recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+      recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
     }
     const partial = extractPartialGraphqlData<LightCombinedSearchResponse>(err);
     if (partial && (partial.involved || partial.prReviewReq)) {
@@ -1197,7 +1201,8 @@ async function executeLightCombinedQuery(
     processLightPRNode(node, prMap, nodeIdMap, source === "lightSearch");
   }
 
-  if (isPartial) return;
+  const searchWindowExceeded = response.involved.issueCount > GITHUB_SEARCH_WINDOW;
+  if (isPartial) return searchWindowExceeded;
 
   const paginationTasks: Promise<unknown>[] = [];
   if (
@@ -1228,11 +1233,13 @@ async function executeLightCombinedQuery(
       }
     }
   }
+  return searchWindowExceeded;
 }
 
 /**
  * Executes a single 1-alias INVOLVED_SEARCH_QUERY for `[bot]` variants (which
  * cannot be requested as PR reviewers), saving the `prReviewReq` scan entirely.
+ * Resolves true when the search matched more items than GitHub's search window returns.
  */
 async function executeInvolvedOnlyQuery(
   octokit: GitHubOctokit,
@@ -1246,7 +1253,7 @@ async function executeInvolvedOnlyQuery(
   issueCap: number,
   prCap: number,
   source: ApiCallSource,
-): Promise<void> {
+): Promise<boolean> {
   let response: InvolvedSearchResponse;
   let isPartial = false;
   try {
@@ -1258,7 +1265,7 @@ async function executeInvolvedOnlyQuery(
   } catch (err) {
     const isSecondaryRl = isSecondaryRateLimitError(err);
     if (isSecondaryRl) {
-      recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+      recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
     }
     const partial = extractSearchPartialData<InvolvedSearchResponse>(err);
     if (partial && Array.isArray(partial.search?.nodes)) {
@@ -1293,6 +1300,7 @@ async function executeInvolvedOnlyQuery(
       () => Math.min(issues.length, prMap.size), Math.min(issueCap, prCap), source, response.search.pageInfo.endCursor,
     );
   }
+  return response.search.issueCount > GITHUB_SEARCH_WINDOW;
 }
 
 /**
@@ -1324,16 +1332,16 @@ function recordRateLimited(
   statusCode: number | null,
   message: string,
 ): void {
-  recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+  recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
   if (!splitState.rateLimitedError) {
     splitState.rateLimitedError = { statusCode, message };
   }
 }
 
-function makeRateLimitPausedError(scope = "search requests"): { statusCode: number; message: string } {
+function makeRateLimitPausedError(label = "search requests"): { statusCode: number; message: string } {
   return {
     statusCode: 403,
-    message: `GitHub secondary rate limit active — pausing ${scope} until cooldown expires`,
+    message: `GitHub secondary rate limit active — pausing ${label} until cooldown expires`,
   };
 }
 
@@ -1341,7 +1349,7 @@ function getActiveRateLimitError(
   splitState: SearchSplitState,
 ): { statusCode: number | null; message: string } | null {
   if (splitState.rateLimitedError) return splitState.rateLimitedError;
-  if (isSecondaryRateLimited()) return makeRateLimitPausedError();
+  if (isSecondaryRateLimited("graphql")) return makeRateLimitPausedError();
   return null;
 }
 
@@ -1377,6 +1385,8 @@ interface FallbackBatchContext {
   hasMultipleChunks: boolean;
   reportBatchError: BatchErrorReporter;
   onChunkResolved?: (chunkSize: number) => void;
+  /** Called when a mixed (`involved`) search matched more items than GitHub's search window. */
+  onSearchWindowExceeded?: () => void;
 }
 
 type FallbackSearchAlias =
@@ -1486,6 +1496,9 @@ async function runSearchAlias(
       }
       ctx.splitState.anyResolved = true;
       ctx.onChunkResolved?.(repos.length);
+      if (alias.kind === "mixed" && response.search.issueCount > GITHUB_SEARCH_WINDOW) {
+        ctx.onSearchWindowExceeded?.();
+      }
       for (const node of response.search.nodes) {
         if (alias.currentCount() >= ctx.cap) break;
         if (!node) continue;
@@ -1722,7 +1735,7 @@ async function runFallbackSearches(
     !splitState.outage &&
     !splitState.unauthorizedError &&
     !splitState.rateLimitedError &&
-    !isSecondaryRateLimited() &&
+    !isSecondaryRateLimited("graphql") &&
     splitState.gate
   ) {
     await splitState.gate;
@@ -1781,6 +1794,7 @@ async function runHintedChunkFallback(
   buildAliases: () => FallbackSearchAlias[],
   reportBatchError: BatchErrorReporter,
   hadBatchError: () => boolean,
+  onSearchWindowExceeded?: () => void,
 ): Promise<boolean> {
   const hintedMaxChunkSize = getTtlEntry(_searchFallbackHints, hintKey);
   if (hintedMaxChunkSize === null) return false;
@@ -1797,6 +1811,7 @@ async function runHintedChunkFallback(
     hasMultipleChunks: totalTopChunks > 1 || subChunks.length > 1,
     reportBatchError,
     onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+    onSearchWindowExceeded,
   };
   const hintSettled = await Promise.allSettled(
     subChunks.map((sub) => runFallbackSearches(ctx, aliases, sub)),
@@ -1817,7 +1832,19 @@ function finalizeSearchResult(
   prSource: string,
   issueLabel: string,
   prLabel: string,
+  searchWindowExceeded = false,
 ): LightSearchResult {
+  if (searchWindowExceeded) {
+    const windowLabel = GITHUB_SEARCH_WINDOW.toLocaleString("en-US");
+    console.warn(`[api] ${issueLabel}: a search matched more than ${windowLabel} items`);
+    // Its own source, so the "capped" warning on issueSource can't overwrite it.
+    pushNotification(
+      "search/window",
+      `Some repo groups matched more than ${windowLabel} items — GitHub search returns only the first ${windowLabel}, so some items are hidden`,
+      "warning",
+    );
+  }
+
   if (issues.length >= SEARCH_RESULT_CAP) {
     console.warn(`[api] ${issueLabel} capped at ${SEARCH_RESULT_CAP}`);
     pushNotification(issueSource, `${issueLabel} capped at ${SEARCH_RESULT_CAP.toLocaleString("en-US")} — some items are hidden`, "warning");
@@ -1888,6 +1915,8 @@ async function graphqlLightCombinedSearch(
   const nodeIdMap = new Map<number, string>();
   const errors: ApiError[] = [];
   const isBotVariant = userLogin.endsWith("[bot]");
+  let searchWindowExceeded = false;
+  const markSearchWindowExceeded = (): void => { searchWindowExceeded = true; };
 
   const buildAliases = (): FallbackSearchAlias[] => {
     const aliases: FallbackSearchAlias[] = [
@@ -1932,7 +1961,7 @@ async function graphqlLightCombinedSearch(
       if (
         await runHintedChunkFallback(
           octokit, batchLabel, source, splitState, chunks.length, chunk,
-          hintKey, buildAliases, reportBatchError, () => hadBatchError,
+          hintKey, buildAliases, reportBatchError, () => hadBatchError, markSearchWindowExceeded,
         )
       ) {
         return;
@@ -1945,17 +1974,16 @@ async function graphqlLightCombinedSearch(
       const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
 
       try {
-        if (isBotVariant) {
-          await executeInvolvedOnlyQuery(
-            octokit, invQ, batchLabel,
-            issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
-          );
-        } else {
-          await executeLightCombinedQuery(
-            octokit, invQ, prRevQ, batchLabel,
-            issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
-          );
-        }
+        const exceeded = isBotVariant
+          ? await executeInvolvedOnlyQuery(
+              octokit, invQ, batchLabel,
+              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+            )
+          : await executeLightCombinedQuery(
+              octokit, invQ, prRevQ, batchLabel,
+              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+            );
+        if (exceeded) markSearchWindowExceeded();
         splitState.anyResolved = true;
       } catch (err) {
         if (isUnauthorizedError(err)) {
@@ -1992,6 +2020,7 @@ async function graphqlLightCombinedSearch(
             hasMultipleChunks: chunks.length > 1,
             reportBatchError,
             onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+            onSearchWindowExceeded: markSearchWindowExceeded,
           };
           if (isBotVariant) {
             // Bot already failed the single-alias full chunk; split directly into halves
@@ -2040,6 +2069,7 @@ async function graphqlLightCombinedSearch(
     issues, prMap, errors,
     "search/issues", "search/prs",
     "Issue search results", "PR search results",
+    searchWindowExceeded,
   );
 }
 
@@ -2406,12 +2436,14 @@ export async function fetchPREnrichment(
         if (batchErrorPushed) return;
         batchErrorPushed = true;
         console.warn(`[api] PR enrichment batch ${batchLabel} failed:`, err);
-        captureException(err, { tags: { source: "prEnrichment" } });
+        if (!isSecondaryRateLimitError(err)) {
+          captureException(err, { tags: { source: "prEnrichment" } });
+        }
         errors.push({ repo: `${BACKFILL_ERROR_PREFIX}${batchLabel}`, statusCode, message, retryable });
       };
 
       const fetchBatchWithSplit = async (batchIds: string[]): Promise<void> => {
-        if (isSecondaryRateLimited()) {
+        if (isSecondaryRateLimited("graphql")) {
           if (!batchErrorPushed) {
             batchErrorPushed = true;
             errors.push({
@@ -2435,7 +2467,7 @@ export async function fetchPREnrichment(
         } catch (err) {
           if (isUnauthorizedError(err)) throw err;
           if (isSecondaryRateLimitError(err)) {
-            recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+            recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
             const { statusCode, message } = extractRejectionError(err);
             reportBatchFailure(err, statusCode, message, false);
             return;
@@ -2457,7 +2489,7 @@ export async function fetchPREnrichment(
           const { statusCode, message } = extractRejectionError(err);
           const retryable = statusCode === null || statusCode >= 500;
 
-          if (!retryable || isSecondaryRateLimited()) {
+          if (!retryable || isSecondaryRateLimited("graphql")) {
             reportBatchFailure(err, statusCode, message, false);
             return;
           }
@@ -2482,7 +2514,7 @@ export async function fetchPREnrichment(
 
           reportBatchFailure(err, statusCode, message, true);
 
-          if (isSecondaryRateLimited()) return;
+          if (isSecondaryRateLimited("graphql")) return;
 
           try {
             const lightResponse = await octokit.graphql<HeavyBackfillResponse>(LIGHT_PR_BACKFILL_QUERY, {
@@ -2493,7 +2525,7 @@ export async function fetchPREnrichment(
           } catch (lightErr) {
             if (isUnauthorizedError(lightErr)) throw lightErr;
             if (isSecondaryRateLimitError(lightErr)) {
-              recordSecondaryRateLimit(extractRetryAfterSeconds(lightErr));
+              recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(lightErr));
             }
             ingestBackfillPayload(
               extractPartialGraphqlData<HeavyBackfillResponse>(lightErr),
@@ -2572,6 +2604,13 @@ export interface NodeBodiesFetchResult<K, V> {
   bodies: Map<K, V>;
   /** Requested node IDs belonging to a batch that errored or timed out. */
   failedIds: Set<string>;
+  /**
+   * Requested node IDs not fetched because a GraphQL secondary-rate-limit cooldown
+   * was active or tripped mid-batch. Not failures: they don't count toward the
+   * consecutive-failure notification, and callers shouldn't put them on a per-node
+   * failure cooldown. Omitted when empty.
+   */
+  skippedIds?: Set<string>;
   /** True when any batch short-circuited due to an HTTP 401 response. */
   unauthorized?: boolean;
 }
@@ -2592,6 +2631,8 @@ export interface NodeBodiesFetchResult<K, V> {
  * timeout, rate-limit, and error-reporting plumbing. Leaf sub-batches or
  * non-retryable batches that fail contribute their unresolved ids to `failedIds`
  * so callers can avoid retrying a persistently-failing id on every poll cycle.
+ * Ids skipped because of a secondary-rate-limit cooldown are returned in
+ * `skippedIds`, not `failedIds`.
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters
 async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V>(
@@ -2604,6 +2645,7 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
 ): Promise<NodeBodiesFetchResult<K, V>> {
   const bodies = new Map<K, V>();
   const failedIds = new Set<string>();
+  const skippedIds = new Set<string>();
   if (nodeIds.length === 0) return { bodies, failedIds };
 
   let sawUnauthorized = false;
@@ -2636,8 +2678,8 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
 
     const fetchBatchWithSplit = async (batchIds: string[], isSplitRetry: boolean): Promise<void> => {
       if (sawUnauthorized) return;
-      if (isSecondaryRateLimited()) {
-        for (const id of batchIds) failedIds.add(id);
+      if (isSecondaryRateLimited("graphql")) {
+        for (const id of batchIds) skippedIds.add(id);
         return;
       }
       const controller = new AbortController();
@@ -2675,15 +2717,22 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
         }
         const isSecondaryRl = isSecondaryRateLimitError(err);
         if (isSecondaryRl) {
-          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+          recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
         }
         ingestBodyPayload(extractPartialGraphqlData<NodeBodiesResponse<TNode>>(err));
 
         const remainingIds = batchIds.filter((id) => !resolvedNodeIds.has(id));
         if (remainingIds.length === 0) return;
 
+        if (isSecondaryRl) {
+          // Rate-limited, not a node or batch failure: don't count it or report it to Sentry.
+          for (const id of remainingIds) skippedIds.add(id);
+          console.warn(`[api] ${source} batch paused by secondary rate limit:`, err);
+          return;
+        }
+
         const { statusCode } = extractRejectionError(err);
-        const retryable = !isSecondaryRl && !isSecondaryRateLimited() && (statusCode === null || statusCode >= 500) && !controller.signal.aborted;
+        const retryable = !isSecondaryRateLimited("graphql") && (statusCode === null || statusCode >= 500) && !controller.signal.aborted;
 
         if (retryable && remainingIds.length > MIN_SPLIT_BATCH_SIZE) {
           const mid = Math.floor(remainingIds.length / 2);
@@ -2717,12 +2766,18 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
       if (consecutive >= BODY_FETCH_NOTIFICATION_THRESHOLD) {
         pushNotification(source, notificationMessage, "warning", true, undefined, { silentToast: true });
       }
-    } else {
+    } else if (skippedIds.size === 0) {
+      // A run that only skipped ids learned nothing — leave the failure streak alone.
       resetBodyFetchFailures(source);
     }
   }
 
-  return { bodies, failedIds, ...(sawUnauthorized ? { unauthorized: true } : {}) };
+  return {
+    bodies,
+    failedIds,
+    ...(skippedIds.size > 0 ? { skippedIds } : {}),
+    ...(sawUnauthorized ? { unauthorized: true } : {}),
+  };
 }
 
 // ── Dashboard issue body fetch ────────────────────────────────────────────────
@@ -3257,7 +3312,7 @@ export async function fetchIssuesAndPullRequests(
         }
       }
     }
-    if (!isSecondaryRateLimited()) {
+    if (!isSecondaryRateLimited("graphql")) {
       for (const [hintKey, counts] of botProbeCounts) {
         if (counts.hadError || counts.base === undefined || counts.bot === undefined) continue;
         if (counts.bot > 0 && counts.base === 0) {
@@ -3588,7 +3643,7 @@ export async function fetchWorkflowRuns(
   if (repos.length === 0) {
     return { workflowRuns: [], errors: [] };
   }
-  if (isSecondaryRateLimited()) {
+  if (isSecondaryRateLimited("rest")) {
     return {
       workflowRuns: [],
       errors: [{ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false }],
@@ -3598,15 +3653,18 @@ export async function fetchWorkflowRuns(
   const RUNS_CONCURRENCY = 20;
   let sawUnauthorized = false;
   let recordedRateLimitError = false;
+  /** Returns true (and records one paused error per call) when the REST cooldown is active. */
+  const pausedByRateLimit = (): boolean => {
+    if (!isSecondaryRateLimited("rest")) return false;
+    if (!recordedRateLimitError) {
+      recordedRateLimitError = true;
+      allErrors.push({ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false });
+    }
+    return true;
+  };
   const tasks = repos.map((repo) => async () => {
     if (sawUnauthorized) return;
-    if (isSecondaryRateLimited()) {
-      if (!recordedRateLimitError) {
-        recordedRateLimitError = true;
-        allErrors.push({ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false });
-      }
-      return;
-    }
+    if (pausedByRateLimit()) return;
     // Skip repos known to have zero workflow runs (cached empty result)
     if (_emptyActionRepos.has(repo.fullName)) return;
 
@@ -3616,13 +3674,7 @@ export async function fetchWorkflowRuns(
     try {
       // Paginate until we have enough runs or exhaust results
       while (rawRuns.length < targetRunsPerRepo) {
-        if (isSecondaryRateLimited()) {
-          if (!recordedRateLimitError) {
-            recordedRateLimitError = true;
-            allErrors.push({ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false });
-          }
-          return;
-        }
+        if (pausedByRateLimit()) return;
         const result = await cachedRequest(
           octokit,
           `runs2:${repo.fullName}:p${page}`,
@@ -3644,7 +3696,7 @@ export async function fetchWorkflowRuns(
         sawUnauthorized = true;
       }
       if (isSecondaryRateLimitError(err)) {
-        recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+        recordSecondaryRateLimit("rest", extractRetryAfterSeconds(err));
       }
       throw err;
     }
@@ -3724,7 +3776,7 @@ export async function fetchHotPRStatus(
 ): Promise<{ results: Map<number, HotPRStatusUpdate>; hadErrors: boolean }> {
   const results = new Map<number, HotPRStatusUpdate>();
   if (nodeIds.length === 0) return { results, hadErrors: false };
-  if (isSecondaryRateLimited()) return { results, hadErrors: true };
+  if (isSecondaryRateLimited("graphql")) return { results, hadErrors: true };
 
   // Same batch size as heavy backfill: HOT_PR_STATUS_QUERY requests the same
   // mergeStateStatus + statusCheckRollup fields that time out at larger batch sizes.
@@ -3762,7 +3814,7 @@ export async function fetchHotPRStatus(
 
   const settled = await pooledAllSettled(
     batches.map((batch) => async () => {
-      if (isSecondaryRateLimited()) {
+      if (isSecondaryRateLimited("graphql")) {
         hadErrors = true;
         return;
       }
@@ -3774,7 +3826,7 @@ export async function fetchHotPRStatus(
         ingestHotNodes(response.nodes);
       } catch (err) {
         if (isSecondaryRateLimitError(err)) {
-          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+          recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
         }
         throw err;
       }
@@ -3787,11 +3839,11 @@ export async function fetchHotPRStatus(
       // Token is invalid — let the caller trigger re-auth instead of retrying forever.
       if (isUnauthorizedError(s.reason)) throw s.reason;
       if (isSecondaryRateLimitError(s.reason)) {
-        recordSecondaryRateLimit(extractRetryAfterSeconds(s.reason));
+        recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(s.reason));
       }
       hadErrors = true;
       console.warn("[hot-poll] PR status batch failed:", s.reason);
-      if (options?.reportToSentry) {
+      if (options?.reportToSentry && !isSecondaryRateLimitError(s.reason)) {
         captureException(s.reason, { tags: { source: "hot-poll-pr-batch" } });
       }
       // Salvage nodes GraphQL resolved before the batch errored so stale/pending
