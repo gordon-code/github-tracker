@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createRoot } from "solid-js";
 import { makePullRequest, makeWorkflowRun } from "../helpers/index";
+import { recordSecondaryRateLimit, resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
@@ -1061,6 +1062,36 @@ describe("createEventsPollCoordinator", () => {
     } finally {
       mockIsGitHubApiOutage.mockReturnValue(false);
       warnSpy.mockRestore();
+    }
+  });
+
+  it("skips events-poll ticks during secondary rate limit cooldown and resumes once cleared", async () => {
+    mockFetchUserEvents.mockResolvedValue({ events: [], changed: false });
+    recordSecondaryRateLimit(60);
+
+    try {
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          vi.fn(),
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      expect(mockFetchUserEvents).not.toHaveBeenCalled();
+
+      resetSecondaryRateLimit();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+
+      coordinator!.destroy();
+    } finally {
+      resetSecondaryRateLimit();
     }
   });
 });

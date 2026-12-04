@@ -563,8 +563,8 @@ test("capture dashboard screenshot", async ({ page }) => {
       });
     }
 
-    // Light combined search: LIGHT_COMBINED_SEARCH_QUERY uses issueQ/prInvQ/prRevQ variables
-    if ("issueQ" in variables || "prInvQ" in variables || "prRevQ" in variables) {
+    // Light combined search: LIGHT_COMBINED_SEARCH_QUERY uses invQ/prRevQ variables
+    if ("invQ" in variables || "prRevQ" in variables) {
       return route.fulfill({
         status: 200,
         json: {
@@ -1025,7 +1025,7 @@ test("capture dependencies screenshot", async ({ page }) => {
     }
 
     // Light combined search
-    if ("issueQ" in variables || "prInvQ" in variables || "prRevQ" in variables) {
+    if ("invQ" in variables || "prRevQ" in variables) {
       const allPRs = [...depLightPRNodes, ...regularLightPRNodes];
       return route.fulfill({
         status: 200,

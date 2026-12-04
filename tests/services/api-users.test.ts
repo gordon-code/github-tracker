@@ -1,6 +1,7 @@
 import "fake-indexeddb/auto";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { validateGitHubUser, discoverUpstreamRepos, fetchIssuesAndPullRequests, resetPREnrichmentCache } from "../../src/app/services/api";
+import { resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 import type { TrackedUser } from "../../src/app/stores/config";
 
 vi.mock("../../src/app/lib/errors", () => ({
@@ -95,6 +96,7 @@ function makeSearchPage(repoNames: string[], hasNextPage = false) {
 
 beforeEach(() => {
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
 });
 
 // ── validateGitHubUser ────────────────────────────────────────────────────────

@@ -6,6 +6,12 @@ import { paginateRest } from "@octokit/plugin-paginate-rest";
 import { cachedFetch, type CachedFetchOptions, type ConditionalHeaders } from "../stores/cache";
 import { token, handleRuntimeUnauthorized, clearAuthOutageSuspension } from "../stores/auth";
 import { isUnauthorizedError } from "../lib/http-errors";
+import {
+  isSecondaryRateLimitError,
+  extractRetryAfterSeconds,
+  recordSecondaryRateLimit,
+  resetSecondaryRateLimit,
+} from "../lib/secondary-rate-limit";
 import { pushNotification } from "../lib/errors";
 import { APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE, isReadOnlyGraphqlQuery } from "../../shared/validation";
 
@@ -62,13 +68,6 @@ function isAllowedGraphqlRequest(options: { query?: unknown; variables?: unknown
 }
 
 // ── Plugin-extended Octokit class ────────────────────────────────────────────
-
-import {
-  isSecondaryRateLimitError,
-  extractRetryAfterSeconds,
-  recordSecondaryRateLimit,
-  resetSecondaryRateLimit,
-} from "../lib/secondary-rate-limit";
 
 export const REQUEST_TIMEOUT_MS = 15_000;
 export const MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC = 15;
