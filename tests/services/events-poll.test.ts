@@ -1094,6 +1094,48 @@ describe("createEventsPollCoordinator", () => {
       resetSecondaryRateLimit();
     }
   });
+
+  it("skips targeted refresh when secondary rate limit triggers while fetchUserEvents is in flight", async () => {
+    const event = {
+      id: "300",
+      type: "IssuesEvent",
+      actor: { id: 1, login: "user" },
+      repo: { id: 1, name: "owner/repo" },
+      payload: {},
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    mockFetchUserEvents.mockImplementation(async () => {
+      recordSecondaryRateLimit(60);
+      return { events: [event], changed: true };
+    });
+    mockParseRepoEvents.mockReturnValue(
+      new Map([["owner/repo", makeRepoSummary({ repoFullName: "owner/repo" })]]),
+    );
+    const onTargetedData = vi.fn();
+
+    try {
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          onTargetedData,
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      coordinator!.destroy();
+
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+      expect(mockFetchIssuesAndPullRequests).not.toHaveBeenCalled();
+      expect(onTargetedData).not.toHaveBeenCalled();
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
 });
 
 // ── Config-change effects ─────────────────────────────────────────────────────
