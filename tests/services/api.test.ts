@@ -5,6 +5,7 @@ import {
   fetchOrgs,
   fetchRepos,
   fetchWorkflowRuns,
+  fetchDashboardIssueBodies,
   validateGitHubUser,
   fetchPREnrichment,
   fetchHotPRStatus,
@@ -879,6 +880,8 @@ describe("fetchIssuesAndPullRequests — monitoredRepos", () => {
         const vars = variables as Record<string, unknown>;
         if (vars.issueQ) queriesUsed.push(vars.issueQ as string);
         if (vars.prQ) queriesUsed.push(vars.prQ as string);
+        if (vars.invQ) queriesUsed.push(vars.invQ as string);
+        if (vars.q) queriesUsed.push(vars.q as string);
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
@@ -932,6 +935,8 @@ describe("fetchIssuesAndPullRequests — all repos monitored (edge case)", () =>
       async (_query: string, variables: unknown) => {
         const vars = variables as Record<string, unknown>;
         if (vars.issueQ) queriesUsed.push(vars.issueQ as string);
+        if (vars.invQ) queriesUsed.push(vars.invQ as string);
+        if (vars.q) queriesUsed.push(vars.q as string);
         return {
           issues: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [issueNode] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
@@ -4885,5 +4890,120 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
     expect(partialRes.pullRequests.map((p) => p.id)).toContain(2205);
     expect(partialRes.errors).toEqual([expect.objectContaining({ statusCode: null, retryable: true })]);
+  });
+
+  it("propagates real GitHub outage error (never synthetic string) from hinted fallback into splitState.outage and tracked-user errors", async () => {
+    const repos = makeRepos(20);
+    let outageMode = false;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query) => {
+      if (outageMode) {
+        throw Object.assign(new Error("Upstream 502 Bad Gateway"), { status: 502 });
+      }
+      if (query.includes("involved: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    // Poll 1 learns fallback hint = 20
+    expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+
+    // Poll 2 runs during a real outage -> hinted fallback must record real 502 message (not synthetic placeholder)
+    outageMode = true;
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "alice", avatarUrl: "", name: null, type: "user" }],
+    });
+    expect(res.errors.length).toBeGreaterThanOrEqual(2);
+    for (const err of res.errors) {
+      expect(err.statusCode).toBe(502);
+      expect(err.message).toBe("Upstream 502 Bad Gateway");
+      expect(err.message).not.toMatch(/Hinted search fallback failed/i);
+    }
+  });
+
+  it("short-circuits runForkPRFallback (marking checkStatusStale), fetchDashboardIssueBodies, and fetchWorkflowRuns during secondary rate limit", async () => {
+    const repos = makeRepos(2);
+    let forkCalls = 0;
+
+    // 1. Trigger secondary rate limit in tracked user search AFTER main backfill resolved a fork PR
+    const octokit = makeOctokit(async () => ({ data: { workflow_runs: [], total_count: 0 }, headers: {} }), async (query, variables) => {
+      const vars = variables as { ids?: string[]; invQ?: string };
+      if (query.includes("fork0:")) {
+        forkCalls++;
+        return { fork0: { object: { statusCheckRollup: { state: "SUCCESS" } } } };
+      }
+      if (vars.ids) {
+        return {
+          nodes: [
+            {
+              ...makeHeavyNode(2301),
+              headRepository: { owner: { login: "external-fork" }, nameWithOwner: "external-fork/repo-0" },
+              statusCheckRollup: null,
+            },
+          ],
+        };
+      }
+      if ((vars.invQ ?? "").includes("involves:alice")) {
+        throw Object.assign(new Error("You have exceeded a secondary rate limit"), {
+          status: 403,
+          headers: { "retry-after": "90" },
+        });
+      }
+      return {
+        involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "PullRequest", ...makeLightPRNode(2301) }] },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    });
+
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "alice", avatarUrl: "", name: null, type: "user" }],
+    });
+    expect(isSecondaryRateLimited()).toBe(true);
+    expect(forkCalls).toBe(0);
+    // Skipped fork PR must be marked checkStatusStale: true so it is not cached as settled
+    expect(res.pullRequests[0].checkStatusStale).toBe(true);
+
+    // 2. fetchDashboardIssueBodies (fetchNodeBodiesBatched) skips GraphQL calls during cooldown
+    let bodyCalls = 0;
+    const bodyOctokit = makeOctokit(async () => ({ data: {} }), async () => {
+      bodyCalls++;
+      return { nodes: [] };
+    });
+    const bodyRes = await fetchDashboardIssueBodies(bodyOctokit as never, ["I_1", "I_2"]);
+    expect(bodyCalls).toBe(0);
+    expect(bodyRes.failedIds).toEqual(new Set(["I_1", "I_2"]));
+
+    // 3. fetchWorkflowRuns skips REST calls during cooldown
+    let runsCalls = 0;
+    const runsOctokit = makeOctokit(async () => {
+      runsCalls++;
+      return { data: { workflow_runs: [], total_count: 0 }, headers: {} };
+    });
+    const runsRes = await fetchWorkflowRuns(runsOctokit as never, repos, 5, 5);
+    expect(runsCalls).toBe(0);
+    expect(runsRes.errors).toEqual([
+      expect.objectContaining({ repo: "workflow-runs", statusCode: 403, retryable: false }),
+    ]);
+  });
+
+  it("activates secondary rate limit cooldown even when an HTTP-200 GraphQL error includes partial data", async () => {
+    const repos = makeRepos(5);
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      throw Object.assign(new Error("You have exceeded a secondary rate limit"), {
+        headers: { "retry-after": "75" },
+        data: {
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(2401) }] },
+          prReviewReq: null,
+        },
+      });
+    });
+
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(isSecondaryRateLimited()).toBe(true);
+    expect(res.issues.map((i) => i.id)).toEqual([2401]);
+    expect(res.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
+    ]);
   });
 });

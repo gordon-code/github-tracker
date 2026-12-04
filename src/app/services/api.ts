@@ -954,8 +954,24 @@ async function runForkPRFallback(
 
   if (forkCandidates.length === 0) return;
 
+  const markForkChunkStale = (chunk: ForkCandidate[]): void => {
+    for (const candidate of chunk) {
+      const pr = prMap.get(candidate.databaseId);
+      if (pr) pr.checkStatusStale = true;
+    }
+  };
+
+  if (isSecondaryRateLimited()) {
+    markForkChunkStale(forkCandidates);
+    return;
+  }
+
   const forkChunks = chunkArray(forkCandidates, GRAPHQL_CHECK_BATCH_SIZE);
   const settled = await Promise.allSettled(forkChunks.map(async (forkChunk) => {
+    if (isSecondaryRateLimited()) {
+      markForkChunkStale(forkChunk);
+      return;
+    }
     const varDefs: string[] = [];
     const variables: Record<string, string> = {};
     const fragments: string[] = [];
@@ -994,6 +1010,9 @@ async function runForkPRFallback(
       }
     } catch (err) {
       if (isUnauthorizedError(err)) throw err;
+      if (isSecondaryRateLimitError(err)) {
+        recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+      }
       const errDataRaw = extractPartialGraphqlData<Record<string, unknown>>(err);
       if (errDataRaw?.rateLimit) {
         updateGraphqlRateLimit(errDataRaw.rateLimit as GraphQLRateLimit);
@@ -1144,6 +1163,10 @@ async function executeLightCombinedQuery(
       request: { apiSource: source, retries: 0 },
     });
   } catch (err) {
+    const isSecondaryRl = isSecondaryRateLimitError(err);
+    if (isSecondaryRl) {
+      recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+    }
     const partial = extractPartialGraphqlData<LightCombinedSearchResponse>(err);
     if (partial && (partial.involved || partial.prReviewReq)) {
       response = {
@@ -1152,8 +1175,8 @@ async function executeLightCombinedQuery(
         rateLimit: partial.rateLimit,
       };
       isPartial = true;
-      const { message } = extractRejectionError(err);
-      errors.push({ repo: errorLabel, statusCode: null, message, retryable: true });
+      const { statusCode, message } = extractRejectionError(err);
+      errors.push({ repo: errorLabel, statusCode: isSecondaryRl ? (statusCode ?? 403) : null, message, retryable: !isSecondaryRl });
     } else {
       throw err;
     }
@@ -1233,12 +1256,16 @@ async function executeInvolvedOnlyQuery(
       request: { apiSource: source, retries: 0 },
     });
   } catch (err) {
+    const isSecondaryRl = isSecondaryRateLimitError(err);
+    if (isSecondaryRl) {
+      recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+    }
     const partial = extractSearchPartialData<InvolvedSearchResponse>(err);
     if (partial && Array.isArray(partial.search?.nodes)) {
       response = partial;
       isPartial = true;
-      const { message } = extractRejectionError(err);
-      errors.push({ repo: errorLabel, statusCode: null, message, retryable: true });
+      const { statusCode, message } = extractRejectionError(err);
+      errors.push({ repo: errorLabel, statusCode: isSecondaryRl ? (statusCode ?? 403) : null, message, retryable: !isSecondaryRl });
     } else {
       throw err;
     }
@@ -1560,7 +1587,7 @@ async function searchChunkWithFallback(
   aliases: FallbackSearchAlias[],
   chunk: RepoRef[],
   releaseGateIfResolved: () => void,
-): Promise<boolean> {
+): Promise<{ statusCode: number | null; message: string } | null> {
   const { splitState, reportBatchError } = ctx;
   const splittable = chunk.length > MIN_SEARCH_REPO_SPLIT_SIZE;
   const initialSettled = await Promise.allSettled(
@@ -1572,20 +1599,28 @@ async function searchChunkWithFallback(
   const retryableFailed: FallbackSearchAlias[] = [];
   let sawRetryableFailure = false;
   let sawNonRetryable = false;
+  let lastRetryableError: { statusCode: number | null; message: string } | null = null;
 
   for (let i = 0; i < initialSettled.length; i++) {
     const outcome = initialSettled[i];
     if (outcome.status === "rejected") {
       const { statusCode, message } = extractRejectionError(outcome.reason);
       const retryable = isRetryableSearchError(outcome.reason, statusCode);
-      if (retryable) sawRetryableFailure = true;
-      else sawNonRetryable = true;
+      if (retryable) {
+        sawRetryableFailure = true;
+        lastRetryableError = { statusCode, message };
+      } else {
+        sawNonRetryable = true;
+      }
       reportBatchError(statusCode, message, retryable);
       continue;
     }
     const res = outcome.value;
     if (res.ok) continue;
-    if (res.retryable) sawRetryableFailure = true;
+    if (res.retryable) {
+      sawRetryableFailure = true;
+      lastRetryableError = { statusCode: res.statusCode, message: res.message };
+    }
     if (res.retryable && splittable) {
       retryableFailed.push(aliases[i]);
     } else {
@@ -1597,9 +1632,11 @@ async function searchChunkWithFallback(
   if (retryableFailed.length === 0) {
     if (!splittable && !splitState.anyResolved && sawRetryableFailure && !sawNonRetryable) {
       splitState.failedLeafSlices++;
-      return splitState.failedLeafSlices >= 2 || !ctx.hasMultipleChunks;
+      if (splitState.failedLeafSlices >= 2 || !ctx.hasMultipleChunks) {
+        return lastRetryableError;
+      }
     }
-    return false;
+    return null;
   }
 
   const [firstFailed, ...otherFailed] = retryableFailed;
@@ -1628,7 +1665,10 @@ async function searchChunkWithFallback(
 
     if (!splitState.anyResolved && !headRes.ok) {
       const probesRetryable = [headRes, tailRes].every((r) => r === null || r.ok || r.retryable);
-      return !sawNonRetryable && probesRetryable && splitState.failedLeafSlices >= 2;
+      if (!sawNonRetryable && probesRetryable && splitState.failedLeafSlices >= 2) {
+        return { statusCode: headRes.statusCode, message: headRes.message };
+      }
+      return null;
     }
 
     if (splitState.anyResolved) releaseGateIfResolved();
@@ -1648,7 +1688,7 @@ async function searchChunkWithFallback(
   if (tasks.length > 0) {
     settleAndReport(await Promise.allSettled(tasks), reportBatchError);
   }
-  return false;
+  return null;
 }
 
 /**
@@ -1669,7 +1709,7 @@ async function runFallbackSearches(
   ctx: FallbackBatchContext,
   aliases: FallbackSearchAlias[],
   chunk: RepoRef[],
-  combinedError: { statusCode: number | null; message: string },
+  combinedError?: { statusCode: number | null; message: string },
 ): Promise<void> {
   const { splitState, reportBatchError } = ctx;
 
@@ -1693,7 +1733,8 @@ async function runFallbackSearches(
     return;
   }
   if (!splitState.anyResolved && splitState.outage) {
-    reportBatchError(combinedError.statusCode, combinedError.message, true);
+    const err = combinedError ?? splitState.outage;
+    reportBatchError(err.statusCode, err.message, true);
     return;
   }
 
@@ -1710,9 +1751,9 @@ async function runFallbackSearches(
     splitState.gate = new Promise<void>((resolve) => { resolveGate = resolve; });
   }
   try {
-    const outageEvidence = await searchChunkWithFallback(ctx, aliases, chunk, releaseGate);
-    if (holdsGate && outageEvidence && !splitState.anyResolved) {
-      splitState.outage = combinedError;
+    const outageError = await searchChunkWithFallback(ctx, aliases, chunk, releaseGate);
+    if (holdsGate && outageError && !splitState.anyResolved) {
+      splitState.outage = combinedError ?? outageError;
     }
   } catch (err) {
     if (isUnauthorizedError(err)) {
@@ -1757,9 +1798,7 @@ async function runHintedChunkFallback(
     onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
   };
   const hintSettled = await Promise.allSettled(
-    subChunks.map((sub) =>
-      runFallbackSearches(ctx, aliases, sub, { statusCode: null, message: "Hinted search fallback failed" }),
-    ),
+    subChunks.map((sub) => runFallbackSearches(ctx, aliases, sub)),
   );
   settleAndReport(hintSettled, reportBatchError);
   if (!hadBatchError() && minResolvedSize < hintedMaxChunkSize && !getActiveRateLimitError(splitState)) {
@@ -2091,6 +2130,11 @@ async function graphqlUnfilteredSearch(
             recordUnauthorized(splitState, err);
             throw err;
           }
+          const isSecondaryRl = isSecondaryRateLimitError(err);
+          if (isSecondaryRl) {
+            const { statusCode, message } = extractRejectionError(err);
+            recordRateLimited(splitState, err, statusCode, message);
+          }
           const partial = extractPartialGraphqlData<UnfilteredSearchResponse>(err);
           if (partial && (partial.issues || partial.prs)) {
             response = {
@@ -2099,12 +2143,11 @@ async function graphqlUnfilteredSearch(
               rateLimit: partial.rateLimit,
             };
             isPartial = true;
-            const { message } = extractRejectionError(err);
-            reportBatchError(null, message, true);
+            const { statusCode, message } = extractRejectionError(err);
+            reportBatchError(isSecondaryRl ? (statusCode ?? 403) : null, message, !isSecondaryRl);
           } else {
             const { statusCode, message } = extractRejectionError(err);
-            if (isSecondaryRateLimitError(err)) {
-              recordRateLimited(splitState, err, statusCode, message);
+            if (isSecondaryRl) {
               reportBatchError(statusCode, message, false);
               return;
             }
@@ -2448,6 +2491,9 @@ export async function fetchPREnrichment(
             ingestBackfillPayload(lightResponse, true);
           } catch (lightErr) {
             if (isUnauthorizedError(lightErr)) throw lightErr;
+            if (isSecondaryRateLimitError(lightErr)) {
+              recordSecondaryRateLimit(extractRetryAfterSeconds(lightErr));
+            }
             ingestBackfillPayload(
               extractPartialGraphqlData<HeavyBackfillResponse>(lightErr),
               true,
@@ -2589,6 +2635,10 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
 
     const fetchBatchWithSplit = async (batchIds: string[], isSplitRetry: boolean): Promise<void> => {
       if (sawUnauthorized) return;
+      if (isSecondaryRateLimited()) {
+        for (const id of batchIds) failedIds.add(id);
+        return;
+      }
       const controller = new AbortController();
       let timeoutDefused = false;
       let cancelTimeout: (() => void) | undefined;
@@ -2622,13 +2672,17 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
           sawUnauthorized = true;
           return;
         }
+        const isSecondaryRl = isSecondaryRateLimitError(err);
+        if (isSecondaryRl) {
+          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+        }
         ingestBodyPayload(extractPartialGraphqlData<NodeBodiesResponse<TNode>>(err));
 
         const remainingIds = batchIds.filter((id) => !resolvedNodeIds.has(id));
         if (remainingIds.length === 0) return;
 
         const { statusCode } = extractRejectionError(err);
-        const retryable = (statusCode === null || statusCode >= 500) && !controller.signal.aborted;
+        const retryable = !isSecondaryRl && !isSecondaryRateLimited() && (statusCode === null || statusCode >= 500) && !controller.signal.aborted;
 
         if (retryable && remainingIds.length > MIN_SPLIT_BATCH_SIZE) {
           const mid = Math.floor(remainingIds.length / 2);
@@ -3530,10 +3584,25 @@ export async function fetchWorkflowRuns(
   const targetRunsPerRepo = maxWorkflows * maxRuns;
   const perPage = Math.min(Math.max(targetRunsPerRepo + 5, 20), 100);
 
+  if (isSecondaryRateLimited()) {
+    return {
+      workflowRuns: [],
+      errors: [{ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false }],
+    };
+  }
+
   const RUNS_CONCURRENCY = 20;
   let sawUnauthorized = false;
+  let recordedRateLimitError = false;
   const tasks = repos.map((repo) => async () => {
     if (sawUnauthorized) return;
+    if (isSecondaryRateLimited()) {
+      if (!recordedRateLimitError) {
+        recordedRateLimitError = true;
+        allErrors.push({ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false });
+      }
+      return;
+    }
     // Skip repos known to have zero workflow runs (cached empty result)
     if (_emptyActionRepos.has(repo.fullName)) return;
 
@@ -3543,6 +3612,13 @@ export async function fetchWorkflowRuns(
     try {
       // Paginate until we have enough runs or exhaust results
       while (rawRuns.length < targetRunsPerRepo) {
+        if (isSecondaryRateLimited()) {
+          if (!recordedRateLimitError) {
+            recordedRateLimitError = true;
+            allErrors.push({ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false });
+          }
+          return;
+        }
         const result = await cachedRequest(
           octokit,
           `runs2:${repo.fullName}:p${page}`,
@@ -3562,6 +3638,9 @@ export async function fetchWorkflowRuns(
     } catch (err) {
       if (isUnauthorizedError(err)) {
         sawUnauthorized = true;
+      }
+      if (isSecondaryRateLimitError(err)) {
+        recordSecondaryRateLimit(extractRetryAfterSeconds(err));
       }
       throw err;
     }

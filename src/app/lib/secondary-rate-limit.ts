@@ -15,11 +15,15 @@ export function isSecondaryRateLimitError(err: unknown): boolean {
   return false;
 }
 
-/** Extracts numeric Retry-After seconds from an Octokit error's response headers. */
+/** Extracts numeric Retry-After seconds from an Octokit RequestError or GraphqlResponseError. */
 export function extractRetryAfterSeconds(err: unknown): number | undefined {
   if (!err || typeof err !== "object") return undefined;
-  const headers = (err as { response?: { headers?: Record<string, string> } }).response?.headers;
-  const raw = headers?.["retry-after"];
+  const e = err as {
+    response?: { headers?: Record<string, string> };
+    headers?: Record<string, string>;
+  };
+  // RequestError stores headers on err.response.headers; GraphqlResponseError stores them on err.headers.
+  const raw = e.response?.headers?.["retry-after"] ?? e.headers?.["retry-after"];
   if (!raw) return undefined;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;

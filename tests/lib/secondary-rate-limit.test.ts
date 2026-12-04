@@ -34,8 +34,9 @@ describe("secondary-rate-limit", () => {
     expect(isSecondaryRateLimitError(null)).toBe(false);
   });
 
-  it("extracts numeric Retry-After seconds from response headers", () => {
+  it("extracts numeric Retry-After seconds from response headers or GraphqlResponseError top-level headers", () => {
     expect(extractRetryAfterSeconds({ response: { headers: { "retry-after": "90" } } })).toBe(90);
+    expect(extractRetryAfterSeconds({ headers: { "retry-after": "120" }, response: { data: null } })).toBe(120);
     expect(extractRetryAfterSeconds({ response: { headers: { "retry-after": "0" } } })).toBeUndefined();
     expect(extractRetryAfterSeconds({ response: { headers: { "retry-after": "invalid" } } })).toBeUndefined();
     expect(extractRetryAfterSeconds({})).toBeUndefined();

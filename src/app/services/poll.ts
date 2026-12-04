@@ -1332,7 +1332,7 @@ export function createEventsPollCoordinator(
         return;
       }
 
-      if (isGitHubApiOutage()) {
+      if (isGitHubApiOutage() || isSecondaryRateLimited()) {
         consecutiveFailures = 0;
         schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
         return;
