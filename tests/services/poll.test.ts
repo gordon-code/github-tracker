@@ -13,6 +13,7 @@ import {
 import { PR_ENRICHMENT_NOTIFICATION_SOURCE, PR_ENRICHMENT_DEGRADED_MESSAGE } from "../../src/shared/types";
 import * as githubMod from "../../src/app/services/github";
 import * as githubStatusMod from "../../src/app/services/github-status";
+import { recordSecondaryRateLimit, resetSecondaryRateLimit, isSecondaryRateLimited } from "../../src/app/lib/secondary-rate-limit";
 import { makePullRequest } from "../helpers/factories";
 
 // Mock pushError and pushNotification so we can spy on them
@@ -1484,6 +1485,33 @@ describe("createPollCoordinator", () => {
         coordinator.destroy();
         dispose();
       });
+    });
+
+    it("skips automatic polls during secondary rate limit cooldown and lets manualRefresh() bypass and clear it", async () => {
+      recordSecondaryRateLimit(60);
+      const fetchAll = makeFetchAll();
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(30), fetchAll);
+          await flushPromises();
+
+          // Initial automatic fetch skipped while secondary rate limit cooldown is active
+          expect(fetchAll).not.toHaveBeenCalled();
+
+          // Manual refresh clears the cooldown and executes fetchAll(true)
+          coordinator.manualRefresh();
+          await flushPromises();
+          expect(isSecondaryRateLimited()).toBe(false);
+          expect(fetchAll).toHaveBeenCalledTimes(1);
+          expect(fetchAll).toHaveBeenCalledWith(true);
+
+          coordinator.destroy();
+          dispose();
+        });
+      } finally {
+        resetSecondaryRateLimit();
+      }
     });
   });
 

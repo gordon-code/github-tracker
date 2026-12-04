@@ -23,12 +23,15 @@ import {
   MIN_SPLIT_BATCH_SIZE,
   MIN_SEARCH_REPO_SPLIT_SIZE,
   MAX_FALLBACK_SEARCH_CONCURRENCY,
+  MAX_TRACKED_SEARCH_CONCURRENCY,
+  resetSearchSplitCache,
   SPLIT_SUPPRESSION_BATCH_THRESHOLD,
   MIN_ENRICHMENT_CACHE_TTL_MS,
   setPREnrichmentCacheRefreshInterval,
   type RepoRef,
 } from "../../src/app/services/api";
 import { APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION } from "../../src/app/services/github";
+import { resetSecondaryRateLimit, isSecondaryRateLimited, recordSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 import { clearCache } from "../../src/app/stores/cache";
 import { pushNotification } from "../../src/app/lib/errors";
 import { makePullRequest } from "../helpers/factories";
@@ -3726,8 +3729,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
 
     await expect(fetchIssuesAndPullRequests(octokit401 as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
-    // 1 combined + 3 concurrent single-alias fallbacks, all of which hit 401
-    expect(calls401).toBe(4);
+    // 1 combined + at most MAX_FALLBACK_SEARCH_CONCURRENCY single-alias fallbacks before queued waiters see 401
+    expect(calls401).toBe(1 + MAX_FALLBACK_SEARCH_CONCURRENCY);
   });
 
   it("falls back and splits repo chunks on 502 in graphqlUnfilteredSearch (monitoredRepos)", async () => {
@@ -4253,7 +4256,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
 
     await expect(fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
-    expect(singleCalls).toBe(3);
+    expect(singleCalls).toBe(MAX_FALLBACK_SEARCH_CONCURRENCY);
   });
 
   it("does not fall back or split on GraphQL RATE_LIMITED or non-partial GraphqlResponseError even after anyResolved", async () => {
@@ -4371,5 +4374,170 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     await expect(fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
     // At most the initial concurrent batch (<= MAX_FALLBACK_SEARCH_CONCURRENCY) started before 401 short-circuited waiters
     expect(fallbackCalls).toBeLessThanOrEqual(MAX_FALLBACK_SEARCH_CONCURRENCY);
+  });
+
+  it("short-circuits remaining tracked searches, splits, and backfill when a secondary rate limit is hit", async () => {
+    resetSecondaryRateLimit();
+    const repos = makeRepos(36);
+    let graphqlCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      throw Object.assign(
+        new Error("You have exceeded a secondary rate limit. Please wait a few minutes before you try again."),
+        { status: 403, response: { status: 403, headers: { "retry-after": "60" } } },
+      );
+    });
+
+    try {
+      const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+        trackedUsers: [
+          { login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" },
+          { login: "khepri-bot", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "bot" },
+        ],
+      });
+
+      // Only the very first combined call should hit GitHub; all tracked searches short-circuit immediately
+      expect(graphqlCalls).toBe(1);
+      expect(isSecondaryRateLimited()).toBe(true);
+      expect(result.errors.some((e) => /secondary rate limit/i.test(e.message))).toBe(true);
+
+      // fetchPREnrichment also short-circuits while secondary rate limit cooldown is active
+      const enrichRes = await fetchPREnrichment(octokit as never, ["PR_1", "PR_2"]);
+      expect(graphqlCalls).toBe(1);
+      expect(enrichRes.errors).toHaveLength(1);
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("remembers working fallback chunk size so subsequent polls skip doomed combined 502 queries", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    const repos = makeRepos(24);
+    let combinedCalls = 0;
+    const singleSizes: number[] = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("prInvolves: search(")) {
+        combinedCalls++;
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      const size = countRepoQualifiers(q);
+      singleSizes.push(size);
+      if (size > 12) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    // Poll 1: hits combined 502 once, splits down to 12-repo chunks and learns maxChunkSize <= 12
+    const poll1 = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(poll1.errors).toEqual([]);
+    expect(combinedCalls).toBe(1);
+
+    singleSizes.length = 0;
+    // Poll 2: skips combined query completely and goes straight to <= 12-repo single-alias queries
+    const poll2 = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(poll2.errors).toEqual([]);
+    expect(combinedCalls).toBe(1);
+    expect(singleSizes.length).toBeGreaterThan(0);
+    expect(singleSizes.every((s) => s <= 12)).toBe(true);
+  });
+
+  it("omits review-requested alias during fallback for [bot] tracked variants", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    const repos = makeRepos(12);
+    const botFallbackQueries: string[] = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; issueQ?: string };
+      if (query.includes("prInvolves: search(")) {
+        if ((vars.issueQ ?? "").includes("khepri-bot[bot]")) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        return {
+          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      if (vars.q?.includes("khepri-bot[bot]")) {
+        botFallbackQueries.push(vars.q);
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [
+        { login: "khepri-bot", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "bot" },
+      ],
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(botFallbackQueries).toHaveLength(2);
+    expect(botFallbackQueries.some((q) => q.includes("review-requested:"))).toBe(false);
+  });
+
+  it("caps concurrent tracked-user searches at MAX_TRACKED_SEARCH_CONCURRENCY", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    const repos = makeRepos(5);
+    let inFlightTracked = 0;
+    let peakTracked = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+      const vars = variables as { issueQ?: string };
+      const isTracked = !(vars.issueQ ?? "").includes("involves:octocat");
+      if (isTracked) {
+        inFlightTracked++;
+        if (inFlightTracked > peakTracked) peakTracked = inFlightTracked;
+        await new Promise((r) => setTimeout(r, 10));
+        inFlightTracked--;
+      }
+      return {
+        issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    });
+
+    await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [
+        { login: "user1", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" },
+        { login: "user2", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "user" },
+        { login: "bot1", avatarUrl: "https://avatars.githubusercontent.com/u/3", name: null, type: "bot" },
+        { login: "bot2", avatarUrl: "https://avatars.githubusercontent.com/u/4", name: null, type: "bot" },
+      ],
+    });
+
+    expect(peakTracked).toBeGreaterThan(0);
+    expect(peakTracked).toBeLessThanOrEqual(MAX_TRACKED_SEARCH_CONCURRENCY);
+  });
+
+  it("pre-existing secondary rate limit cooldown prevents any search call from firing", async () => {
+    resetSecondaryRateLimit();
+    recordSecondaryRateLimit(60);
+    let graphqlCalls = 0;
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      return {};
+    });
+
+    try {
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(5), "octocat", {
+        monitoredRepos: makeRepos(2),
+      });
+      expect(graphqlCalls).toBe(0);
+      expect(result.errors.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      resetSecondaryRateLimit();
+    }
   });
 });

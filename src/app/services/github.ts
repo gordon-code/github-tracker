@@ -63,6 +63,13 @@ function isAllowedGraphqlRequest(options: { query?: unknown; variables?: unknown
 
 // ── Plugin-extended Octokit class ────────────────────────────────────────────
 
+import {
+  isSecondaryRateLimitError,
+  extractRetryAfterSeconds,
+  recordSecondaryRateLimit,
+  resetSecondaryRateLimit,
+} from "../lib/secondary-rate-limit";
+
 export const REQUEST_TIMEOUT_MS = 15_000;
 export const MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC = 15;
 
@@ -300,11 +307,14 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
           `[github] Secondary rate limit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
         );
         pushNotification("rate-limit", `Secondary rate limit — retrying in ${retryAfter}s. Consider reducing tracked repos.`, "warning", true);
-        return (
+        const shouldRetry =
           retryCount < 1 &&
           retryAfter <= MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC &&
-          !options.request?.signal?.aborted
-        );
+          !options.request?.signal?.aborted;
+        if (!shouldRetry) {
+          recordSecondaryRateLimit(retryAfter);
+        }
+        return shouldRetry;
       },
     },
     retry: {
@@ -372,6 +382,9 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
             updateRateLimitFromHeaders(errHeaders);
           }
         } catch { /* never mask the original error */ }
+      }
+      if (isSecondaryRateLimitError(err)) {
+        recordSecondaryRateLimit(extractRetryAfterSeconds(err));
       }
       if (isUnauthorizedError(err)) {
         if (typeof reqMeta?.onUnauthorized === "function") {
@@ -477,6 +490,7 @@ let _clientToken: string | null = null;
 function syncClientWithToken(): void {
   const currentToken = untrack(token);
   if (currentToken === _clientToken) return;
+  resetSecondaryRateLimit();
   if (currentToken) {
     try {
       _setClient(createGitHubClient(currentToken));
