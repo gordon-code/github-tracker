@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.2...github-tracker@0.1.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* avoid Statuspage CORS preflight and split failing GraphQL searches ([#200](https://github.com/gordon-code/github-tracker/issues/200)) ([3fde540](https://github.com/gordon-code/github-tracker/commit/3fde5407e9d80b6438fb861300e88faa4bb04ea0))
+
 ## [0.1.2](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.1...github-tracker@0.1.2) (2026-11-27)
 
 
