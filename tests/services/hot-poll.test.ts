@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createRoot, createSignal } from "solid-js";
 import { makePullRequest, makeWorkflowRun } from "../helpers/index";
+import { recordSecondaryRateLimit, resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
@@ -2339,5 +2340,46 @@ describe("fetchHotPRStatus updateGraphqlRateLimit", () => {
 
     await fetchHotPRStatus(octokit as never, ["PR_rl"]);
     expect(updateGraphqlRateLimit).toHaveBeenCalledWith({ limit: 5000, remaining: 4200, resetAt: "2026-01-01T01:00:00Z" });
+  });
+});
+
+describe("createHotPollCoordinator secondary rate limit pause", () => {
+  it("skips hot-poll ticks while secondary rate limit cooldown is active and resumes once cleared", async () => {
+    vi.useFakeTimers();
+    const graphqlFn = vi.fn(() => Promise.resolve({
+      nodes: [{
+        databaseId: 1,
+        state: "OPEN",
+        isDraft: false,
+        mergeStateStatus: "CLEAN",
+        reviewDecision: null,
+        statusCheckRollup: { state: "PENDING", contexts: { checkRunCountsByState: [{ state: "IN_PROGRESS", count: 1 }] } },
+      }],
+      rateLimit: { limit: 5000, remaining: 4999, resetAt: "2026-01-01T00:00:00Z" },
+    }));
+    mockGetClient.mockReturnValue(makeOctokit(undefined, graphqlFn));
+    rebuildHotSets({
+      ...emptyData,
+      pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_rl_pause" })],
+    });
+    recordSecondaryRateLimit(60);
+
+    try {
+      await createRoot(async (dispose) => {
+        const coordinator = createHotPollCoordinator(() => 10, vi.fn());
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(graphqlFn).not.toHaveBeenCalled();
+
+        resetSecondaryRateLimit();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(graphqlFn).toHaveBeenCalledTimes(1);
+
+        coordinator.destroy();
+        dispose();
+      });
+    } finally {
+      resetSecondaryRateLimit();
+      vi.useRealTimers();
+    }
   });
 });

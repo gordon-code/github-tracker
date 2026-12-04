@@ -10,6 +10,7 @@ import {
   type RepoRef,
 } from "../../src/app/services/api";
 import { clearCache } from "../../src/app/stores/cache";
+import { resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 import { makePullRequest } from "../helpers/factories";
 
 vi.mock("../../src/app/lib/errors", () => ({
@@ -156,6 +157,7 @@ function makeOctokit(graphqlImpl: (query: string, variables?: unknown) => Promis
 beforeEach(async () => {
   await clearCache();
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
   vi.resetAllMocks();
 });
 
@@ -873,7 +875,7 @@ describe("pickEnrichmentFields", () => {
 describe("Phase 1 prReviewReq -> Phase 2 mergeEnrichment team review request preservation", () => {
   const repos = makeRepos(2);
 
-  it("retains viewerReviewRequested: true and adds normalized userLogin to reviewerLogins for a team review request (even when also returned in prInvolves)", async () => {
+  it("retains viewerReviewRequested: true and adds normalized userLogin to reviewerLogins for a team review request (even when also returned in involved)", async () => {
     const lightPR = makeLightPRNode({
       id: "PR_kwDOteam42",
       databaseId: 42,

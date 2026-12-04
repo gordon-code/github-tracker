@@ -112,6 +112,7 @@ const testRepo: RepoRef = {
 beforeEach(async () => {
   await clearCache();
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
   vi.resetAllMocks();
 });
 
@@ -882,7 +883,7 @@ describe("fetchIssuesAndPullRequests — monitoredRepos", () => {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           // Also handle regular combined search format
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -934,7 +935,7 @@ describe("fetchIssuesAndPullRequests — all repos monitored (edge case)", () =>
         return {
           issues: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [issueNode] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1124,7 +1125,7 @@ describe("fetchIssuesAndPullRequests — unfiltered search error handling", () =
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1159,7 +1160,7 @@ describe("fetchIssuesAndPullRequests — unfiltered search error handling", () =
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1220,7 +1221,7 @@ describe("fetchIssuesAndPullRequests — unfiltered search error handling", () =
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1255,11 +1256,12 @@ describe("fetchIssuesAndPullRequests — all monitored + tracked users skips inv
       async (_query: string, variables: unknown) => {
         const vars = variables as Record<string, unknown>;
         if (vars.issueQ) queriesUsed.push(vars.issueQ as string);
-        if (vars.prInvQ) queriesUsed.push(vars.prInvQ as string);
+        if (vars.invQ) queriesUsed.push(vars.invQ as string);
+        if (vars.q) queriesUsed.push(vars.q as string);
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -4605,5 +4607,283 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     } finally {
       resetSecondaryRateLimit();
     }
+  });
+
+  it("stops paginateGraphQLSearch mid-pagination on HTTP 429 and activates secondary rate limit cooldown", async () => {
+    const repos = makeRepos(5);
+    let pageCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { cursor?: string | null; ids?: string[] };
+      if (vars.ids) return { nodes: [] };
+      if (query.includes("involved: search(")) {
+        return {
+          involved: {
+            issueCount: 150,
+            pageInfo: { hasNextPage: true, endCursor: "page-2" },
+            nodes: [{ __typename: "Issue", ...makeIssueNode(2001) }],
+          },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      pageCalls++;
+      expect(vars.cursor).toBe("page-2");
+      throw Object.assign(new Error("Too Many Requests"), {
+        status: 429,
+        response: { status: 429, headers: { "retry-after": "45" } },
+      });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(pageCalls).toBe(1);
+    expect(isSecondaryRateLimited()).toBe(true);
+    expect(result.issues.map((i) => i.id)).toEqual([2001]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 429, retryable: false }),
+    ]);
+  });
+
+  it("tightens hinted fallback chunk size on subsequent 502, re-attempts combined after 30m TTL, and covers unfilteredSearch hints + mid-flight 429", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T12:00:00Z"));
+    try {
+      const repos = makeRepos(20);
+      let combinedCalls = 0;
+      let maxAllowedSize = 20;
+      const singleSizes: number[] = [];
+
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+        const vars = variables as { q?: string; ids?: string[] };
+        if (vars.ids) return { nodes: [] };
+        if (query.includes("involved: search(")) {
+          combinedCalls++;
+          if (combinedCalls === 1) throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+          return {
+            involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          };
+        }
+        const size = countRepoQualifiers(vars.q ?? "");
+        singleSizes.push(size);
+        if (size > maxAllowedSize) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      });
+
+      // Poll 1: combined 502s, single-alias succeeds at 20 -> caches hint = 20
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(1);
+
+      // Poll 2: 20 now 502s -> hinted fallback splits 20 -> 10+10 and tightens hint to 10
+      maxAllowedSize = 10;
+      singleSizes.length = 0;
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(1);
+      expect(singleSizes).toContain(10);
+
+      // Poll 3: uses tightened hint = 10 directly (no 20-repo calls, no combined calls)
+      singleSizes.length = 0;
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(1);
+      expect(singleSizes.every((s) => s === 10)).toBe(true);
+
+      // Advance past 30-minute TTL -> re-attempts combined query and succeeds
+      vi.advanceTimersByTime(31 * 60 * 1000);
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(2);
+
+      // Monitored repos (graphqlUnfilteredSearch): learns hint on 502, reuses on poll 2, and stops on mid-flight 429
+      resetSearchSplitCache();
+      resetSecondaryRateLimit();
+      let unfilteredCombined = 0;
+      let throw429 = false;
+      const monRepos = makeRepos(20);
+      const monOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+        const vars = variables as { q?: string; ids?: string[] };
+        if (vars.ids) return { nodes: [] };
+        if (throw429) {
+          throw Object.assign(new Error("Too Many Requests"), { status: 429 });
+        }
+        if (query.includes("prs: search(")) {
+          unfilteredCombined++;
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        if (countRepoQualifiers(vars.q ?? "") > 10) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      });
+
+      expect((await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos })).errors).toEqual([]);
+      expect(unfilteredCombined).toBe(1);
+      // Poll 2 uses hinted single-alias path without hitting UNFILTERED_SEARCH_QUERY again
+      expect((await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos })).errors).toEqual([]);
+      expect(unfilteredCombined).toBe(1);
+      // Mid-flight 429 triggers cooldown
+      throw429 = true;
+      const rlRes = await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos });
+      expect(isSecondaryRateLimited()).toBe(true);
+      expect(rlRes.errors).toEqual([expect.objectContaining({ statusCode: 429, retryable: false })]);
+    } finally {
+      resetSecondaryRateLimit();
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles tracked-bot edge cases: login already ending in [bot], error preserving probe, both-active clearing hint, and leaf-sized [bot] 502", async () => {
+    const repos = makeRepos(5);
+
+    // 1. Login already ending in [bot] must query once as dependabot[bot] (never dependabot[bot][bot])
+    const seenBotQueries: string[] = [];
+    const octokit1 = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; invQ?: string };
+      const q = vars.invQ ?? vars.q ?? "";
+      if (q.includes("dependabot")) seenBotQueries.push(q);
+      if (query.includes("involved: search(")) {
+        return {
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+    await fetchIssuesAndPullRequests(octokit1 as never, repos, "octocat", {
+      trackedUsers: [{ login: "dependabot[bot]", avatarUrl: "", name: null, type: "bot" }],
+    });
+    expect(seenBotQueries).toHaveLength(1);
+    expect(seenBotQueries[0]).toContain("involves:dependabot[bot]");
+    expect(seenBotQueries[0]).not.toContain("[bot][bot]");
+
+    // 2. Transient error on base variant must NOT prune it on the next poll; leaf-sized [bot] 502 makes 1 call
+    resetSearchSplitCache();
+    let failBase = true;
+    let baseCalls = 0;
+    let botLeaf502Calls = 0;
+    let failBotLeaf = false;
+    let returnBaseItem = false;
+    const botUser = { login: "khepri-bot", avatarUrl: "", name: null, type: "bot" as const };
+    const octokit2 = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+      const vars = variables as { q?: string; invQ?: string; ids?: string[] };
+      if (vars.ids) return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      const q = vars.invQ ?? vars.q ?? "";
+      if (q.includes("involves:khepri-bot ")) {
+        baseCalls++;
+        if (failBase) throw Object.assign(new Error("Forbidden"), { status: 403 });
+        return {
+          involved: {
+            issueCount: returnBaseItem ? 1 : 0,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: returnBaseItem ? [{ __typename: "Issue", ...makeIssueNode(2101) }] : [],
+          },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      if (q.includes("involves:khepri-bot[bot]")) {
+        botLeaf502Calls++;
+        if (failBotLeaf) throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        return {
+          search: {
+            issueCount: 1,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ __typename: "PullRequest", ...makeLightPRNode(2102) }],
+          },
+        };
+      }
+      return {
+        involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    });
+
+    // Poll 1: base fails 403 while [bot] succeeds -> must NOT cache "bot" hint
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(baseCalls).toBe(1);
+
+    // Poll 2: base succeeds with 0 items while [bot] has 1 item -> caches "bot" hint
+    failBase = false;
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(baseCalls).toBe(2);
+
+    // Poll 3 (force: true): both variants return items -> clears hint so Poll 4 checks both again
+    returnBaseItem = true;
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser], force: true });
+    expect(baseCalls).toBe(3);
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(baseCalls).toBe(4);
+
+    // Leaf-sized (<= 10) [bot] 502 makes exactly 1 call without re-entering fallback
+    botLeaf502Calls = 0;
+    failBotLeaf = true;
+    const leafErrRes = await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(botLeaf502Calls).toBe(1);
+    expect(leafErrRes.errors).toEqual([expect.objectContaining({ statusCode: 502, retryable: true })]);
+  });
+
+  it("routes mixed nodes without __typename via PR field heuristic and supports executeInvolvedOnlyQuery pagination + partial salvage", async () => {
+    const repos = makeRepos(5);
+    let partialBot = false;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; cursor?: string | null; ids?: string[] };
+      if (vars.ids) return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      if (query.includes("involved: search(")) {
+        // Mixed nodes deliberately omitting __typename
+        return {
+          involved: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [makeIssueNode(2201), makeLightPRNode(2202)],
+          },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      if ((vars.q ?? "").includes("involves:renovate[bot]")) {
+        if (partialBot) {
+          throw Object.assign(new Error("Partial bot timeout"), {
+            data: {
+              search: {
+                issueCount: 1,
+                pageInfo: { hasNextPage: true, endCursor: "ignored" },
+                nodes: [makeLightPRNode(2205)],
+              },
+            },
+          });
+        }
+        if (!vars.cursor) {
+          return {
+            search: {
+              issueCount: 2,
+              pageInfo: { hasNextPage: true, endCursor: "bot-p2" },
+              nodes: [makeLightPRNode(2203)],
+            },
+          };
+        }
+        expect(vars.cursor).toBe("bot-p2");
+        return {
+          search: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [makeLightPRNode(2204)],
+          },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.issues.map((i) => i.id)).toEqual([2201]);
+    expect(res.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([2202, 2203, 2204]);
+
+    // Partial salvage on executeInvolvedOnlyQuery keeps node 2205 and records retryable error
+    partialBot = true;
+    const partialRes = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
+    });
+    expect(partialRes.pullRequests.map((p) => p.id)).toContain(2205);
+    expect(partialRes.errors).toEqual([expect.objectContaining({ statusCode: null, retryable: true })]);
   });
 });

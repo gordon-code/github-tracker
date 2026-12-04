@@ -25,6 +25,7 @@ import { createRoot } from "solid-js";
 import { createGitHubClient, cachedRequest, getClient, initClientWatcher, getGraphqlRateLimit, updateGraphqlRateLimit, updateRateLimitFromHeaders, getCoreRateLimit, fetchRateLimitDetails, onApiRequest, APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE, REQUEST_TIMEOUT_MS, MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC, type ApiRequestInfo } from "../../src/app/services/github";
 import { clearCache } from "../../src/app/stores/cache";
 import { getNotifications, clearNotifications } from "../../src/app/lib/errors";
+import { isSecondaryRateLimited, getSecondaryRateLimitRemainingMs, recordSecondaryRateLimit, resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 
 // ── createGitHubClient ───────────────────────────────────────────────────────
 
@@ -1594,11 +1595,13 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
 
   beforeEach(() => {
     clearNotifications();
+    resetSecondaryRateLimit();
   });
 
   afterEach(() => {
     fakeTimeCursor = Math.max(fakeTimeCursor, Date.now()) + 10_000;
     clearNotifications();
+    resetSecondaryRateLimit();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -1861,6 +1864,7 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       expect(err1).toBeUndefined();
       expect(res1?.status).toBe(200);
       expect(mockFetch1).toHaveBeenCalledTimes(2);
+      expect(isSecondaryRateLimited()).toBe(false);
       expect(
         getNotifications().some(
           (n) => n.source === "rate-limit" && /Secondary rate limit — retrying in 5s/.test(n.message)
@@ -1869,7 +1873,7 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
 
       clearNotifications();
 
-      // Case 2: retryAfter = 60s (> 15s) -> pushes warning but returns false (no 60s inline sleep)
+      // Case 2: retryAfter = 60s (> 15s) -> pushes warning, returns false, and records cooldown
       const mockFetch2 = vi.fn().mockImplementation(async () =>
         new Response(
           JSON.stringify({ message: "You have exceeded a secondary rate limit" }),
@@ -1891,6 +1895,9 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       expect(err2).toBeInstanceOf(Error);
       expect((err2 as Error).message).toMatch(/secondary rate limit/i);
       expect(mockFetch2).toHaveBeenCalledTimes(1);
+      expect(isSecondaryRateLimited()).toBe(true);
+      expect(getSecondaryRateLimitRemainingMs()).toBeGreaterThan(50_000);
+      resetSecondaryRateLimit();
       expect(
         getNotifications().some(
           (n) => n.source === "rate-limit" && /Secondary rate limit — retrying in 60s/.test(n.message)
@@ -1923,8 +1930,49 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       expect(err3).toBeInstanceOf(Error);
       expect((err3 as Error).message).toMatch(/secondary rate limit/i);
       expect(mockFetch3).toHaveBeenCalledTimes(1);
+      expect(isSecondaryRateLimited()).toBe(true);
     } finally {
+      resetSecondaryRateLimit();
       warnSpy.mockRestore();
+    }
+  });
+
+  it("records secondary rate limit cooldown on HTTP 429 in request wrap hook and clears on token change", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const client = createGitHubClient("ghp_429_test");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ message: "Too Many Requests" }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "45" },
+        }),
+      ),
+    );
+
+    try {
+      const { error } = await settleWithTimers(
+        client.graphql("{ viewer { login } }", { request: { retries: 0 } }),
+        2_000,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/Too Many Requests/i);
+      expect(isSecondaryRateLimited()).toBe(true);
+
+      // Token change via auth store resets the cooldown in syncClientWithToken
+      const auth = await import("../../src/app/stores/auth");
+      recordSecondaryRateLimit(60);
+      expect(isSecondaryRateLimited()).toBe(true);
+      auth.setAuth({ access_token: "ghp_switched_token" });
+      getClient();
+      expect(isSecondaryRateLimited()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      const auth = await import("../../src/app/stores/auth");
+      auth.clearAuth();
     }
   });
 });

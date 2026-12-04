@@ -160,81 +160,52 @@ export const MAX_TRACKED_SEARCH_CONCURRENCY = 2;
 
 // TTL for remembering that a (user, repo chunk) required single-alias / smaller-chunk
 // search so subsequent polls don't burn 10s of GraphQL CPU retrying a doomed combined query.
-export const SEARCH_FALLBACK_HINT_TTL_MS = 30 * 60 * 1000;
+const SEARCH_FALLBACK_HINT_TTL_MS = 30 * 60 * 1000;
 const SEARCH_FALLBACK_HINT_CAP = 100;
 
-interface SearchFallbackHint {
-  maxChunkSize: number;
+interface TtlEntry<V> {
+  value: V;
   expiresAt: number;
 }
 
-const _searchFallbackHints = new Map<string, SearchFallbackHint>();
-
 type BotVariantPreference = "base" | "bot";
-const _botVariantHints = new Map<string, { preferred: BotVariantPreference; expiresAt: number }>();
+
+const _searchFallbackHints = new Map<string, TtlEntry<number>>();
+const _botVariantHints = new Map<string, TtlEntry<BotVariantPreference>>();
 
 export function resetSearchSplitCache(): void {
   _searchFallbackHints.clear();
   _botVariantHints.clear();
 }
 
-function makeBotVariantHintKey(login: string, repos: RepoRef[]): string {
+function makeSearchHintKey(scope: string, repos: RepoRef[]): string {
   const repoKey = repos.map((r) => r.fullName.toLowerCase()).toSorted().join(",");
-  return `${login.toLowerCase()}:${repoKey}`;
+  return `${scope}:${repoKey}`;
 }
 
-function getBotVariantHint(key: string): BotVariantPreference | null {
-  const entry = _botVariantHints.get(key);
+function getTtlEntry<V>(map: Map<string, TtlEntry<V>>, key: string): V | null {
+  const entry = map.get(key);
   if (!entry) return null;
   if (Date.now() >= entry.expiresAt) {
-    _botVariantHints.delete(key);
+    map.delete(key);
     return null;
   }
-  return entry.preferred;
+  return entry.value;
 }
 
-function recordBotVariantHint(key: string, preferred: BotVariantPreference): void {
-  const existing = _botVariantHints.get(key);
-  if (existing) {
-    _botVariantHints.delete(key);
-  } else if (_botVariantHints.size >= SEARCH_FALLBACK_HINT_CAP) {
-    const oldestKey = _botVariantHints.keys().next().value;
-    if (oldestKey !== undefined) _botVariantHints.delete(oldestKey);
+function setTtlEntry<V>(map: Map<string, TtlEntry<V>>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= SEARCH_FALLBACK_HINT_CAP) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
   }
-  _botVariantHints.set(key, {
-    preferred,
-    expiresAt: Date.now() + SEARCH_FALLBACK_HINT_TTL_MS,
-  });
-}
-
-function makeSearchHintKey(scope: string, chunk: RepoRef[]): string {
-  const repos = chunk.map((r) => r.fullName.toLowerCase()).toSorted().join(",");
-  return `${scope}:${repos}`;
-}
-
-function getSearchFallbackHint(key: string): number | null {
-  const entry = _searchFallbackHints.get(key);
-  if (!entry) return null;
-  if (Date.now() >= entry.expiresAt) {
-    _searchFallbackHints.delete(key);
-    return null;
-  }
-  return entry.maxChunkSize;
+  map.set(key, { value, expiresAt: Date.now() + SEARCH_FALLBACK_HINT_TTL_MS });
 }
 
 function recordSearchFallbackHint(key: string, maxChunkSize: number): void {
   const clamped = Math.max(MIN_SEARCH_REPO_SPLIT_SIZE, Math.min(maxChunkSize, SEARCH_REPO_BATCH_SIZE));
-  const existing = _searchFallbackHints.get(key);
-  if (existing) {
-    _searchFallbackHints.delete(key);
-  } else if (_searchFallbackHints.size >= SEARCH_FALLBACK_HINT_CAP) {
-    const oldestKey = _searchFallbackHints.keys().next().value;
-    if (oldestKey !== undefined) _searchFallbackHints.delete(oldestKey);
-  }
-  _searchFallbackHints.set(key, {
-    maxChunkSize: clamped,
-    expiresAt: Date.now() + SEARCH_FALLBACK_HINT_TTL_MS,
-  });
+  setTtlEntry(_searchFallbackHints, key, clamped);
 }
 
 let _fallbackSlotsInUse = 0;
@@ -852,6 +823,10 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
   const request = retries === undefined ? { apiSource: source } : { apiSource: source, retries };
 
   while (true) {
+    if (isSecondaryRateLimited()) {
+      errors.push({ repo: batchLabel, ...makeRateLimitPausedError(), retryable: false });
+      break;
+    }
     try {
       let response: TResponse;
       let isPartial = false;
@@ -859,6 +834,12 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
         response = await octokit.graphql<TResponse>(query, { q: queryString, cursor, request });
       } catch (err) {
         if (isUnauthorizedError(err)) throw err;
+        if (isSecondaryRateLimitError(err)) {
+          recordSecondaryRateLimit(extractRetryAfterSeconds(err));
+          const { statusCode, message } = extractRejectionError(err);
+          errors.push({ repo: batchLabel, statusCode, message, retryable: false });
+          break;
+        }
         const partial = extractSearchPartialData<TResponse>(err);
         if (partial) {
           response = partial;
@@ -1322,16 +1303,18 @@ function recordRateLimited(
   }
 }
 
+function makeRateLimitPausedError(scope = "search requests"): { statusCode: number; message: string } {
+  return {
+    statusCode: 403,
+    message: `GitHub secondary rate limit active — pausing ${scope} until cooldown expires`,
+  };
+}
+
 function getActiveRateLimitError(
   splitState: SearchSplitState,
 ): { statusCode: number | null; message: string } | null {
   if (splitState.rateLimitedError) return splitState.rateLimitedError;
-  if (isSecondaryRateLimited()) {
-    return {
-      statusCode: 403,
-      message: "GitHub secondary rate limit active — pausing search requests until cooldown expires",
-    };
-  }
+  if (isSecondaryRateLimited()) return makeRateLimitPausedError();
   return null;
 }
 
@@ -1741,6 +1724,50 @@ async function runFallbackSearches(
   }
 }
 
+/**
+ * Executes a chunk directly via single-alias sub-chunks when a fresh fallback
+ * hint exists for `hintKey`. Returns true if handled via hint, false otherwise.
+ */
+async function runHintedChunkFallback(
+  octokit: GitHubOctokit,
+  batchLabel: string,
+  source: ApiCallSource,
+  splitState: SearchSplitState,
+  totalTopChunks: number,
+  chunk: RepoRef[],
+  hintKey: string,
+  buildAliases: () => FallbackSearchAlias[],
+  reportBatchError: BatchErrorReporter,
+  hadBatchError: () => boolean,
+): Promise<boolean> {
+  const hintedMaxChunkSize = getTtlEntry(_searchFallbackHints, hintKey);
+  if (hintedMaxChunkSize === null) return false;
+
+  let minResolvedSize = Infinity;
+  const aliases = buildAliases();
+  const subChunks = chunkArray(chunk, hintedMaxChunkSize);
+  const ctx: FallbackBatchContext = {
+    octokit,
+    batchLabel,
+    cap: SEARCH_RESULT_CAP,
+    source,
+    splitState,
+    hasMultipleChunks: totalTopChunks > 1 || subChunks.length > 1,
+    reportBatchError,
+    onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+  };
+  const hintSettled = await Promise.allSettled(
+    subChunks.map((sub) =>
+      runFallbackSearches(ctx, aliases, sub, { statusCode: null, message: "Hinted search fallback failed" }),
+    ),
+  );
+  settleAndReport(hintSettled, reportBatchError);
+  if (!hadBatchError() && minResolvedSize < hintedMaxChunkSize && !getActiveRateLimitError(splitState)) {
+    recordSearchFallbackHint(hintKey, minResolvedSize);
+  }
+  return true;
+}
+
 /** Cap-check, notify, and assemble a LightSearchResult from working collections. */
 function finalizeSearchResult(
   issues: Issue[],
@@ -1845,153 +1872,127 @@ async function graphqlLightCombinedSearch(
   };
 
   const maxChunkConcurrency = source === "globalUserSearch" ? 1 : MAX_FALLBACK_SEARCH_CONCURRENCY;
-  const runChunk = async (chunk: RepoRef[], chunkIdx: number): Promise<void> => {
-    const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
-    const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
-    let hadBatchError = false;
-    const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
-      hadBatchError = true;
-      rawReportBatchError(statusCode, message, retryable);
-    };
-
-    const chunkRl = getActiveRateLimitError(splitState);
-    if (chunkRl) {
-      reportBatchError(chunkRl.statusCode, chunkRl.message, false);
-      return;
-    }
-
-    const hintKey = makeSearchHintKey(`${source}:${userLogin.toLowerCase()}`, chunk);
-    const hintedMaxChunkSize = getSearchFallbackHint(hintKey);
-    if (hintedMaxChunkSize !== null) {
-      let minResolvedSize = Infinity;
-      const aliases = buildAliases();
-      const subChunks = chunkArray(chunk, hintedMaxChunkSize);
-      const ctx: FallbackBatchContext = {
-        octokit,
-        batchLabel,
-        cap: SEARCH_RESULT_CAP,
-        source,
-        splitState,
-        hasMultipleChunks: chunks.length > 1 || subChunks.length > 1,
-        reportBatchError,
-        onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+  const settled = await pooledAllSettled(
+    chunks.map((chunk, chunkIdx) => async () => {
+      const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
+      const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
+      let hadBatchError = false;
+      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
+        hadBatchError = true;
+        rawReportBatchError(statusCode, message, retryable);
       };
-      const hintSettled = await Promise.allSettled(
-        subChunks.flatMap((sub) => aliases.map((alias) => runSingleSearchWithRepoSplit(ctx, alias, sub))),
-      );
-      settleAndReport(hintSettled, reportBatchError);
-      if (!hadBatchError && minResolvedSize < hintedMaxChunkSize && !getActiveRateLimitError(splitState)) {
-        recordSearchFallbackHint(hintKey, minResolvedSize);
-      }
-      return;
-    }
 
-    const repoQualifiers = buildRepoQualifiers(chunk);
-    // archived:false drops items from repos archived since they were selected
-    // (archived repos are read-only, so their PRs can't be acted on).
-    const invQ = `is:open archived:false involves:${userLogin} ${repoQualifiers}`;
-    const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
-
-    try {
-      if (isBotVariant) {
-        await executeInvolvedOnlyQuery(
-          octokit, invQ, batchLabel,
-          issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
-        );
-      } else {
-        await executeLightCombinedQuery(
-          octokit, invQ, prRevQ, batchLabel,
-          issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
-        );
-      }
-      splitState.anyResolved = true;
-    } catch (err) {
-      if (isUnauthorizedError(err)) {
-        recordUnauthorized(splitState, err);
-        throw err;
-      }
-      const { statusCode, message } = extractRejectionError(err);
-      if (isSecondaryRateLimitError(err)) {
-        recordRateLimited(splitState, err, statusCode, message);
-        reportBatchError(statusCode, message, false);
-        return;
-      }
-      const retryable = isRetryableSearchError(err, statusCode);
-      if (!retryable) {
-        reportBatchError(statusCode, message, false);
+      const chunkRl = getActiveRateLimitError(splitState);
+      if (chunkRl) {
+        reportBatchError(chunkRl.statusCode, chunkRl.message, false);
         return;
       }
 
-      // A `[bot]` variant already ran a single-alias query; if it's already at leaf size,
-      // there is nothing smaller to split into.
-      if (isBotVariant && chunk.length <= MIN_SEARCH_REPO_SPLIT_SIZE) {
-        reportBatchError(statusCode, message, true);
+      const hintKey = makeSearchHintKey(`${source}:${userLogin.toLowerCase()}`, chunk);
+      if (
+        await runHintedChunkFallback(
+          octokit, batchLabel, source, splitState, chunks.length, chunk,
+          hintKey, buildAliases, reportBatchError, () => hadBatchError,
+        )
+      ) {
         return;
       }
 
-      let minResolvedSize = Infinity;
+      const repoQualifiers = buildRepoQualifiers(chunk);
+      // archived:false drops items from repos archived since they were selected
+      // (archived repos are read-only, so their PRs can't be acted on).
+      const invQ = `is:open archived:false involves:${userLogin} ${repoQualifiers}`;
+      const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
+
       try {
-        const fallbackCtx: FallbackBatchContext = {
-          octokit,
-          batchLabel,
-          cap: SEARCH_RESULT_CAP,
-          source,
-          splitState,
-          hasMultipleChunks: chunks.length > 1,
-          reportBatchError,
-          onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
-        };
         if (isBotVariant) {
-          // Bot already failed the single-alias full chunk; split directly into halves
-          // rather than re-running the same single-alias chunk.
-          const aliases = buildAliases();
-          const mid = Math.floor(chunk.length / 2);
-          const botSplitSettled = await Promise.allSettled([
-            runFallbackSearches(fallbackCtx, aliases, chunk.slice(0, mid), { statusCode, message }),
-            runFallbackSearches(fallbackCtx, aliases, chunk.slice(mid), { statusCode, message }),
-          ]);
-          settleAndReport(botSplitSettled, reportBatchError);
+          await executeInvolvedOnlyQuery(
+            octokit, invQ, batchLabel,
+            issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+          );
         } else {
-          await runFallbackSearches(
-            fallbackCtx,
-            buildAliases(),
-            chunk,
-            { statusCode, message },
+          await executeLightCombinedQuery(
+            octokit, invQ, prRevQ, batchLabel,
+            issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
           );
         }
-        if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
-          recordSearchFallbackHint(hintKey, minResolvedSize);
+        splitState.anyResolved = true;
+      } catch (err) {
+        if (isUnauthorizedError(err)) {
+          recordUnauthorized(splitState, err);
+          throw err;
         }
-      } catch (fallbackErr) {
-        if (isUnauthorizedError(fallbackErr)) {
-          recordUnauthorized(splitState, fallbackErr);
-          throw fallbackErr;
-        }
-        const fallbackInfo = extractRejectionError(fallbackErr);
-        if (isSecondaryRateLimitError(fallbackErr)) {
-          recordRateLimited(splitState, fallbackErr, fallbackInfo.statusCode, fallbackInfo.message);
-          reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, false);
+        const { statusCode, message } = extractRejectionError(err);
+        if (isSecondaryRateLimitError(err)) {
+          recordRateLimited(splitState, err, statusCode, message);
+          reportBatchError(statusCode, message, false);
           return;
         }
-        reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
-      }
-    }
-  };
+        const retryable = isRetryableSearchError(err, statusCode);
+        if (!retryable) {
+          reportBatchError(statusCode, message, false);
+          return;
+        }
 
-  const settled: PromiseSettledResult<void>[] = Array.from({ length: chunks.length });
-  let nextChunkIdx = 0;
-  const chunkWorker = async (): Promise<void> => {
-    while (nextChunkIdx < chunks.length) {
-      const idx = nextChunkIdx++;
-      try {
-        await runChunk(chunks[idx], idx);
-        settled[idx] = { status: "fulfilled", value: undefined };
-      } catch (reason) {
-        settled[idx] = { status: "rejected", reason };
+        // A `[bot]` variant already ran a single-alias query; if it's already at leaf size,
+        // there is nothing smaller to split into.
+        if (isBotVariant && chunk.length <= MIN_SEARCH_REPO_SPLIT_SIZE) {
+          reportBatchError(statusCode, message, true);
+          return;
+        }
+
+        let minResolvedSize = Infinity;
+        try {
+          const fallbackCtx: FallbackBatchContext = {
+            octokit,
+            batchLabel,
+            cap: SEARCH_RESULT_CAP,
+            source,
+            splitState,
+            hasMultipleChunks: chunks.length > 1,
+            reportBatchError,
+            onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+          };
+          if (isBotVariant) {
+            // Bot already failed the single-alias full chunk; split directly into halves
+            // rather than re-running the same single-alias chunk. Mark hasMultipleChunks
+            // true so one failing half cannot declare an outage without probing the other.
+            const aliases = buildAliases();
+            const mid = Math.floor(chunk.length / 2);
+            const botCtx: FallbackBatchContext = { ...fallbackCtx, hasMultipleChunks: true };
+            const botSplitSettled = await Promise.allSettled([
+              runFallbackSearches(botCtx, aliases, chunk.slice(0, mid), { statusCode, message }),
+              runFallbackSearches(botCtx, aliases, chunk.slice(mid), { statusCode, message }),
+            ]);
+            settleAndReport(botSplitSettled, reportBatchError);
+          } else {
+            await runFallbackSearches(
+              fallbackCtx,
+              buildAliases(),
+              chunk,
+              { statusCode, message },
+            );
+          }
+          if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
+            recordSearchFallbackHint(hintKey, minResolvedSize);
+          }
+        } catch (fallbackErr) {
+          if (isUnauthorizedError(fallbackErr)) {
+            recordUnauthorized(splitState, fallbackErr);
+            throw fallbackErr;
+          }
+          const fallbackInfo = extractRejectionError(fallbackErr);
+          if (isSecondaryRateLimitError(fallbackErr)) {
+            recordRateLimited(splitState, fallbackErr, fallbackInfo.statusCode, fallbackInfo.message);
+            reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, false);
+            return;
+          }
+          reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
+        }
       }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(maxChunkConcurrency, chunks.length) }, () => chunkWorker()));
+    }),
+    maxChunkConcurrency,
+  );
 
   rethrowIfUnauthorized(settled);
 
@@ -2047,151 +2048,138 @@ async function graphqlUnfilteredSearch(
     },
   ];
 
-  const settled = await Promise.allSettled(chunks.map(async (chunk, chunkIdx) => {
-    const batchLabel = `unfiltered-batch-${chunkIdx + 1}/${chunks.length}`;
-    const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
-    let hadBatchError = false;
-    const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
-      hadBatchError = true;
-      rawReportBatchError(statusCode, message, retryable);
-    };
-
-    const chunkRl = getActiveRateLimitError(splitState);
-    if (chunkRl) {
-      reportBatchError(chunkRl.statusCode, chunkRl.message, false);
-      return;
-    }
-
-    const hintKey = makeSearchHintKey("unfilteredSearch", chunk);
-    const hintedMaxChunkSize = getSearchFallbackHint(hintKey);
-    if (hintedMaxChunkSize !== null) {
-      let minResolvedSize = Infinity;
-      const aliases = buildUnfilteredAliases();
-      const subChunks = chunkArray(chunk, hintedMaxChunkSize);
-      const ctx: FallbackBatchContext = {
-        octokit,
-        batchLabel,
-        cap: SEARCH_RESULT_CAP,
-        source: "unfilteredSearch",
-        splitState,
-        hasMultipleChunks: chunks.length > 1 || subChunks.length > 1,
-        reportBatchError,
-        onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+  const settled = await pooledAllSettled(
+    chunks.map((chunk, chunkIdx) => async () => {
+      const batchLabel = `unfiltered-batch-${chunkIdx + 1}/${chunks.length}`;
+      const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
+      let hadBatchError = false;
+      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
+        hadBatchError = true;
+        rawReportBatchError(statusCode, message, retryable);
       };
-      const hintSettled = await Promise.allSettled(
-        subChunks.flatMap((sub) => aliases.map((alias) => runSingleSearchWithRepoSplit(ctx, alias, sub))),
-      );
-      settleAndReport(hintSettled, reportBatchError);
-      if (!hadBatchError && minResolvedSize < hintedMaxChunkSize && !getActiveRateLimitError(splitState)) {
-        recordSearchFallbackHint(hintKey, minResolvedSize);
+
+      const chunkRl = getActiveRateLimitError(splitState);
+      if (chunkRl) {
+        reportBatchError(chunkRl.statusCode, chunkRl.message, false);
+        return;
       }
-      return;
-    }
 
-    const repoQualifiers = buildRepoQualifiers(chunk);
-    const issueQ = `is:issue is:open archived:false ${repoQualifiers}`;
-    const prQ = `is:pr is:open archived:false ${repoQualifiers}`;
+      const hintKey = makeSearchHintKey("unfilteredSearch", chunk);
+      if (
+        await runHintedChunkFallback(
+          octokit, batchLabel, "unfilteredSearch", splitState, chunks.length, chunk,
+          hintKey, buildUnfilteredAliases, reportBatchError, () => hadBatchError,
+        )
+      ) {
+        return;
+      }
 
-    try {
-      let response: UnfilteredSearchResponse;
-      let isPartial = false;
+      const repoQualifiers = buildRepoQualifiers(chunk);
+      const issueQ = `is:issue is:open archived:false ${repoQualifiers}`;
+      const prQ = `is:pr is:open archived:false ${repoQualifiers}`;
+
       try {
-        response = await octokit.graphql<UnfilteredSearchResponse>(UNFILTERED_SEARCH_QUERY, {
-          issueQ, prQ, issueCursor: null, prCursor: null,
-          request: { apiSource: "unfilteredSearch", retries: 0 },
-        });
+        let response: UnfilteredSearchResponse;
+        let isPartial = false;
+        try {
+          response = await octokit.graphql<UnfilteredSearchResponse>(UNFILTERED_SEARCH_QUERY, {
+            issueQ, prQ, issueCursor: null, prCursor: null,
+            request: { apiSource: "unfilteredSearch", retries: 0 },
+          });
+        } catch (err) {
+          if (isUnauthorizedError(err)) {
+            recordUnauthorized(splitState, err);
+            throw err;
+          }
+          const partial = extractPartialGraphqlData<UnfilteredSearchResponse>(err);
+          if (partial && (partial.issues || partial.prs)) {
+            response = {
+              issues: partial.issues ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              prs: partial.prs ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              rateLimit: partial.rateLimit,
+            };
+            isPartial = true;
+            const { message } = extractRejectionError(err);
+            reportBatchError(null, message, true);
+          } else {
+            const { statusCode, message } = extractRejectionError(err);
+            if (isSecondaryRateLimitError(err)) {
+              recordRateLimited(splitState, err, statusCode, message);
+              reportBatchError(statusCode, message, false);
+              return;
+            }
+            const retryable = isRetryableSearchError(err, statusCode);
+            if (!retryable) {
+              reportBatchError(statusCode, message, false);
+              return;
+            }
+            let minResolvedSize = Infinity;
+            await runFallbackSearches(
+              {
+                octokit,
+                batchLabel,
+                cap: SEARCH_RESULT_CAP,
+                source: "unfilteredSearch",
+                splitState,
+                hasMultipleChunks: chunks.length > 1,
+                reportBatchError,
+                onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+              },
+              buildUnfilteredAliases(),
+              chunk,
+              { statusCode, message },
+            );
+            if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
+              recordSearchFallbackHint(hintKey, minResolvedSize);
+            }
+            return;
+          }
+        }
+
+        if (response.rateLimit) {
+          updateGraphqlRateLimit(response.rateLimit);
+        }
+        splitState.anyResolved = true;
+
+        for (const node of response.issues.nodes) {
+          if (issues.length >= SEARCH_RESULT_CAP) break;
+          if (!node) continue;
+          processIssueNode(node, issueSeen, issues);
+        }
+        for (const node of response.prs.nodes) {
+          if (prMap.size >= SEARCH_RESULT_CAP) break;
+          if (!node) continue;
+          processLightPRNode(node, prMap, nodeIdMap);
+        }
+
+        if (isPartial) return;
+
+        if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < SEARCH_RESULT_CAP) {
+          await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
+            octokit, ISSUES_SEARCH_QUERY, issueQ, batchLabel, errors,
+            (node) => processIssueNode(node, issueSeen, issues),
+            () => issues.length, SEARCH_RESULT_CAP, "unfilteredSearch", response.issues.pageInfo.endCursor,
+          );
+        }
+
+        if (response.prs.pageInfo.hasNextPage && response.prs.pageInfo.endCursor && prMap.size < SEARCH_RESULT_CAP) {
+          await paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
+            octokit, LIGHT_PR_SEARCH_QUERY, prQ, batchLabel, errors,
+            (node) => processLightPRNode(node, prMap, nodeIdMap),
+            () => prMap.size, SEARCH_RESULT_CAP, "unfilteredSearch", response.prs.pageInfo.endCursor,
+          );
+        }
       } catch (err) {
         if (isUnauthorizedError(err)) {
           recordUnauthorized(splitState, err);
           throw err;
         }
-        const partial = extractPartialGraphqlData<UnfilteredSearchResponse>(err);
-        if (partial && (partial.issues || partial.prs)) {
-          response = {
-            issues: partial.issues ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-            prs: partial.prs ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-            rateLimit: partial.rateLimit,
-          };
-          isPartial = true;
-          const { message } = extractRejectionError(err);
-          reportBatchError(null, message, true);
-        } else {
-          const { statusCode, message } = extractRejectionError(err);
-          if (isSecondaryRateLimitError(err)) {
-            recordRateLimited(splitState, err, statusCode, message);
-            reportBatchError(statusCode, message, false);
-            return;
-          }
-          const retryable = isRetryableSearchError(err, statusCode);
-          if (!retryable) {
-            reportBatchError(statusCode, message, false);
-            return;
-          }
-          let minResolvedSize = Infinity;
-          await runFallbackSearches(
-            {
-              octokit,
-              batchLabel,
-              cap: SEARCH_RESULT_CAP,
-              source: "unfilteredSearch",
-              splitState,
-              hasMultipleChunks: chunks.length > 1,
-              reportBatchError,
-              onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
-            },
-            buildUnfilteredAliases(),
-            chunk,
-            { statusCode, message },
-          );
-          if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
-            recordSearchFallbackHint(hintKey, minResolvedSize);
-          }
-          return;
-        }
+        const { statusCode, message } = extractRejectionError(err);
+        reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode));
       }
-
-      if (response.rateLimit) {
-        updateGraphqlRateLimit(response.rateLimit);
-      }
-      splitState.anyResolved = true;
-
-      for (const node of response.issues.nodes) {
-        if (issues.length >= SEARCH_RESULT_CAP) break;
-        if (!node) continue;
-        processIssueNode(node, issueSeen, issues);
-      }
-      for (const node of response.prs.nodes) {
-        if (prMap.size >= SEARCH_RESULT_CAP) break;
-        if (!node) continue;
-        processLightPRNode(node, prMap, nodeIdMap);
-      }
-
-      if (isPartial) return;
-
-      if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < SEARCH_RESULT_CAP) {
-        await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
-          octokit, ISSUES_SEARCH_QUERY, issueQ, batchLabel, errors,
-          (node) => processIssueNode(node, issueSeen, issues),
-          () => issues.length, SEARCH_RESULT_CAP, "unfilteredSearch", response.issues.pageInfo.endCursor,
-        );
-      }
-
-      if (response.prs.pageInfo.hasNextPage && response.prs.pageInfo.endCursor && prMap.size < SEARCH_RESULT_CAP) {
-        await paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
-          octokit, LIGHT_PR_SEARCH_QUERY, prQ, batchLabel, errors,
-          (node) => processLightPRNode(node, prMap, nodeIdMap),
-          () => prMap.size, SEARCH_RESULT_CAP, "unfilteredSearch", response.prs.pageInfo.endCursor,
-        );
-      }
-    } catch (err) {
-      if (isUnauthorizedError(err)) {
-        recordUnauthorized(splitState, err);
-        throw err;
-      }
-      const { statusCode, message } = extractRejectionError(err);
-      reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode));
-    }
-  }));
+    }),
+    MAX_FALLBACK_SEARCH_CONCURRENCY,
+  );
 
   rethrowIfUnauthorized(settled);
 
@@ -2380,12 +2368,14 @@ export async function fetchPREnrichment(
 
       const fetchBatchWithSplit = async (batchIds: string[]): Promise<void> => {
         if (isSecondaryRateLimited()) {
-          reportBatchFailure(
-            new Error("GitHub secondary rate limit active"),
-            403,
-            "GitHub secondary rate limit active — pausing enrichment until cooldown expires",
-            false,
-          );
+          if (!batchErrorPushed) {
+            batchErrorPushed = true;
+            errors.push({
+              repo: `${BACKFILL_ERROR_PREFIX}${batchLabel}`,
+              ...makeRateLimitPausedError("enrichment"),
+              retryable: false,
+            });
+          }
           return;
         }
         try {
@@ -3123,8 +3113,8 @@ export async function fetchIssuesAndPullRequests(
         if (u.login.endsWith("[bot]")) {
           trackedSearchSpecs.push({ login: u.login, queryLogin: u.login });
         } else {
-          const botHintKey = makeBotVariantHintKey(u.login, normalRepos);
-          const preferred = force ? null : getBotVariantHint(botHintKey);
+          const botHintKey = makeSearchHintKey(u.login.toLowerCase(), normalRepos);
+          const preferred = force ? null : getTtlEntry(_botVariantHints, botHintKey);
           if (preferred !== "bot") {
             trackedSearchSpecs.push({ login: u.login, queryLogin: u.login, botVariant: "base", botHintKey });
           }
@@ -3137,35 +3127,17 @@ export async function fetchIssuesAndPullRequests(
       }
     }
   }
-  const trackedSearchTasks = trackedSearchSpecs.map((spec) => ({
-    login: spec.login,
-    botVariant: spec.botVariant,
-    botHintKey: spec.botHintKey,
-  }));
   const trackedSearchPromise: Promise<PromiseSettledResult<LightSearchResult>[]> =
     trackedSearchSpecs.length === 0
       ? Promise.resolve([])
-      : (async () => {
-          const results: PromiseSettledResult<LightSearchResult>[] = Array.from({ length: trackedSearchSpecs.length });
-          let nextIdx = 0;
-          const worker = async (): Promise<void> => {
-            while (nextIdx < trackedSearchSpecs.length) {
-              const idx = nextIdx++;
-              const spec = trackedSearchSpecs[idx];
-              try {
-                const value = await graphqlLightCombinedSearch(
-                  octokit, normalRepos, spec.queryLogin, "globalUserSearch", normalReposSplitState,
-                );
-                results[idx] = { status: "fulfilled", value };
-              } catch (reason) {
-                results[idx] = { status: "rejected", reason };
-              }
-            }
-          };
-          const workerCount = Math.min(MAX_TRACKED_SEARCH_CONCURRENCY, trackedSearchSpecs.length);
-          await Promise.all(Array.from({ length: workerCount }, () => worker()));
-          return results;
-        })();
+      : pooledAllSettled(
+          trackedSearchSpecs.map((spec) => () =>
+            graphqlLightCombinedSearch(
+              octokit, normalRepos, spec.queryLogin, "globalUserSearch", normalReposSplitState,
+            ),
+          ),
+          MAX_TRACKED_SEARCH_CONCURRENCY,
+        );
 
   // Unfiltered search for monitored repos — runs in parallel with tracked searches
   const unfilteredPromise = monitoredReposList.length > 0
@@ -3203,30 +3175,30 @@ export async function fetchIssuesAndPullRequests(
 
   // Merge tracked user results and collect new (delta) node IDs for both
   // monitored repo PRs (added above) and tracked user PRs (added below).
-  if (trackedSearchTasks.length > 0) {
+  if (trackedSearchSpecs.length > 0) {
     const settled = trackedResults;
     const botProbeCounts = new Map<string, { base?: number; bot?: number; hadError: boolean }>();
     for (let i = 0; i < settled.length; i++) {
       const result = settled[i];
-      const task = trackedSearchTasks[i];
-      const trackedLogin = task.login;
+      const spec = trackedSearchSpecs[i];
+      const trackedLogin = spec.login;
       if (result.status === "fulfilled") {
         allErrors.push(...result.value.errors);
         mergeTrackedUserResults(issueMap, prMap, nodeIdMap, result.value, trackedLogin);
-        if (task.botHintKey && task.botVariant) {
-          const entry = botProbeCounts.get(task.botHintKey) ?? { hadError: false };
+        if (spec.botHintKey && spec.botVariant) {
+          const entry = botProbeCounts.get(spec.botHintKey) ?? { hadError: false };
           if (result.value.errors.length > 0) entry.hadError = true;
-          entry[task.botVariant] = result.value.issues.length + result.value.pullRequests.length;
-          botProbeCounts.set(task.botHintKey, entry);
+          entry[spec.botVariant] = result.value.issues.length + result.value.pullRequests.length;
+          botProbeCounts.set(spec.botHintKey, entry);
         }
       } else {
         if (isUnauthorizedError(result.reason)) throw result.reason;
         const { statusCode, message } = extractRejectionError(result.reason);
         allErrors.push({ repo: `tracked-user:${trackedLogin}`, statusCode, message, retryable: statusCode === null || statusCode >= 500 });
-        if (task.botHintKey) {
-          const entry = botProbeCounts.get(task.botHintKey) ?? { hadError: false };
+        if (spec.botHintKey) {
+          const entry = botProbeCounts.get(spec.botHintKey) ?? { hadError: false };
           entry.hadError = true;
-          botProbeCounts.set(task.botHintKey, entry);
+          botProbeCounts.set(spec.botHintKey, entry);
         }
       }
     }
@@ -3234,9 +3206,9 @@ export async function fetchIssuesAndPullRequests(
       for (const [hintKey, counts] of botProbeCounts) {
         if (counts.hadError || counts.base === undefined || counts.bot === undefined) continue;
         if (counts.bot > 0 && counts.base === 0) {
-          recordBotVariantHint(hintKey, "bot");
+          setTtlEntry(_botVariantHints, hintKey, "bot");
         } else if (counts.base > 0 && counts.bot === 0) {
-          recordBotVariantHint(hintKey, "base");
+          setTtlEntry(_botVariantHints, hintKey, "base");
         } else {
           _botVariantHints.delete(hintKey);
         }
