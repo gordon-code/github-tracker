@@ -97,13 +97,11 @@ function makeSearchResponse<T>(nodes: T[], hasNextPage = false) {
 function makeLightCombinedResponse(
   issueNodes = [graphqlIssueNode],
   prNodes = [makeLightPRNode()],
-  issueHasNext = false,
-  prInvHasNext = false,
+  invHasNext = false,
   prRevHasNext = false,
 ) {
   return {
-    issues: makeSearchResponse(issueNodes, issueHasNext),
-    prInvolves: makeSearchResponse(prNodes, prInvHasNext),
+    involved: makeSearchResponse([...issueNodes, ...prNodes], invHasNext),
     prReviewReq: makeSearchResponse([], prRevHasNext),
     rateLimit,
   };
@@ -165,8 +163,8 @@ beforeEach(async () => {
 
 describe("API call count: combined vs separate", () => {
 
-  describe("with 1-50 repos (single chunk)", () => {
-    const repos = makeRepos(30);
+  describe("with 1-20 repos (single chunk)", () => {
+    const repos = makeRepos(15);
 
     it("combined fetchIssuesAndPullRequests makes 2 GraphQL calls (light + heavy)", async () => {
       const lightPR = makeLightPRNode();
@@ -182,8 +180,8 @@ describe("API call count: combined vs separate", () => {
     });
   });
 
-  describe("with 51-100 repos (two chunks)", () => {
-    const repos = makeRepos(80);
+  describe("with 21-40 repos (two chunks)", () => {
+    const repos = makeRepos(36);
 
     it("combined fetchIssuesAndPullRequests makes 3 GraphQL calls (2 light + 1 heavy)", async () => {
       let callId = 0;
@@ -205,8 +203,8 @@ describe("API call count: combined vs separate", () => {
     });
   });
 
-  describe("with 101-150 repos (three chunks)", () => {
-    const repos = makeRepos(120);
+  describe("with 41-60 repos (three chunks)", () => {
+    const repos = makeRepos(55);
 
     it("combined fetchIssuesAndPullRequests makes 4 GraphQL calls (3 light + 1 heavy)", async () => {
       let callId = 0;
@@ -236,7 +234,7 @@ describe("API call count: combined vs separate", () => {
 // ── Pagination fallback verification ──────────────────────────────────────────
 
 describe("combined query pagination fallback", () => {
-  const repos = makeRepos(30);
+  const repos = makeRepos(15);
 
   it("fires follow-up queries only for aliases that need pagination", async () => {
     let callCount = 0;
@@ -250,18 +248,17 @@ describe("combined query pagination fallback", () => {
       }
 
       if (callCount === 1) {
-        // First call: light combined query. Issues need pagination, PRs don't.
+        // First call: light combined query. `involved` needs pagination, `prReviewReq` doesn't.
         return {
-          issues: makeSearchResponse([graphqlIssueNode], true), // hasNextPage
-          prInvolves: makeSearchResponse([makeLightPRNode()], false),
+          involved: makeSearchResponse([graphqlIssueNode, makeLightPRNode()], true), // hasNextPage
           prReviewReq: makeSearchResponse([], false),
           rateLimit,
         };
       }
 
-      // Follow-up: should be an individual issue search query (has cursor)
+      // Follow-up: should be an INVOLVED_SEARCH_QUERY pagination call (has cursor)
       expect(vars.cursor).toBe("cursor1");
-      expect(vars.q).toContain("is:issue");
+      expect(vars.q).toContain("involves:testuser");
       return {
         search: makeSearchResponse([{ ...graphqlIssueNode, databaseId: 9999 }], false),
         rateLimit,
@@ -270,7 +267,7 @@ describe("combined query pagination fallback", () => {
 
     const result = await fetchIssuesAndPullRequests(octokit as unknown as OctokitLike, repos, "testuser");
 
-    // 1 light combined + 1 issue pagination + 1 heavy backfill = 3 total
+    // 1 light combined + 1 involved pagination + 1 heavy backfill = 3 total
     expect(callCount).toBe(3);
     expect(result.issues.length).toBe(2); // page 1 + page 2
     expect(result.pullRequests.length).toBe(1);
@@ -294,7 +291,7 @@ describe("combined query pagination fallback", () => {
 describe("combined query structure", () => {
   const repos = makeRepos(5);
 
-  it("sends all three search strings in one call with correct qualifiers", async () => {
+  it("sends merged involved and review-requested search strings in one call with correct qualifiers", async () => {
     const octokit = makeTwoPhaseOctokit(
       async () => makeLightCombinedResponse(),
       [makeHeavyPRNode(42, "PR_kwDOtest42")],
@@ -305,22 +302,19 @@ describe("combined query structure", () => {
     // First call is the light combined query
     const [, variables] = octokit.graphql.mock.calls[0] as [string, Record<string, unknown>];
 
-    // Issue query string
-    expect(variables.issueQ).toContain("is:issue");
-    expect(variables.issueQ).toContain("is:open");
-    expect(variables.issueQ).toContain("involves:testuser");
-    expect(variables.issueQ).toContain("repo:org/repo-0");
-
-    // PR involves query string
-    expect(variables.prInvQ).toContain("is:pr");
-    expect(variables.prInvQ).toContain("involves:testuser");
+    // Merged involved query string (no is:issue / is:pr filter — returns both)
+    expect(variables.invQ).toContain("is:open");
+    expect(variables.invQ).toContain("involves:testuser");
+    expect(variables.invQ).toContain("repo:org/repo-0");
+    expect(variables.invQ).not.toContain("is:issue");
+    expect(variables.invQ).not.toContain("is:pr");
 
     // PR review-requested query string
     expect(variables.prRevQ).toContain("is:pr");
     expect(variables.prRevQ).toContain("review-requested:testuser");
   });
 
-  it("uses GraphQL aliases (issues, prInvolves, prReviewReq) in the query", async () => {
+  it("uses GraphQL aliases (involved, prReviewReq) in the query", async () => {
     const octokit = makeTwoPhaseOctokit(
       async () => makeLightCombinedResponse(),
       [makeHeavyPRNode(42, "PR_kwDOtest42")],
@@ -329,9 +323,9 @@ describe("combined query structure", () => {
     await fetchIssuesAndPullRequests(octokit as unknown as OctokitLike, repos, "testuser");
 
     const [query] = octokit.graphql.mock.calls[0] as [string];
-    expect(query).toContain("issues: search(");
-    expect(query).toContain("prInvolves: search(");
+    expect(query).toContain("involved: search(");
     expect(query).toContain("prReviewReq: search(");
+    expect(query).toContain("LightIssueFields");
     expect(query).toContain("LightPRFields");
   });
 
@@ -522,13 +516,13 @@ describe("workflow run concurrency", () => {
 // ── Scaling: call count grows linearly with chunks ────────────────────────────
 
 describe("scaling behavior", () => {
-  // Two-phase: each chunk needs 1 light query + 1 heavy backfill total
+  // Two-phase: each chunk (SEARCH_REPO_BATCH_SIZE = 20) needs 1 light query + 1 heavy backfill total
   const repoCountsAndExpected = [
-    { repos: 10, combinedCalls: 2 },   // 1 light + 1 heavy
-    { repos: 50, combinedCalls: 2 },   // 1 light + 1 heavy
-    { repos: 51, combinedCalls: 3 },   // 2 light + 1 heavy
-    { repos: 100, combinedCalls: 3 },  // 2 light + 1 heavy
-    { repos: 150, combinedCalls: 4 },  // 3 light + 1 heavy
+    { repos: 10, combinedCalls: 2 },  // 1 light + 1 heavy
+    { repos: 20, combinedCalls: 2 },  // 1 light + 1 heavy
+    { repos: 21, combinedCalls: 3 },  // 2 light + 1 heavy
+    { repos: 40, combinedCalls: 3 },  // 2 light + 1 heavy
+    { repos: 60, combinedCalls: 4 },  // 3 light + 1 heavy
   ];
 
   for (const { repos: repoCount, combinedCalls } of repoCountsAndExpected) {
@@ -546,7 +540,7 @@ describe("scaling behavior", () => {
           );
         },
         // Generate heavy nodes for all expected chunks
-        Array.from({ length: Math.ceil(repoCount / 50) }, (_, i) =>
+        Array.from({ length: Math.ceil(repoCount / 20) }, (_, i) =>
           makeHeavyPRNode(i + 1 + 50000, `PR_kwDO_${i + 1}`)
         ),
       );
@@ -897,8 +891,7 @@ describe("Phase 1 prReviewReq -> Phase 2 mergeEnrichment team review request pre
 
     const octokit = makeTwoPhaseOctokit(
       async () => ({
-        issues: makeSearchResponse([]),
-        prInvolves: makeSearchResponse([lightPR]),
+        involved: makeSearchResponse([lightPR]),
         prReviewReq: makeSearchResponse([lightPR]),
         rateLimit,
       }),
@@ -930,8 +923,7 @@ describe("Phase 1 prReviewReq -> Phase 2 mergeEnrichment team review request pre
 
     const octokit = makeTwoPhaseOctokit(
       async () => ({
-        issues: makeSearchResponse([]),
-        prInvolves: makeSearchResponse([]),
+        involved: makeSearchResponse([]),
         prReviewReq: makeSearchResponse([lightPR]),
         rateLimit,
       }),
@@ -966,8 +958,7 @@ describe("Phase 1 prReviewReq -> Phase 2 mergeEnrichment team review request pre
         const prRevQ = ((variables as Record<string, unknown> | undefined)?.prRevQ as string | undefined) ?? "";
         const isTrackedUserQuery = prRevQ.includes("review-requested:teammate");
         return {
-          issues: makeSearchResponse([]),
-          prInvolves: makeSearchResponse([]),
+          involved: makeSearchResponse([]),
           prReviewReq: makeSearchResponse(isTrackedUserQuery ? [lightPR] : []),
           rateLimit,
         };

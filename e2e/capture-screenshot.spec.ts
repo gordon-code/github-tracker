@@ -569,15 +569,10 @@ test("capture dashboard screenshot", async ({ page }) => {
         status: 200,
         json: {
           data: {
-            issues: {
-              issueCount: lightIssueNodes.length,
+            involved: {
+              issueCount: lightIssueNodes.length + lightPRNodes.length,
               pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: lightIssueNodes,
-            },
-            prInvolves: {
-              issueCount: lightPRNodes.length,
-              pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: lightPRNodes,
+              nodes: [...lightIssueNodes, ...lightPRNodes],
             },
             prReviewReq: {
               issueCount: 0,
@@ -1036,15 +1031,10 @@ test("capture dependencies screenshot", async ({ page }) => {
         status: 200,
         json: {
           data: {
-            issues: {
-              issueCount: depIssueNodes.length,
+            involved: {
+              issueCount: depIssueNodes.length + allPRs.length,
               pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: depIssueNodes,
-            },
-            prInvolves: {
-              issueCount: allPRs.length,
-              pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: allPRs,
+              nodes: [...depIssueNodes, ...allPRs],
             },
             prReviewReq: {
               issueCount: 0,
@@ -1170,8 +1160,7 @@ test("capture jira screenshot", async ({ page }) => {
       status: 200,
       json: {
         data: {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4950, resetAt: RESET_AT },
         },
