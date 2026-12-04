@@ -1,6 +1,7 @@
 import { createSignal, createEffect, createRoot, untrack, onCleanup } from "solid-js";
 import { captureException } from "../lib/sentry-facade";
 import { getClient, fetchRateLimitDetails } from "./github";
+import { isSecondaryRateLimited, resetSecondaryRateLimit } from "../lib/secondary-rate-limit";
 import { fetchGitHubStatus, isGitHubApiOutage, getGitHubStatus } from "./github-status";
 import { config } from "../stores/config";
 import { user, onAuthCleared, identityEpoch, clearAuthOutageSuspension } from "../stores/auth";
@@ -163,6 +164,7 @@ export function resetPollState(): void {
   _hotPollGeneration = 0;
   _consecutiveBackfillFailures = 0;
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
   _resetNotificationState();
   resetEmptyActionRepos();
   resetNotificationState();
@@ -494,6 +496,11 @@ export function createPollCoordinator(
         };
         window.addEventListener("online", onlineListener);
       }
+      return;
+    }
+    if (force) {
+      resetSecondaryRateLimit();
+    } else if (isSecondaryRateLimited()) {
       return;
     }
     let probedStatusThisTick = false;
@@ -993,7 +1000,7 @@ export function createHotPollCoordinator(
       return;
     }
 
-    if (isGitHubApiOutage()) {
+    if (isGitHubApiOutage() || isSecondaryRateLimited()) {
       consecutiveFailures = 0;
       schedule(myGeneration);
       return;
@@ -1294,7 +1301,7 @@ export function createEventsPollCoordinator(
       return;
     }
 
-    if (isGitHubApiOutage()) {
+    if (isGitHubApiOutage() || isSecondaryRateLimited()) {
       consecutiveFailures = 0;
       schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
       return;
