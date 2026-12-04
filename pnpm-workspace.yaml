@@ -12,3 +12,6 @@ strictDepBuilds: false
 # lockfile maintenance and CI never pin versions newer than local supply-chain
 # cooldowns allow.
 minimumReleaseAge: 10080
+minimumReleaseAgeExclude:
+  # Renovate security update: ws@8.23.0
+  - ws@8.23.0
