@@ -482,15 +482,10 @@ function makeLightCombinedResponse(
   });
 
   return {
-    issues: {
-      issueCount: issueItems.length,
+    involved: {
+      issueCount: issueItems.length + prItems.length,
       pageInfo: { hasNextPage: false, endCursor: null },
-      nodes: issueItems.map(makeIssueNode),
-    },
-    prInvolves: {
-      issueCount: prItems.length,
-      pageInfo: { hasNextPage: false, endCursor: null },
-      nodes: prItems.map(makePRNode),
+      nodes: [...issueItems.map(makeIssueNode), ...prItems.map(makePRNode)],
     },
     prReviewReq: {
       issueCount: 0,
@@ -556,7 +551,7 @@ describe("multi-user search", () => {
         if ("ids" in v) return makeBackfillResponse([]);
         // Both main and tracked user searches are now repo-scoped;
         // distinguish by the involves: login in the query
-        const issueQ = v["issueQ"] as string | undefined;
+        const issueQ = v["invQ"] as string | undefined;
         if (issueQ?.includes("involves:mainuser") || issueQ?.includes("involves:trackeduser")) {
           return makeLightCombinedResponse([{ databaseId: sharedIssueId, repoFullName: "org/repo" }]);
         }
@@ -585,7 +580,7 @@ describe("multi-user search", () => {
       async (_query: string, vars: unknown) => {
         const v = vars as Record<string, unknown>;
         if ("ids" in v) return makeBackfillResponse([]);
-        const issueQ = v["issueQ"] as string | undefined;
+        const issueQ = v["invQ"] as string | undefined;
         if (issueQ?.includes("involves:mainuser")) {
           return makeLightCombinedResponse([{ databaseId: mainIssueId, repoFullName: "org/repo" }]);
         }
@@ -623,7 +618,7 @@ describe("multi-user search", () => {
       async (_query: string, vars: unknown) => {
         const v = vars as Record<string, unknown>;
         if ("ids" in v) return makeBackfillResponse([]);
-        const issueQ = v["issueQ"] as string | undefined;
+        const issueQ = v["invQ"] as string | undefined;
         if (issueQ?.includes("involves:mainuser")) {
           return makeLightCombinedResponse([{ databaseId: sharedId, repoFullName: "org/repo" }]);
         }
@@ -689,7 +684,7 @@ describe("multi-user search", () => {
       async (_query: string, vars: unknown) => {
         const v = vars as Record<string, unknown>;
         if ("ids" in v) return makeBackfillResponse([]);
-        const issueQ = v["issueQ"] as string | undefined;
+        const issueQ = v["invQ"] as string | undefined;
         if (issueQ?.includes("involves:mainuser")) {
           return makeLightCombinedResponse([{ databaseId: 1001, repoFullName: "org/repo" }]);
         }
@@ -723,7 +718,7 @@ describe("multi-user search", () => {
         if ("ids" in v) {
           return makeBackfillResponse([prId]);
         }
-        const issueQ = v["issueQ"] as string | undefined;
+        const issueQ = v["invQ"] as string | undefined;
         if (issueQ?.includes("involves:mainuser") || issueQ?.includes("involves:trackeduser")) {
           return makeLightCombinedResponse([], [{ databaseId: prId, nodeId: prNodeId, repoFullName: "org/repo" }]);
         }

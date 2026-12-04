@@ -141,10 +141,10 @@ export function mapWorkflowRun(run: RawWorkflowRun, repoFullName: string): Workf
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-// Batch repos into chunks for search queries (keeps URL length manageable).
-// 50 repos keeps query strings well within GitHub's limits (qualifiers like repo:
-// are excluded from the 256-char search term cap) while reducing HTTP round-trips.
-const SEARCH_REPO_BATCH_SIZE = 50;
+// Batch repos into chunks for search queries. 20 repos keeps each GraphQL
+// search well under GitHub's ~10s gateway timeout and secondary CPU budget
+// while still minimizing round-trips for typical configs.
+export const SEARCH_REPO_BATCH_SIZE = 20;
 
 // Minimum repo-chunk size for binary splitting a search query that fails with a
 // retryable gateway/network error (e.g., CORS-masked 502/504 GraphQL timeout).
@@ -170,8 +170,41 @@ interface SearchFallbackHint {
 
 const _searchFallbackHints = new Map<string, SearchFallbackHint>();
 
+type BotVariantPreference = "base" | "bot";
+const _botVariantHints = new Map<string, { preferred: BotVariantPreference; expiresAt: number }>();
+
 export function resetSearchSplitCache(): void {
   _searchFallbackHints.clear();
+  _botVariantHints.clear();
+}
+
+function makeBotVariantHintKey(login: string, repos: RepoRef[]): string {
+  const repoKey = repos.map((r) => r.fullName.toLowerCase()).toSorted().join(",");
+  return `${login.toLowerCase()}:${repoKey}`;
+}
+
+function getBotVariantHint(key: string): BotVariantPreference | null {
+  const entry = _botVariantHints.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    _botVariantHints.delete(key);
+    return null;
+  }
+  return entry.preferred;
+}
+
+function recordBotVariantHint(key: string, preferred: BotVariantPreference): void {
+  const existing = _botVariantHints.get(key);
+  if (existing) {
+    _botVariantHints.delete(key);
+  } else if (_botVariantHints.size >= SEARCH_FALLBACK_HINT_CAP) {
+    const oldestKey = _botVariantHints.keys().next().value;
+    if (oldestKey !== undefined) _botVariantHints.delete(oldestKey);
+  }
+  _botVariantHints.set(key, {
+    preferred,
+    expiresAt: Date.now() + SEARCH_FALLBACK_HINT_TTL_MS,
+  });
 }
 
 function makeSearchHintKey(scope: string, chunk: RepoRef[]): string {
@@ -482,25 +515,47 @@ const LIGHT_PR_FRAGMENT = `
 `;
 
 /**
- * Phase 1 query: fetches issues fully and PRs with minimal fields.
- * PR enrichment (check status, size, reviewers, etc.) comes from phase 2.
+ * Single-alias mixed search query: fetches both open Issues and PullRequests
+ * matching `involves:<user>` in one Lucene search scan. Used directly for `[bot]`
+ * variants (which cannot be requested as PR reviewers) and for pagination/fallback.
  */
-const LIGHT_COMBINED_SEARCH_QUERY = `
-  query($issueQ: String!, $prInvQ: String!, $prRevQ: String!,
-        $issueCursor: String, $prInvCursor: String, $prRevCursor: String) {
-    issues: search(query: $issueQ, type: ISSUE, first: 50, after: $issueCursor) {
+const INVOLVED_SEARCH_QUERY = `
+  query($q: String!, $cursor: String) {
+    search(query: $q, type: ISSUE, first: 50, after: $cursor) {
       issueCount
       pageInfo { hasNextPage endCursor }
       nodes {
+        __typename
         ... on Issue {
           ...LightIssueFields
         }
+        ... on PullRequest {
+          ...LightPRFields
+        }
       }
     }
-    prInvolves: search(query: $prInvQ, type: ISSUE, first: 50, after: $prInvCursor) {
+    rateLimit { cost limit remaining resetAt }
+  }
+  ${LIGHT_ISSUE_FRAGMENT}
+  ${LIGHT_PR_FRAGMENT}
+`;
+
+/**
+ * Light combined search query: merges `is:issue` + `is:pr` `involves:` into a
+ * single `involved` search alias alongside `prReviewReq` (`review-requested:`),
+ * cutting Lucene search work per call from 3 scans to 2.
+ */
+const LIGHT_COMBINED_SEARCH_QUERY = `
+  query($invQ: String!, $prRevQ: String!,
+        $invCursor: String, $prRevCursor: String) {
+    involved: search(query: $invQ, type: ISSUE, first: 50, after: $invCursor) {
       issueCount
       pageInfo { hasNextPage endCursor }
       nodes {
+        __typename
+        ... on Issue {
+          ...LightIssueFields
+        }
         ... on PullRequest {
           ...LightPRFields
         }
@@ -724,16 +779,24 @@ interface GraphQLHeavyPRNode {
   statusCheckRollup?: GraphQLStatusCheckRollup | null;
 }
 
-interface LightCombinedSearchResponse {
-  issues: {
+type GraphQLMixedNode =
+  | (GraphQLIssueNode & { __typename?: "Issue" })
+  | (GraphQLLightPRNode & { __typename?: "PullRequest" });
+
+interface InvolvedSearchResponse {
+  search: {
     issueCount: number;
     pageInfo: { hasNextPage: boolean; endCursor: string | null };
-    nodes: (GraphQLIssueNode | null)[];
+    nodes: (GraphQLMixedNode | null)[];
   };
-  prInvolves: {
+  rateLimit?: GraphQLRateLimit;
+}
+
+interface LightCombinedSearchResponse {
+  involved: {
     issueCount: number;
     pageInfo: { hasNextPage: boolean; endCursor: string | null };
-    nodes: (GraphQLLightPRNode | null)[];
+    nodes: (GraphQLMixedNode | null)[];
   };
   prReviewReq: {
     issueCount: number;
@@ -1048,16 +1111,38 @@ function processLightPRNode(
   return true;
 }
 
+function isLightPRNode(node: GraphQLMixedNode): node is GraphQLLightPRNode & { __typename?: "PullRequest" } {
+  if (node.__typename === "PullRequest") return true;
+  if (node.__typename === "Issue") return false;
+  return "headRefName" in node || "isDraft" in node;
+}
+
+function processMixedNode(
+  node: GraphQLMixedNode,
+  issueSeen: Set<number>,
+  issues: Issue[],
+  prMap: Map<number, PullRequest>,
+  nodeIdMap: Map<number, string>,
+  issueCap: number,
+  prCap: number,
+): boolean {
+  if (isLightPRNode(node)) {
+    if (prMap.size >= prCap) return false;
+    return processLightPRNode(node, prMap, nodeIdMap);
+  }
+  if (issues.length >= issueCap) return false;
+  return processIssueNode(node, issueSeen, issues);
+}
+
 /**
- * Executes a single LIGHT_COMBINED_SEARCH_QUERY with partial-error handling,
- * node processing, and pagination follow-ups. Uses `retries: 0` so a gateway
- * 502/504 timeout fails fast into the per-alias / repo-splitting fallback in
- * `graphqlLightCombinedSearch` instead of retrying the same oversized query.
+ * Executes a single 2-alias LIGHT_COMBINED_SEARCH_QUERY (`involved` + `prReviewReq`)
+ * with partial-error handling, node processing, and pagination follow-ups. Uses
+ * `retries: 0` so a gateway 502/504 timeout fails fast into the per-alias /
+ * repo-splitting fallback in `graphqlLightCombinedSearch`.
  */
 async function executeLightCombinedQuery(
   octokit: GitHubOctokit,
-  issueQ: string,
-  prInvQ: string,
+  invQ: string,
   prRevQ: string,
   errorLabel: string,
   issueSeen: Set<number>,
@@ -1073,16 +1158,15 @@ async function executeLightCombinedQuery(
   let isPartial = false;
   try {
     response = await octokit.graphql<LightCombinedSearchResponse>(LIGHT_COMBINED_SEARCH_QUERY, {
-      issueQ, prInvQ, prRevQ,
-      issueCursor: null, prInvCursor: null, prRevCursor: null,
+      invQ, prRevQ,
+      invCursor: null, prRevCursor: null,
       request: { apiSource: source, retries: 0 },
     });
   } catch (err) {
     const partial = extractPartialGraphqlData<LightCombinedSearchResponse>(err);
-    if (partial && (partial.issues || partial.prInvolves || partial.prReviewReq)) {
+    if (partial && (partial.involved || partial.prReviewReq)) {
       response = {
-        issues: partial.issues ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-        prInvolves: partial.prInvolves ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        involved: partial.involved ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         prReviewReq: partial.prReviewReq ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         rateLimit: partial.rateLimit,
       };
@@ -1098,15 +1182,10 @@ async function executeLightCombinedQuery(
     updateGraphqlRateLimit(response.rateLimit);
   }
 
-  for (const node of response.issues.nodes) {
-    if (issues.length >= issueCap) break;
+  for (const node of response.involved.nodes) {
+    if (issues.length >= issueCap && prMap.size >= prCap) break;
     if (!node) continue;
-    processIssueNode(node, issueSeen, issues);
-  }
-  for (const node of response.prInvolves.nodes) {
-    if (prMap.size >= prCap) break;
-    if (!node) continue;
-    processLightPRNode(node, prMap, nodeIdMap);
+    processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap);
   }
   for (const node of response.prReviewReq.nodes) {
     if (prMap.size >= prCap) break;
@@ -1116,38 +1195,95 @@ async function executeLightCombinedQuery(
 
   if (isPartial) return;
 
-  if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < issueCap) {
-    await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
-      octokit, ISSUES_SEARCH_QUERY, issueQ, errorLabel, errors,
-      (node) => processIssueNode(node, issueSeen, issues),
-      () => issues.length, issueCap, source, response.issues.pageInfo.endCursor,
-    );
-  }
-
-  const prPaginationTasks: Promise<unknown>[] = [];
-  if (response.prInvolves.pageInfo.hasNextPage && response.prInvolves.pageInfo.endCursor && prMap.size < prCap) {
-    prPaginationTasks.push(paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
-      octokit, LIGHT_PR_SEARCH_QUERY, prInvQ, errorLabel, errors,
-      (node) => processLightPRNode(node, prMap, nodeIdMap),
-      () => prMap.size, prCap, source, response.prInvolves.pageInfo.endCursor,
+  const paginationTasks: Promise<unknown>[] = [];
+  if (
+    response.involved.pageInfo.hasNextPage &&
+    response.involved.pageInfo.endCursor &&
+    (issues.length < issueCap || prMap.size < prCap)
+  ) {
+    paginationTasks.push(paginateGraphQLSearch<InvolvedSearchResponse, GraphQLMixedNode>(
+      octokit, INVOLVED_SEARCH_QUERY, invQ, errorLabel, errors,
+      (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap),
+      () => Math.min(issues.length, prMap.size), Math.min(issueCap, prCap), source, response.involved.pageInfo.endCursor,
     ));
   }
   if (response.prReviewReq.pageInfo.hasNextPage && response.prReviewReq.pageInfo.endCursor && prMap.size < prCap) {
-    prPaginationTasks.push(paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
+    paginationTasks.push(paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
       octokit, LIGHT_PR_SEARCH_QUERY, prRevQ, errorLabel, errors,
       (node) => processLightPRNode(node, prMap, nodeIdMap, source === "lightSearch"),
       () => prMap.size, prCap, source, response.prReviewReq.pageInfo.endCursor,
     ));
   }
-  if (prPaginationTasks.length > 0) {
-    const paginationSettled = await Promise.allSettled(prPaginationTasks);
+  if (paginationTasks.length > 0) {
+    const paginationSettled = await Promise.allSettled(paginationTasks);
     for (const s of paginationSettled) {
       if (s.status === "rejected") {
         if (isUnauthorizedError(s.reason)) throw s.reason;
-        console.warn("[api] PR pagination task failed:", s.reason);
+        console.warn("[api] Search pagination task failed:", s.reason);
         captureException(s.reason, { tags: { source: "pr-pagination" } });
       }
     }
+  }
+}
+
+/**
+ * Executes a single 1-alias INVOLVED_SEARCH_QUERY for `[bot]` variants (which
+ * cannot be requested as PR reviewers), saving the `prReviewReq` scan entirely.
+ */
+async function executeInvolvedOnlyQuery(
+  octokit: GitHubOctokit,
+  invQ: string,
+  errorLabel: string,
+  issueSeen: Set<number>,
+  issues: Issue[],
+  prMap: Map<number, PullRequest>,
+  nodeIdMap: Map<number, string>,
+  errors: ApiError[],
+  issueCap: number,
+  prCap: number,
+  source: ApiCallSource,
+): Promise<void> {
+  let response: InvolvedSearchResponse;
+  let isPartial = false;
+  try {
+    response = await octokit.graphql<InvolvedSearchResponse>(INVOLVED_SEARCH_QUERY, {
+      q: invQ,
+      cursor: null,
+      request: { apiSource: source, retries: 0 },
+    });
+  } catch (err) {
+    const partial = extractSearchPartialData<InvolvedSearchResponse>(err);
+    if (partial && Array.isArray(partial.search?.nodes)) {
+      response = partial;
+      isPartial = true;
+      const { message } = extractRejectionError(err);
+      errors.push({ repo: errorLabel, statusCode: null, message, retryable: true });
+    } else {
+      throw err;
+    }
+  }
+
+  if (response.rateLimit) {
+    updateGraphqlRateLimit(response.rateLimit);
+  }
+
+  for (const node of response.search.nodes) {
+    if (issues.length >= issueCap && prMap.size >= prCap) break;
+    if (!node) continue;
+    processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap);
+  }
+
+  if (
+    !isPartial &&
+    response.search.pageInfo.hasNextPage &&
+    response.search.pageInfo.endCursor &&
+    (issues.length < issueCap || prMap.size < prCap)
+  ) {
+    await paginateGraphQLSearch<InvolvedSearchResponse, GraphQLMixedNode>(
+      octokit, INVOLVED_SEARCH_QUERY, invQ, errorLabel, errors,
+      (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap),
+      () => Math.min(issues.length, prMap.size), Math.min(issueCap, prCap), source, response.search.pageInfo.endCursor,
+    );
   }
 }
 
@@ -1245,6 +1381,12 @@ type FallbackSearchAlias =
       buildQuery: (repoQualifiers: string) => string;
       processNode: (node: GraphQLLightPRNode) => boolean;
       currentCount: () => number;
+    }
+  | {
+      kind: "mixed";
+      buildQuery: (repoQualifiers: string) => string;
+      processNode: (node: GraphQLMixedNode) => boolean;
+      currentCount: () => number;
     };
 
 type SingleSearchOutcome =
@@ -1281,7 +1423,12 @@ async function runSearchAlias(
   if (!repoQualifiers) {
     return { ok: true };
   }
-  const query = alias.kind === "issue" ? ISSUES_SEARCH_QUERY : LIGHT_PR_SEARCH_QUERY;
+  const query =
+    alias.kind === "issue"
+      ? ISSUES_SEARCH_QUERY
+      : alias.kind === "pr"
+        ? LIGHT_PR_SEARCH_QUERY
+        : INVOLVED_SEARCH_QUERY;
   const q = alias.buildQuery(repoQualifiers);
   const request = { apiSource: ctx.source, retries: 0 };
 
@@ -1362,7 +1509,11 @@ async function runSearchAlias(
   };
 
   return withFallbackSlot(() =>
-    alias.kind === "issue" ? executeSingle(alias.processNode) : executeSingle(alias.processNode),
+    alias.kind === "issue"
+      ? executeSingle(alias.processNode)
+      : alias.kind === "pr"
+        ? executeSingle(alias.processNode)
+        : executeSingle(alias.processNode),
   );
 }
 
@@ -1674,20 +1825,14 @@ async function graphqlLightCombinedSearch(
   const buildAliases = (): FallbackSearchAlias[] => {
     const aliases: FallbackSearchAlias[] = [
       {
-        kind: "issue",
-        buildQuery: (q) => `is:issue is:open archived:false involves:${userLogin} ${q}`,
-        processNode: (node) => processIssueNode(node, issueSeen, issues),
-        currentCount: () => issues.length,
-      },
-      {
-        kind: "pr",
-        buildQuery: (q) => `is:pr is:open archived:false involves:${userLogin} ${q}`,
-        processNode: (node) => processLightPRNode(node, prMap, nodeIdMap),
-        currentCount: () => prMap.size,
+        kind: "mixed",
+        buildQuery: (q) => `is:open archived:false involves:${userLogin} ${q}`,
+        processNode: (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP),
+        currentCount: () => Math.min(issues.length, prMap.size),
       },
     ];
     // GitHub does not allow requesting PR reviews from `[bot]` app accounts, so
-    // skip the review-requested alias during fallback / hinted single-alias runs.
+    // skip the review-requested alias for `[bot]` variants.
     if (!isBotVariant) {
       aliases.push({
         kind: "pr",
@@ -1699,7 +1844,8 @@ async function graphqlLightCombinedSearch(
     return aliases;
   };
 
-  const settled = await Promise.allSettled(chunks.map(async (chunk, chunkIdx) => {
+  const maxChunkConcurrency = source === "globalUserSearch" ? 1 : MAX_FALLBACK_SEARCH_CONCURRENCY;
+  const runChunk = async (chunk: RepoRef[], chunkIdx: number): Promise<void> => {
     const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
     const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
     let hadBatchError = false;
@@ -1743,15 +1889,21 @@ async function graphqlLightCombinedSearch(
     const repoQualifiers = buildRepoQualifiers(chunk);
     // archived:false drops items from repos archived since they were selected
     // (archived repos are read-only, so their PRs can't be acted on).
-    const issueQ = `is:issue is:open archived:false involves:${userLogin} ${repoQualifiers}`;
-    const prInvQ = `is:pr is:open archived:false involves:${userLogin} ${repoQualifiers}`;
+    const invQ = `is:open archived:false involves:${userLogin} ${repoQualifiers}`;
     const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
 
     try {
-      await executeLightCombinedQuery(
-        octokit, issueQ, prInvQ, prRevQ, batchLabel,
-        issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
-      );
+      if (isBotVariant) {
+        await executeInvolvedOnlyQuery(
+          octokit, invQ, batchLabel,
+          issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+        );
+      } else {
+        await executeLightCombinedQuery(
+          octokit, invQ, prRevQ, batchLabel,
+          issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+        );
+      }
       splitState.anyResolved = true;
     } catch (err) {
       if (isUnauthorizedError(err)) {
@@ -1770,23 +1922,43 @@ async function graphqlLightCombinedSearch(
         return;
       }
 
+      // A `[bot]` variant already ran a single-alias query; if it's already at leaf size,
+      // there is nothing smaller to split into.
+      if (isBotVariant && chunk.length <= MIN_SEARCH_REPO_SPLIT_SIZE) {
+        reportBatchError(statusCode, message, true);
+        return;
+      }
+
       let minResolvedSize = Infinity;
       try {
-        await runFallbackSearches(
-          {
-            octokit,
-            batchLabel,
-            cap: SEARCH_RESULT_CAP,
-            source,
-            splitState,
-            hasMultipleChunks: chunks.length > 1,
-            reportBatchError,
-            onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
-          },
-          buildAliases(),
-          chunk,
-          { statusCode, message },
-        );
+        const fallbackCtx: FallbackBatchContext = {
+          octokit,
+          batchLabel,
+          cap: SEARCH_RESULT_CAP,
+          source,
+          splitState,
+          hasMultipleChunks: chunks.length > 1,
+          reportBatchError,
+          onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+        };
+        if (isBotVariant) {
+          // Bot already failed the single-alias full chunk; split directly into halves
+          // rather than re-running the same single-alias chunk.
+          const aliases = buildAliases();
+          const mid = Math.floor(chunk.length / 2);
+          const botSplitSettled = await Promise.allSettled([
+            runFallbackSearches(fallbackCtx, aliases, chunk.slice(0, mid), { statusCode, message }),
+            runFallbackSearches(fallbackCtx, aliases, chunk.slice(mid), { statusCode, message }),
+          ]);
+          settleAndReport(botSplitSettled, reportBatchError);
+        } else {
+          await runFallbackSearches(
+            fallbackCtx,
+            buildAliases(),
+            chunk,
+            { statusCode, message },
+          );
+        }
         if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
           recordSearchFallbackHint(hintKey, minResolvedSize);
         }
@@ -1804,7 +1976,22 @@ async function graphqlLightCombinedSearch(
         reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
       }
     }
-  }));
+  };
+
+  const settled: PromiseSettledResult<void>[] = Array.from({ length: chunks.length });
+  let nextChunkIdx = 0;
+  const chunkWorker = async (): Promise<void> => {
+    while (nextChunkIdx < chunks.length) {
+      const idx = nextChunkIdx++;
+      try {
+        await runChunk(chunks[idx], idx);
+        settled[idx] = { status: "fulfilled", value: undefined };
+      } catch (reason) {
+        settled[idx] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(maxChunkConcurrency, chunks.length) }, () => chunkWorker()));
 
   rethrowIfUnauthorized(settled);
 
@@ -2926,17 +3113,35 @@ export async function fetchIssuesAndPullRequests(
   // Tracked user searches — scoped to normalRepos only and paced through a
   // bounded worker pool (MAX_TRACKED_SEARCH_CONCURRENCY) so multiple tracked
   // users/bots don't trigger a GraphQL CPU burst that trips secondary rate limits.
-  // Bot users get both base and [bot] variant searches for coverage.
-  const trackedSearchSpecs: { login: string; queryLogin: string }[] = [];
+  // Bot users probe both base and `[bot]` variants initially; if strictly one
+  // variant matches items while the other is empty, remember the active variant
+  // for 30 minutes (manual `force` refresh re-probes both).
+  const trackedSearchSpecs: { login: string; queryLogin: string; botVariant?: BotVariantPreference; botHintKey?: string }[] = [];
   if (hasTrackedUsers && normalRepos.length > 0) {
     for (const u of trackedUsers!) {
-      trackedSearchSpecs.push({ login: u.login, queryLogin: u.login });
       if (u.type === "bot") {
-        trackedSearchSpecs.push({ login: u.login, queryLogin: `${u.login}[bot]` });
+        if (u.login.endsWith("[bot]")) {
+          trackedSearchSpecs.push({ login: u.login, queryLogin: u.login });
+        } else {
+          const botHintKey = makeBotVariantHintKey(u.login, normalRepos);
+          const preferred = force ? null : getBotVariantHint(botHintKey);
+          if (preferred !== "bot") {
+            trackedSearchSpecs.push({ login: u.login, queryLogin: u.login, botVariant: "base", botHintKey });
+          }
+          if (preferred !== "base") {
+            trackedSearchSpecs.push({ login: u.login, queryLogin: `${u.login}[bot]`, botVariant: "bot", botHintKey });
+          }
+        }
+      } else {
+        trackedSearchSpecs.push({ login: u.login, queryLogin: u.login });
       }
     }
   }
-  const trackedSearchTasks = trackedSearchSpecs.map((spec) => ({ login: spec.login }));
+  const trackedSearchTasks = trackedSearchSpecs.map((spec) => ({
+    login: spec.login,
+    botVariant: spec.botVariant,
+    botHintKey: spec.botHintKey,
+  }));
   const trackedSearchPromise: Promise<PromiseSettledResult<LightSearchResult>[]> =
     trackedSearchSpecs.length === 0
       ? Promise.resolve([])
@@ -3000,16 +3205,41 @@ export async function fetchIssuesAndPullRequests(
   // monitored repo PRs (added above) and tracked user PRs (added below).
   if (trackedSearchTasks.length > 0) {
     const settled = trackedResults;
+    const botProbeCounts = new Map<string, { base?: number; bot?: number; hadError: boolean }>();
     for (let i = 0; i < settled.length; i++) {
       const result = settled[i];
-      const trackedLogin = trackedSearchTasks[i].login;
+      const task = trackedSearchTasks[i];
+      const trackedLogin = task.login;
       if (result.status === "fulfilled") {
         allErrors.push(...result.value.errors);
         mergeTrackedUserResults(issueMap, prMap, nodeIdMap, result.value, trackedLogin);
+        if (task.botHintKey && task.botVariant) {
+          const entry = botProbeCounts.get(task.botHintKey) ?? { hadError: false };
+          if (result.value.errors.length > 0) entry.hadError = true;
+          entry[task.botVariant] = result.value.issues.length + result.value.pullRequests.length;
+          botProbeCounts.set(task.botHintKey, entry);
+        }
       } else {
         if (isUnauthorizedError(result.reason)) throw result.reason;
         const { statusCode, message } = extractRejectionError(result.reason);
         allErrors.push({ repo: `tracked-user:${trackedLogin}`, statusCode, message, retryable: statusCode === null || statusCode >= 500 });
+        if (task.botHintKey) {
+          const entry = botProbeCounts.get(task.botHintKey) ?? { hadError: false };
+          entry.hadError = true;
+          botProbeCounts.set(task.botHintKey, entry);
+        }
+      }
+    }
+    if (!isSecondaryRateLimited()) {
+      for (const [hintKey, counts] of botProbeCounts) {
+        if (counts.hadError || counts.base === undefined || counts.bot === undefined) continue;
+        if (counts.bot > 0 && counts.base === 0) {
+          recordBotVariantHint(hintKey, "bot");
+        } else if (counts.base > 0 && counts.bot === 0) {
+          recordBotVariantHint(hintKey, "base");
+        } else {
+          _botVariantHints.delete(hintKey);
+        }
       }
     }
   }
