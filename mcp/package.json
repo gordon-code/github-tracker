@@ -31,7 +31,7 @@
     "directory": "mcp"
   },
   "engines": {
-    "node": "v26.12.1"
+    "node": "26.13.1"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
@@ -47,6 +47,6 @@
     "tsup": "9.0.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
-    "vitest": "5.0.5"
+    "vitest": "5.1.1"
   }
 }
