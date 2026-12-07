@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createRoot, createSignal } from "solid-js";
-import { makePullRequest, makeWorkflowRun } from "../helpers/index";
+import { makePullRequest, makeWorkflowRun, makeSecondaryRateLimitError, waitUntilRateLimited } from "../helpers/index";
+import { recordSecondaryRateLimit, resetSecondaryRateLimit, isSecondaryRateLimited } from "../../src/app/lib/secondary-rate-limit";
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
@@ -2339,5 +2340,380 @@ describe("fetchHotPRStatus updateGraphqlRateLimit", () => {
 
     await fetchHotPRStatus(octokit as never, ["PR_rl"]);
     expect(updateGraphqlRateLimit).toHaveBeenCalledWith({ limit: 5000, remaining: 4200, resetAt: "2026-01-01T01:00:00Z" });
+  });
+});
+
+describe("createHotPollCoordinator secondary rate limit pause", () => {
+  it("reports rateLimitOnly for rate-limit trips, but not for an unrelated failure during a REST pause", async () => {
+    const run = makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" });
+    const pr = makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_rl_only" });
+    try {
+      // A REST trip during the run fetch: the only failure is the rate limit.
+      mockGetClient.mockReturnValue(makeOctokit(() => Promise.reject(makeSecondaryRateLimitError())));
+      rebuildHotSets({ ...emptyData, workflowRuns: [run] });
+      const tripped = await fetchHotData();
+      expect(tripped.hadErrors).toBe(true);
+      expect(tripped.rateLimitOnly).toBe(true);
+
+      // REST is now paused; a GraphQL 502 on the PR status fetch is unrelated and must surface.
+      mockGetClient.mockReturnValue(makeOctokit(undefined, () => Promise.reject(Object.assign(new Error("Bad Gateway"), { status: 502 }))));
+      rebuildHotSets({ ...emptyData, pullRequests: [pr], workflowRuns: [run] });
+      const unrelated = await fetchHotData();
+      expect(unrelated.hadErrors).toBe(true);
+      expect(unrelated.rateLimitOnly).toBe(false);
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("skips hot-poll ticks while both GraphQL and REST cooldowns are active and resumes once cleared", async () => {
+    vi.useFakeTimers();
+    const graphqlFn = vi.fn(() => Promise.resolve({
+      nodes: [{
+        databaseId: 1,
+        state: "OPEN",
+        isDraft: false,
+        mergeStateStatus: "CLEAN",
+        reviewDecision: null,
+        statusCheckRollup: { state: "PENDING", contexts: { checkRunCountsByState: [{ state: "IN_PROGRESS", count: 1 }] } },
+      }],
+      rateLimit: { limit: 5000, remaining: 4999, resetAt: "2026-01-01T00:00:00Z" },
+    }));
+    mockGetClient.mockReturnValue(makeOctokit(undefined, graphqlFn));
+    rebuildHotSets({
+      ...emptyData,
+      pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_rl_pause" })],
+    });
+    recordSecondaryRateLimit("graphql", 60);
+    recordSecondaryRateLimit("rest", 60);
+
+    try {
+      await createRoot(async (dispose) => {
+        const coordinator = createHotPollCoordinator(() => 10, vi.fn());
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(graphqlFn).not.toHaveBeenCalled();
+
+        resetSecondaryRateLimit();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(graphqlFn).toHaveBeenCalledTimes(1);
+
+        coordinator.destroy();
+        dispose();
+      });
+    } finally {
+      resetSecondaryRateLimit();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { paused: "graphql", unaffected: "rest" },
+    { paused: "rest", unaffected: "graphql" },
+  ] as const)(
+    "still runs a hot-poll cycle for the $unaffected API when only the $paused cooldown is active",
+    async ({ paused, unaffected }) => {
+      vi.useFakeTimers();
+      const requestFn = vi.fn(() => Promise.resolve({
+        data: { id: 10, status: "in_progress", conclusion: null, updated_at: "2026-01-01T00:05:00Z", completed_at: null },
+        headers: {},
+      }));
+      const graphqlFn = vi.fn(() => Promise.resolve({
+        nodes: [{
+          databaseId: 1,
+          state: "OPEN",
+          isDraft: false,
+          mergeStateStatus: "CLEAN",
+          reviewDecision: null,
+          statusCheckRollup: { state: "PENDING", contexts: { checkRunCountsByState: [{ state: "IN_PROGRESS", count: 1 }] } },
+        }],
+        rateLimit: { limit: 5000, remaining: 4999, resetAt: "2026-01-01T00:00:00Z" },
+      }));
+      mockGetClient.mockReturnValue(makeOctokit(requestFn, graphqlFn));
+      rebuildHotSets({
+        ...emptyData,
+        pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_one_api" })],
+        workflowRuns: [makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" })],
+      });
+      recordSecondaryRateLimit(paused, 60);
+      const onHotData = vi.fn();
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createHotPollCoordinator(() => 10, onHotData);
+          await vi.advanceTimersByTimeAsync(10_000);
+
+          // The cycle ran (not skipped wholesale) and delivered data for the unaffected API only.
+          expect(onHotData).toHaveBeenCalledTimes(1);
+          const [prUpdates, runUpdates] = onHotData.mock.calls[0] as [Map<number, unknown>, Map<number, unknown>];
+          if (unaffected === "graphql") {
+            expect(graphqlFn).toHaveBeenCalledTimes(1);
+            expect(requestFn).not.toHaveBeenCalled();
+            expect(prUpdates.has(1)).toBe(true);
+            expect(runUpdates.size).toBe(0);
+          } else {
+            expect(requestFn).toHaveBeenCalledTimes(1);
+            expect(graphqlFn).not.toHaveBeenCalled();
+            expect(runUpdates.has(10)).toBe(true);
+            expect(prUpdates.size).toBe(0);
+          }
+
+          coordinator.destroy();
+          dispose();
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps fetching hot workflow runs (REST) when fetchHotPRStatus hits a GraphQL secondary rate limit", async () => {
+    const requestFn = vi.fn(() => Promise.resolve({
+      data: { id: 10, status: "in_progress", conclusion: null, updated_at: "2026-01-01T00:05:00Z", completed_at: null },
+      headers: {},
+    }));
+    const graphqlFn = vi.fn(() => Promise.reject(makeSecondaryRateLimitError()));
+    mockGetClient.mockReturnValue(makeOctokit(requestFn, graphqlFn));
+    rebuildHotSets({
+      ...emptyData,
+      pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_hot_rl" })],
+      workflowRuns: [makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" })],
+    });
+
+    try {
+      const result = await fetchHotData();
+      expect(result.hadErrors).toBe(true);
+      expect(graphqlFn).toHaveBeenCalledTimes(1);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+      expect(requestFn).toHaveBeenCalledTimes(1);
+      expect(result.runUpdates.has(10)).toBe(true);
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("skips the paused API silently when its cooldown was already active at cycle start", async () => {
+    const requestFn = vi.fn(() => Promise.resolve({
+      data: { id: 10, status: "in_progress", conclusion: null, updated_at: "2026-01-01T00:05:00Z", completed_at: null },
+      headers: {},
+    }));
+    const graphqlFn = vi.fn();
+    mockGetClient.mockReturnValue(makeOctokit(requestFn, graphqlFn));
+    rebuildHotSets({
+      ...emptyData,
+      pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_hot_pre" })],
+      workflowRuns: [makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" })],
+    });
+    recordSecondaryRateLimit("graphql", 60);
+
+    try {
+      const result = await fetchHotData();
+      expect(graphqlFn).not.toHaveBeenCalled();
+      expect(requestFn).toHaveBeenCalledTimes(1);
+      // The pause was surfaced when it tripped; skipping it isn't a new failure.
+      expect(result.hadErrors).toBe(false);
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+});
+
+describe("fetchHotPRStatus secondary rate limit", () => {
+  const rl = { limit: 5000, remaining: 4999, resetAt: "2026-01-01T00:00:00Z" };
+
+  afterEach(() => {
+    resetSecondaryRateLimit();
+  });
+
+  it("returns hadErrors without any GraphQL call when a GraphQL cooldown is already active", async () => {
+    recordSecondaryRateLimit("graphql", 60);
+    const octokit = makeOctokit();
+
+    const { results, hadErrors } = await fetchHotPRStatus(octokit as never, ["PR_1", "PR_2"]);
+
+    expect(hadErrors).toBe(true);
+    expect(results.size).toBe(0);
+    expect(octokit.graphql).not.toHaveBeenCalled();
+  });
+
+  it("is not blocked by a REST-only cooldown", async () => {
+    recordSecondaryRateLimit("rest", 60);
+    const octokit = makeOctokit(undefined, () => Promise.resolve({
+      nodes: [{ databaseId: 1, state: "OPEN", mergeStateStatus: "CLEAN", reviewDecision: null, statusCheckRollup: { state: "SUCCESS" } }],
+      rateLimit: rl,
+    }));
+
+    const { results, hadErrors } = await fetchHotPRStatus(octokit as never, ["PR_1"]);
+
+    expect(hadErrors).toBe(false);
+    expect(results.has(1)).toBe(true);
+  });
+
+  it("does not send queued batches after an earlier batch hits a secondary limit", async () => {
+    // 60 ids -> batches of 25/25/10; the pool runs two at a time, so the third is queued.
+    const ids = Array.from({ length: 60 }, (_, i) => `PR_${i}`);
+    const requestedIds: string[] = [];
+    const octokit = makeOctokit(undefined, async (_query: unknown, vars: unknown) => {
+      const batch = (vars as { ids: string[] }).ids;
+      requestedIds.push(...batch);
+      if (batch.includes("PR_0")) throw makeSecondaryRateLimitError();
+      await waitUntilRateLimited("graphql");
+      return { nodes: [], rateLimit: rl };
+    });
+
+    const { results, hadErrors } = await fetchHotPRStatus(octokit as never, ids);
+
+    expect(hadErrors).toBe(true);
+    expect(results.size).toBe(0);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(octokit.graphql).toHaveBeenCalledTimes(2);
+    expect(requestedIds.filter((id) => Number(id.slice(3)) >= 50)).toEqual([]);
+  });
+
+  it("does not report a secondary-limit batch rejection to Sentry even when reportToSentry is true", async () => {
+    const Sentry = await import("../../src/app/lib/sentry-facade");
+    vi.mocked(Sentry.captureException).mockClear();
+    const octokit = makeOctokit(undefined, () => Promise.reject(makeSecondaryRateLimitError()));
+
+    const { hadErrors } = await fetchHotPRStatus(octokit as never, ["PR_a"], { reportToSentry: true });
+
+    expect(hadErrors).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it("still reports a non-rate-limit 502 batch rejection to Sentry when reportToSentry is true", async () => {
+    const Sentry = await import("../../src/app/lib/sentry-facade");
+    vi.mocked(Sentry.captureException).mockClear();
+    const error = Object.assign(new Error("Bad Gateway"), { status: 502 });
+    const octokit = makeOctokit(undefined, () => Promise.reject(error));
+
+    await fetchHotPRStatus(octokit as never, ["PR_a"], { reportToSentry: true });
+
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+    expect(Sentry.captureException).toHaveBeenCalledWith(error, { tags: { source: "hot-poll-pr-batch" } });
+  });
+});
+
+describe("fetchHotData secondary rate limit mid-pool", () => {
+  beforeEach(() => {
+    resetPollState();
+    mockGetClient.mockReset();
+  });
+
+  afterEach(() => {
+    resetSecondaryRateLimit();
+  });
+
+  it("records a REST cooldown, skips queued hot runs without requests, and reports hadErrors", async () => {
+    // 15 hot runs > HOT_RUNS_CONCURRENCY (10): runs 11-15 are queued behind the pool.
+    const runs = Array.from({ length: 15 }, (_, i) =>
+      makeWorkflowRun({ id: i + 1, status: "in_progress", conclusion: null, repoFullName: "o/r" }),
+    );
+    rebuildHotSets({ ...emptyData, workflowRuns: runs });
+
+    const requestedRunIds: number[] = [];
+    const requestFn = vi.fn(async (_route: unknown, params: unknown) => {
+      const runId = (params as { run_id: number }).run_id;
+      requestedRunIds.push(runId);
+      if (runId === 1) throw makeSecondaryRateLimitError();
+      await waitUntilRateLimited("rest");
+      return {
+        data: { id: runId, status: "in_progress", conclusion: null, updated_at: "2026-01-01T00:05:00Z", completed_at: null },
+        headers: {},
+      };
+    });
+    mockGetClient.mockReturnValue(makeOctokit(requestFn));
+
+    const { hadErrors, runUpdates } = await fetchHotData();
+
+    expect(hadErrors).toBe(true);
+    expect(isSecondaryRateLimited("rest")).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+    for (let id = 11; id <= 15; id++) expect(requestedRunIds).not.toContain(id);
+    expect(runUpdates.has(1)).toBe(false);
+    for (const id of runUpdates.keys()) expect(id).toBeLessThanOrEqual(10);
+  });
+
+  describe("Sentry reporting once priorConsecutiveFailures reaches HOT_POLL_SENTRY_THRESHOLD", () => {
+    const sentryThreshold = 3;
+    const rl = { limit: 5000, remaining: 4999, resetAt: "2026-01-01T00:00:00Z" };
+
+    async function clearedCaptureException() {
+      const Sentry = await import("../../src/app/lib/sentry-facade");
+      vi.mocked(Sentry.captureException).mockClear();
+      return vi.mocked(Sentry.captureException);
+    }
+
+    it("does not report a secondary-limit workflow run rejection to Sentry", async () => {
+      const captureException = await clearedCaptureException();
+      const octokit = makeOctokit(
+        () => Promise.reject(makeSecondaryRateLimitError()),
+        () => Promise.resolve({ nodes: [], rateLimit: rl }),
+      );
+      mockGetClient.mockReturnValue(octokit);
+      rebuildHotSets({
+        ...emptyData,
+        workflowRuns: [makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" })],
+      });
+
+      const { hadErrors } = await fetchHotData(sentryThreshold);
+
+      expect(hadErrors).toBe(true);
+      expect(isSecondaryRateLimited("rest")).toBe(true);
+      expect(captureException).not.toHaveBeenCalled();
+    });
+
+    it("does not report a secondary-limit PR status rejection to Sentry", async () => {
+      const captureException = await clearedCaptureException();
+      const octokit = makeOctokit(undefined, () => Promise.reject(makeSecondaryRateLimitError()));
+      mockGetClient.mockReturnValue(octokit);
+      rebuildHotSets({
+        ...emptyData,
+        pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_a" })],
+      });
+
+      const { hadErrors } = await fetchHotData(sentryThreshold);
+
+      expect(hadErrors).toBe(true);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      expect(captureException).not.toHaveBeenCalled();
+    });
+
+    it("still reports a 502 from a workflow run fetch to Sentry", async () => {
+      const captureException = await clearedCaptureException();
+      const error = Object.assign(new Error("Bad Gateway"), { status: 502 });
+      const octokit = makeOctokit(
+        () => Promise.reject(error),
+        () => Promise.resolve({ nodes: [], rateLimit: rl }),
+      );
+      mockGetClient.mockReturnValue(octokit);
+      rebuildHotSets({
+        ...emptyData,
+        workflowRuns: [makeWorkflowRun({ id: 10, status: "in_progress", conclusion: null, repoFullName: "o/r" })],
+      });
+
+      await fetchHotData(sentryThreshold);
+
+      expect(isSecondaryRateLimited("rest")).toBe(false);
+      expect(captureException).toHaveBeenCalledWith(error, { tags: { source: "hot-poll-run-fetch" } });
+    });
+
+    it("still reports a 502 from a PR status fetch to Sentry", async () => {
+      const captureException = await clearedCaptureException();
+      const error = Object.assign(new Error("Bad Gateway"), { status: 502 });
+      const octokit = makeOctokit(undefined, () => Promise.reject(error));
+      mockGetClient.mockReturnValue(octokit);
+      rebuildHotSets({
+        ...emptyData,
+        pullRequests: [makePullRequest({ id: 1, checkStatus: "running", enriched: true, nodeId: "PR_a" })],
+      });
+
+      await fetchHotData(sentryThreshold);
+
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+      expect(captureException).toHaveBeenCalledWith(error, { tags: { source: "hot-poll-pr-batch" } });
+    });
   });
 });

@@ -1,4 +1,10 @@
 import { getClient, cachedRequest, updateGraphqlRateLimit } from "./github";
+import {
+  isSecondaryRateLimitError,
+  extractRetryAfterSeconds,
+  recordSecondaryRateLimit,
+  isSecondaryRateLimited,
+} from "../lib/secondary-rate-limit";
 import { isUnauthorizedError, rethrowIfUnauthorized } from "../lib/http-errors";
 import { captureException } from "../lib/sentry-facade";
 import { pushNotification, dismissNotificationBySource } from "../lib/errors";
@@ -135,18 +141,75 @@ export function mapWorkflowRun(run: RawWorkflowRun, repoFullName: string): Workf
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-// Batch repos into chunks for search queries (keeps URL length manageable).
-// 50 repos keeps query strings well within GitHub's limits (qualifiers like repo:
-// are excluded from the 256-char search term cap) while reducing HTTP round-trips.
-const SEARCH_REPO_BATCH_SIZE = 50;
+// Batch repos into chunks for search queries. 20 repos keeps each GraphQL
+// search well under GitHub's ~10s gateway timeout and secondary CPU budget
+// while still minimizing round-trips for typical configs.
+export const SEARCH_REPO_BATCH_SIZE = 20;
+
+/** GitHub search returns at most the first 1,000 results of any single query. */
+const GITHUB_SEARCH_WINDOW = 1000;
 
 // Minimum repo-chunk size for binary splitting a search query that fails with a
 // retryable gateway/network error (e.g., CORS-masked 502/504 GraphQL timeout).
 export const MIN_SEARCH_REPO_SPLIT_SIZE = 10;
 
-// Max in-flight single-alias fallback queries. Recursive repo splitting across
-// every chunk, alias, and tracked user would otherwise fan out unbounded.
-export const MAX_FALLBACK_SEARCH_CONCURRENCY = 10;
+// Max in-flight single-alias fallback queries. GitHub's GraphQL secondary rate
+// limit caps CPU time at 60s per 60s of real time; keeping fallback concurrency
+// low prevents 502-induced bursts from tripping secondary rate limits.
+export const MAX_FALLBACK_SEARCH_CONCURRENCY = 2;
+
+// Max concurrent tracked-user / bot searches over normalRepos.
+export const MAX_TRACKED_SEARCH_CONCURRENCY = 2;
+
+// TTL for remembering that a (user, repo chunk) required single-alias / smaller-chunk
+// search so subsequent polls don't burn 10s of GraphQL CPU retrying a doomed combined query.
+const SEARCH_FALLBACK_HINT_TTL_MS = 30 * 60 * 1000;
+const SEARCH_FALLBACK_HINT_CAP = 100;
+
+interface TtlEntry<V> {
+  value: V;
+  expiresAt: number;
+}
+
+type BotVariantPreference = "base" | "bot";
+
+const _searchFallbackHints = new Map<string, TtlEntry<number>>();
+const _botVariantHints = new Map<string, TtlEntry<BotVariantPreference>>();
+
+export function resetSearchSplitCache(): void {
+  _searchFallbackHints.clear();
+  _botVariantHints.clear();
+}
+
+function makeSearchHintKey(scope: string, repos: RepoRef[]): string {
+  const repoKey = repos.map((r) => r.fullName.toLowerCase()).toSorted().join(",");
+  return `${scope}:${repoKey}`;
+}
+
+function getTtlEntry<V>(map: Map<string, TtlEntry<V>>, key: string): V | null {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setTtlEntry<V>(map: Map<string, TtlEntry<V>>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= SEARCH_FALLBACK_HINT_CAP) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, { value, expiresAt: Date.now() + SEARCH_FALLBACK_HINT_TTL_MS });
+}
+
+function recordSearchFallbackHint(key: string, maxChunkSize: number): void {
+  const clamped = Math.max(MIN_SEARCH_REPO_SPLIT_SIZE, Math.min(maxChunkSize, SEARCH_REPO_BATCH_SIZE));
+  setTtlEntry(_searchFallbackHints, key, clamped);
+}
 
 let _fallbackSlotsInUse = 0;
 const _fallbackSlotWaiters: Array<() => void> = [];
@@ -426,25 +489,47 @@ const LIGHT_PR_FRAGMENT = `
 `;
 
 /**
- * Phase 1 query: fetches issues fully and PRs with minimal fields.
- * PR enrichment (check status, size, reviewers, etc.) comes from phase 2.
+ * Single-alias mixed search query: fetches both open Issues and PullRequests
+ * matching `involves:<user>` in one Lucene search scan. Used directly for `[bot]`
+ * variants (which cannot be requested as PR reviewers) and for pagination/fallback.
  */
-const LIGHT_COMBINED_SEARCH_QUERY = `
-  query($issueQ: String!, $prInvQ: String!, $prRevQ: String!,
-        $issueCursor: String, $prInvCursor: String, $prRevCursor: String) {
-    issues: search(query: $issueQ, type: ISSUE, first: 50, after: $issueCursor) {
+const INVOLVED_SEARCH_QUERY = `
+  query($q: String!, $cursor: String) {
+    search(query: $q, type: ISSUE, first: 50, after: $cursor) {
       issueCount
       pageInfo { hasNextPage endCursor }
       nodes {
+        __typename
         ... on Issue {
           ...LightIssueFields
         }
+        ... on PullRequest {
+          ...LightPRFields
+        }
       }
     }
-    prInvolves: search(query: $prInvQ, type: ISSUE, first: 50, after: $prInvCursor) {
+    rateLimit { cost limit remaining resetAt }
+  }
+  ${LIGHT_ISSUE_FRAGMENT}
+  ${LIGHT_PR_FRAGMENT}
+`;
+
+/**
+ * Light combined search query: merges `is:issue` + `is:pr` `involves:` into a
+ * single `involved` search alias alongside `prReviewReq` (`review-requested:`),
+ * cutting Lucene search work per call from 3 scans to 2.
+ */
+const LIGHT_COMBINED_SEARCH_QUERY = `
+  query($invQ: String!, $prRevQ: String!,
+        $invCursor: String, $prRevCursor: String) {
+    involved: search(query: $invQ, type: ISSUE, first: 50, after: $invCursor) {
       issueCount
       pageInfo { hasNextPage endCursor }
       nodes {
+        __typename
+        ... on Issue {
+          ...LightIssueFields
+        }
         ... on PullRequest {
           ...LightPRFields
         }
@@ -668,16 +753,24 @@ interface GraphQLHeavyPRNode {
   statusCheckRollup?: GraphQLStatusCheckRollup | null;
 }
 
-interface LightCombinedSearchResponse {
-  issues: {
+type GraphQLMixedNode =
+  | (GraphQLIssueNode & { __typename?: "Issue" })
+  | (GraphQLLightPRNode & { __typename?: "PullRequest" });
+
+interface InvolvedSearchResponse {
+  search: {
     issueCount: number;
     pageInfo: { hasNextPage: boolean; endCursor: string | null };
-    nodes: (GraphQLIssueNode | null)[];
+    nodes: (GraphQLMixedNode | null)[];
   };
-  prInvolves: {
+  rateLimit?: GraphQLRateLimit;
+}
+
+interface LightCombinedSearchResponse {
+  involved: {
     issueCount: number;
     pageInfo: { hasNextPage: boolean; endCursor: string | null };
-    nodes: (GraphQLLightPRNode | null)[];
+    nodes: (GraphQLMixedNode | null)[];
   };
   prReviewReq: {
     issueCount: number;
@@ -733,6 +826,10 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
   const request = retries === undefined ? { apiSource: source } : { apiSource: source, retries };
 
   while (true) {
+    if (isSecondaryRateLimited("graphql")) {
+      errors.push({ repo: batchLabel, ...makeRateLimitPausedError(), retryable: false });
+      break;
+    }
     try {
       let response: TResponse;
       let isPartial = false;
@@ -740,6 +837,12 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
         response = await octokit.graphql<TResponse>(query, { q: queryString, cursor, request });
       } catch (err) {
         if (isUnauthorizedError(err)) throw err;
+        if (isSecondaryRateLimitError(err)) {
+          recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+          const { statusCode, message } = extractRejectionError(err);
+          errors.push({ repo: batchLabel, statusCode, message, retryable: false });
+          break;
+        }
         const partial = extractSearchPartialData<TResponse>(err);
         if (partial) {
           response = partial;
@@ -854,8 +957,24 @@ async function runForkPRFallback(
 
   if (forkCandidates.length === 0) return;
 
+  const markForkChunkStale = (chunk: ForkCandidate[]): void => {
+    for (const candidate of chunk) {
+      const pr = prMap.get(candidate.databaseId);
+      if (pr) pr.checkStatusStale = true;
+    }
+  };
+
+  if (isSecondaryRateLimited("graphql")) {
+    markForkChunkStale(forkCandidates);
+    return;
+  }
+
   const forkChunks = chunkArray(forkCandidates, GRAPHQL_CHECK_BATCH_SIZE);
   const settled = await Promise.allSettled(forkChunks.map(async (forkChunk) => {
+    if (isSecondaryRateLimited("graphql")) {
+      markForkChunkStale(forkChunk);
+      return;
+    }
     const varDefs: string[] = [];
     const variables: Record<string, string> = {};
     const fragments: string[] = [];
@@ -894,6 +1013,9 @@ async function runForkPRFallback(
       }
     } catch (err) {
       if (isUnauthorizedError(err)) throw err;
+      if (isSecondaryRateLimitError(err)) {
+        recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+      }
       const errDataRaw = extractPartialGraphqlData<Record<string, unknown>>(err);
       if (errDataRaw?.rateLimit) {
         updateGraphqlRateLimit(errDataRaw.rateLimit as GraphQLRateLimit);
@@ -992,16 +1114,39 @@ function processLightPRNode(
   return true;
 }
 
+function isLightPRNode(node: GraphQLMixedNode): node is GraphQLLightPRNode & { __typename?: "PullRequest" } {
+  if (node.__typename === "PullRequest") return true;
+  if (node.__typename === "Issue") return false;
+  return "headRefName" in node || "isDraft" in node;
+}
+
+function processMixedNode(
+  node: GraphQLMixedNode,
+  issueSeen: Set<number>,
+  issues: Issue[],
+  prMap: Map<number, PullRequest>,
+  nodeIdMap: Map<number, string>,
+  issueCap: number,
+  prCap: number,
+): boolean {
+  if (isLightPRNode(node)) {
+    if (prMap.size >= prCap) return false;
+    return processLightPRNode(node, prMap, nodeIdMap);
+  }
+  if (issues.length >= issueCap) return false;
+  return processIssueNode(node, issueSeen, issues);
+}
+
 /**
- * Executes a single LIGHT_COMBINED_SEARCH_QUERY with partial-error handling,
- * node processing, and pagination follow-ups. Uses `retries: 0` so a gateway
- * 502/504 timeout fails fast into the per-alias / repo-splitting fallback in
- * `graphqlLightCombinedSearch` instead of retrying the same oversized query.
+ * Executes a single 2-alias LIGHT_COMBINED_SEARCH_QUERY (`involved` + `prReviewReq`)
+ * with partial-error handling, node processing, and pagination follow-ups. Uses
+ * `retries: 0` so a gateway 502/504 timeout fails fast into the per-alias /
+ * repo-splitting fallback in `graphqlLightCombinedSearch`. Resolves true when the
+ * `involved` search matched more items than GitHub's search window returns.
  */
 async function executeLightCombinedQuery(
   octokit: GitHubOctokit,
-  issueQ: string,
-  prInvQ: string,
+  invQ: string,
   prRevQ: string,
   errorLabel: string,
   issueSeen: Set<number>,
@@ -1012,27 +1157,30 @@ async function executeLightCombinedQuery(
   issueCap: number,
   prCap: number,
   source: ApiCallSource,
-): Promise<void> {
+): Promise<boolean> {
   let response: LightCombinedSearchResponse;
   let isPartial = false;
   try {
     response = await octokit.graphql<LightCombinedSearchResponse>(LIGHT_COMBINED_SEARCH_QUERY, {
-      issueQ, prInvQ, prRevQ,
-      issueCursor: null, prInvCursor: null, prRevCursor: null,
+      invQ, prRevQ,
+      invCursor: null, prRevCursor: null,
       request: { apiSource: source, retries: 0 },
     });
   } catch (err) {
+    const isSecondaryRl = isSecondaryRateLimitError(err);
+    if (isSecondaryRl) {
+      recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+    }
     const partial = extractPartialGraphqlData<LightCombinedSearchResponse>(err);
-    if (partial && (partial.issues || partial.prInvolves || partial.prReviewReq)) {
+    if (partial && (partial.involved || partial.prReviewReq)) {
       response = {
-        issues: partial.issues ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-        prInvolves: partial.prInvolves ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        involved: partial.involved ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         prReviewReq: partial.prReviewReq ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         rateLimit: partial.rateLimit,
       };
       isPartial = true;
-      const { message } = extractRejectionError(err);
-      errors.push({ repo: errorLabel, statusCode: null, message, retryable: true });
+      const { statusCode, message } = extractRejectionError(err);
+      errors.push({ repo: errorLabel, statusCode: isSecondaryRl ? (statusCode ?? 403) : null, message, retryable: !isSecondaryRl });
     } else {
       throw err;
     }
@@ -1042,15 +1190,10 @@ async function executeLightCombinedQuery(
     updateGraphqlRateLimit(response.rateLimit);
   }
 
-  for (const node of response.issues.nodes) {
-    if (issues.length >= issueCap) break;
+  for (const node of response.involved.nodes) {
+    if (issues.length >= issueCap && prMap.size >= prCap) break;
     if (!node) continue;
-    processIssueNode(node, issueSeen, issues);
-  }
-  for (const node of response.prInvolves.nodes) {
-    if (prMap.size >= prCap) break;
-    if (!node) continue;
-    processLightPRNode(node, prMap, nodeIdMap);
+    processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap);
   }
   for (const node of response.prReviewReq.nodes) {
     if (prMap.size >= prCap) break;
@@ -1058,41 +1201,106 @@ async function executeLightCombinedQuery(
     processLightPRNode(node, prMap, nodeIdMap, source === "lightSearch");
   }
 
-  if (isPartial) return;
+  const searchWindowExceeded = response.involved.issueCount > GITHUB_SEARCH_WINDOW;
+  if (isPartial) return searchWindowExceeded;
 
-  if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < issueCap) {
-    await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
-      octokit, ISSUES_SEARCH_QUERY, issueQ, errorLabel, errors,
-      (node) => processIssueNode(node, issueSeen, issues),
-      () => issues.length, issueCap, source, response.issues.pageInfo.endCursor,
-    );
-  }
-
-  const prPaginationTasks: Promise<unknown>[] = [];
-  if (response.prInvolves.pageInfo.hasNextPage && response.prInvolves.pageInfo.endCursor && prMap.size < prCap) {
-    prPaginationTasks.push(paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
-      octokit, LIGHT_PR_SEARCH_QUERY, prInvQ, errorLabel, errors,
-      (node) => processLightPRNode(node, prMap, nodeIdMap),
-      () => prMap.size, prCap, source, response.prInvolves.pageInfo.endCursor,
+  const paginationTasks: Promise<unknown>[] = [];
+  if (
+    response.involved.pageInfo.hasNextPage &&
+    response.involved.pageInfo.endCursor &&
+    (issues.length < issueCap || prMap.size < prCap)
+  ) {
+    paginationTasks.push(paginateGraphQLSearch<InvolvedSearchResponse, GraphQLMixedNode>(
+      octokit, INVOLVED_SEARCH_QUERY, invQ, errorLabel, errors,
+      (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap),
+      () => Math.min(issues.length, prMap.size), Math.min(issueCap, prCap), source, response.involved.pageInfo.endCursor,
     ));
   }
   if (response.prReviewReq.pageInfo.hasNextPage && response.prReviewReq.pageInfo.endCursor && prMap.size < prCap) {
-    prPaginationTasks.push(paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
+    paginationTasks.push(paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
       octokit, LIGHT_PR_SEARCH_QUERY, prRevQ, errorLabel, errors,
       (node) => processLightPRNode(node, prMap, nodeIdMap, source === "lightSearch"),
       () => prMap.size, prCap, source, response.prReviewReq.pageInfo.endCursor,
     ));
   }
-  if (prPaginationTasks.length > 0) {
-    const paginationSettled = await Promise.allSettled(prPaginationTasks);
+  if (paginationTasks.length > 0) {
+    const paginationSettled = await Promise.allSettled(paginationTasks);
     for (const s of paginationSettled) {
       if (s.status === "rejected") {
         if (isUnauthorizedError(s.reason)) throw s.reason;
-        console.warn("[api] PR pagination task failed:", s.reason);
+        console.warn("[api] Search pagination task failed:", s.reason);
         captureException(s.reason, { tags: { source: "pr-pagination" } });
       }
     }
   }
+  return searchWindowExceeded;
+}
+
+/**
+ * Executes a single 1-alias INVOLVED_SEARCH_QUERY for `[bot]` variants (which
+ * cannot be requested as PR reviewers), saving the `prReviewReq` scan entirely.
+ * Resolves true when the search matched more items than GitHub's search window returns.
+ */
+async function executeInvolvedOnlyQuery(
+  octokit: GitHubOctokit,
+  invQ: string,
+  errorLabel: string,
+  issueSeen: Set<number>,
+  issues: Issue[],
+  prMap: Map<number, PullRequest>,
+  nodeIdMap: Map<number, string>,
+  errors: ApiError[],
+  issueCap: number,
+  prCap: number,
+  source: ApiCallSource,
+): Promise<boolean> {
+  let response: InvolvedSearchResponse;
+  let isPartial = false;
+  try {
+    response = await octokit.graphql<InvolvedSearchResponse>(INVOLVED_SEARCH_QUERY, {
+      q: invQ,
+      cursor: null,
+      request: { apiSource: source, retries: 0 },
+    });
+  } catch (err) {
+    const isSecondaryRl = isSecondaryRateLimitError(err);
+    if (isSecondaryRl) {
+      recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+    }
+    const partial = extractSearchPartialData<InvolvedSearchResponse>(err);
+    if (partial && Array.isArray(partial.search?.nodes)) {
+      response = partial;
+      isPartial = true;
+      const { statusCode, message } = extractRejectionError(err);
+      errors.push({ repo: errorLabel, statusCode: isSecondaryRl ? (statusCode ?? 403) : null, message, retryable: !isSecondaryRl });
+    } else {
+      throw err;
+    }
+  }
+
+  if (response.rateLimit) {
+    updateGraphqlRateLimit(response.rateLimit);
+  }
+
+  for (const node of response.search.nodes) {
+    if (issues.length >= issueCap && prMap.size >= prCap) break;
+    if (!node) continue;
+    processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap);
+  }
+
+  if (
+    !isPartial &&
+    response.search.pageInfo.hasNextPage &&
+    response.search.pageInfo.endCursor &&
+    (issues.length < issueCap || prMap.size < prCap)
+  ) {
+    await paginateGraphQLSearch<InvolvedSearchResponse, GraphQLMixedNode>(
+      octokit, INVOLVED_SEARCH_QUERY, invQ, errorLabel, errors,
+      (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, issueCap, prCap),
+      () => Math.min(issues.length, prMap.size), Math.min(issueCap, prCap), source, response.search.pageInfo.endCursor,
+    );
+  }
+  return response.search.issueCount > GITHUB_SEARCH_WINDOW;
 }
 
 /**
@@ -1105,16 +1313,44 @@ interface SearchSplitState {
   anyResolved: boolean;
   failedLeafSlices: number;
   outage: { statusCode: number | null; message: string } | null;
+  rateLimitedError: { statusCode: number | null; message: string } | null;
   unauthorizedError: unknown;
   gate: Promise<void> | null;
 }
 
 function createSplitState(): SearchSplitState {
-  return { anyResolved: false, failedLeafSlices: 0, outage: null, unauthorizedError: null, gate: null };
+  return { anyResolved: false, failedLeafSlices: 0, outage: null, rateLimitedError: null, unauthorizedError: null, gate: null };
 }
 
 function recordUnauthorized(splitState: SearchSplitState, err: unknown): void {
   if (!splitState.unauthorizedError) splitState.unauthorizedError = err;
+}
+
+function recordRateLimited(
+  splitState: SearchSplitState,
+  err: unknown,
+  statusCode: number | null,
+  message: string,
+): void {
+  recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+  if (!splitState.rateLimitedError) {
+    splitState.rateLimitedError = { statusCode, message };
+  }
+}
+
+function makeRateLimitPausedError(label = "search requests"): { statusCode: number; message: string } {
+  return {
+    statusCode: 403,
+    message: `GitHub secondary rate limit active — pausing ${label} until cooldown expires`,
+  };
+}
+
+function getActiveRateLimitError(
+  splitState: SearchSplitState,
+): { statusCode: number | null; message: string } | null {
+  if (splitState.rateLimitedError) return splitState.rateLimitedError;
+  if (isSecondaryRateLimited("graphql")) return makeRateLimitPausedError();
+  return null;
 }
 
 type BatchErrorReporter = (statusCode: number | null, message: string, retryable: boolean) => void;
@@ -1148,6 +1384,9 @@ interface FallbackBatchContext {
   splitState: SearchSplitState;
   hasMultipleChunks: boolean;
   reportBatchError: BatchErrorReporter;
+  onChunkResolved?: (chunkSize: number) => void;
+  /** Called when a mixed (`involved`) search matched more items than GitHub's search window. */
+  onSearchWindowExceeded?: () => void;
 }
 
 type FallbackSearchAlias =
@@ -1161,6 +1400,12 @@ type FallbackSearchAlias =
       kind: "pr";
       buildQuery: (repoQualifiers: string) => string;
       processNode: (node: GraphQLLightPRNode) => boolean;
+      currentCount: () => number;
+    }
+  | {
+      kind: "mixed";
+      buildQuery: (repoQualifiers: string) => string;
+      processNode: (node: GraphQLMixedNode) => boolean;
       currentCount: () => number;
     };
 
@@ -1187,6 +1432,10 @@ async function runSearchAlias(
   repos: RepoRef[],
 ): Promise<SingleSearchOutcome> {
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
+  const activeRl = getActiveRateLimitError(ctx.splitState);
+  if (activeRl) {
+    return { ok: false, statusCode: activeRl.statusCode, message: activeRl.message, retryable: false };
+  }
   if (repos.length === 0 || alias.currentCount() >= ctx.cap) {
     return { ok: true };
   }
@@ -1194,7 +1443,12 @@ async function runSearchAlias(
   if (!repoQualifiers) {
     return { ok: true };
   }
-  const query = alias.kind === "issue" ? ISSUES_SEARCH_QUERY : LIGHT_PR_SEARCH_QUERY;
+  const query =
+    alias.kind === "issue"
+      ? ISSUES_SEARCH_QUERY
+      : alias.kind === "pr"
+        ? LIGHT_PR_SEARCH_QUERY
+        : INVOLVED_SEARCH_QUERY;
   const q = alias.buildQuery(repoQualifiers);
   const request = { apiSource: ctx.source, retries: 0 };
 
@@ -1203,6 +1457,10 @@ async function runSearchAlias(
     processNode: (node: TNode) => boolean,
   ): Promise<SingleSearchOutcome> => {
     if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
+    const slotRl = getActiveRateLimitError(ctx.splitState);
+    if (slotRl) {
+      return { ok: false, statusCode: slotRl.statusCode, message: slotRl.message, retryable: false };
+    }
     type SinglePageResponse = { search: SearchPageResult<TNode>; rateLimit?: GraphQLRateLimit };
     let response: SinglePageResponse;
     let isPartial = false;
@@ -1212,6 +1470,11 @@ async function runSearchAlias(
       if (isUnauthorizedError(err)) {
         recordUnauthorized(ctx.splitState, err);
         throw err;
+      }
+      if (isSecondaryRateLimitError(err)) {
+        const { statusCode, message } = extractRejectionError(err);
+        recordRateLimited(ctx.splitState, err, statusCode, message);
+        return { ok: false, statusCode, message, retryable: false };
       }
       const partial = extractSearchPartialData<SinglePageResponse>(err);
       if (partial && Array.isArray(partial.search?.nodes)) {
@@ -1232,6 +1495,10 @@ async function runSearchAlias(
         updateGraphqlRateLimit(response.rateLimit);
       }
       ctx.splitState.anyResolved = true;
+      ctx.onChunkResolved?.(repos.length);
+      if (alias.kind === "mixed" && response.search.issueCount > GITHUB_SEARCH_WINDOW) {
+        ctx.onSearchWindowExceeded?.();
+      }
       for (const node of response.search.nodes) {
         if (alias.currentCount() >= ctx.cap) break;
         if (!node) continue;
@@ -1254,13 +1521,22 @@ async function runSearchAlias(
         recordUnauthorized(ctx.splitState, err);
         throw err;
       }
+      if (isSecondaryRateLimitError(err)) {
+        const { statusCode, message } = extractRejectionError(err);
+        recordRateLimited(ctx.splitState, err, statusCode, message);
+        return { ok: false, statusCode, message, retryable: false };
+      }
       const { statusCode, message } = extractRejectionError(err);
       return { ok: false, statusCode, message, retryable: isRetryableSearchError(err, statusCode) };
     }
   };
 
   return withFallbackSlot(() =>
-    alias.kind === "issue" ? executeSingle(alias.processNode) : executeSingle(alias.processNode),
+    alias.kind === "issue"
+      ? executeSingle(alias.processNode)
+      : alias.kind === "pr"
+        ? executeSingle(alias.processNode)
+        : executeSingle(alias.processNode),
   );
 }
 
@@ -1271,6 +1547,11 @@ async function splitRepoSearch(
   repos: RepoRef[],
 ): Promise<void> {
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
+  const activeRl = getActiveRateLimitError(ctx.splitState);
+  if (activeRl) {
+    ctx.reportBatchError(activeRl.statusCode, activeRl.message, false);
+    return;
+  }
   const mid = Math.floor(repos.length / 2);
   const settled = await Promise.allSettled([
     runSingleSearchWithRepoSplit(ctx, alias, repos.slice(0, mid)),
@@ -1285,11 +1566,20 @@ async function runSingleSearchWithRepoSplit(
   repos: RepoRef[],
 ): Promise<void> {
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
+  const activeRl = getActiveRateLimitError(ctx.splitState);
+  if (activeRl) {
+    ctx.reportBatchError(activeRl.statusCode, activeRl.message, false);
+    return;
+  }
   const splittable = repos.length > MIN_SEARCH_REPO_SPLIT_SIZE;
   const result = await runSearchAlias(ctx, alias, repos);
   if (result.ok) return;
 
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
+  if (getActiveRateLimitError(ctx.splitState)) {
+    ctx.reportBatchError(result.statusCode, result.message, false);
+    return;
+  }
   if (result.retryable && splittable && ctx.splitState.anyResolved) {
     await splitRepoSearch(ctx, alias, repos);
     return;
@@ -1303,14 +1593,15 @@ async function runSingleSearchWithRepoSplit(
  * still fails retryably. While nothing has resolved yet, requires two disjoint
  * failing leaf slices (e.g., head and tail, or a trailing leaf chunk plus the next
  * chunk's head) before concluding a broad outage — unless this is the sole
- * non-splittable chunk. Returns true when outage criteria are met.
+ * non-splittable chunk. Returns the failing error when outage criteria are met,
+ * or null otherwise.
  */
 async function searchChunkWithFallback(
   ctx: FallbackBatchContext,
   aliases: FallbackSearchAlias[],
   chunk: RepoRef[],
   releaseGateIfResolved: () => void,
-): Promise<boolean> {
+): Promise<{ statusCode: number | null; message: string } | null> {
   const { splitState, reportBatchError } = ctx;
   const splittable = chunk.length > MIN_SEARCH_REPO_SPLIT_SIZE;
   const initialSettled = await Promise.allSettled(
@@ -1322,20 +1613,28 @@ async function searchChunkWithFallback(
   const retryableFailed: FallbackSearchAlias[] = [];
   let sawRetryableFailure = false;
   let sawNonRetryable = false;
+  let lastRetryableError: { statusCode: number | null; message: string } | null = null;
 
   for (let i = 0; i < initialSettled.length; i++) {
     const outcome = initialSettled[i];
     if (outcome.status === "rejected") {
       const { statusCode, message } = extractRejectionError(outcome.reason);
       const retryable = isRetryableSearchError(outcome.reason, statusCode);
-      if (retryable) sawRetryableFailure = true;
-      else sawNonRetryable = true;
+      if (retryable) {
+        sawRetryableFailure = true;
+        lastRetryableError = { statusCode, message };
+      } else {
+        sawNonRetryable = true;
+      }
       reportBatchError(statusCode, message, retryable);
       continue;
     }
     const res = outcome.value;
     if (res.ok) continue;
-    if (res.retryable) sawRetryableFailure = true;
+    if (res.retryable) {
+      sawRetryableFailure = true;
+      lastRetryableError = { statusCode: res.statusCode, message: res.message };
+    }
     if (res.retryable && splittable) {
       retryableFailed.push(aliases[i]);
     } else {
@@ -1347,9 +1646,11 @@ async function searchChunkWithFallback(
   if (retryableFailed.length === 0) {
     if (!splittable && !splitState.anyResolved && sawRetryableFailure && !sawNonRetryable) {
       splitState.failedLeafSlices++;
-      return splitState.failedLeafSlices >= 2 || !ctx.hasMultipleChunks;
+      if (splitState.failedLeafSlices >= 2 || !ctx.hasMultipleChunks) {
+        return lastRetryableError;
+      }
     }
-    return false;
+    return null;
   }
 
   const [firstFailed, ...otherFailed] = retryableFailed;
@@ -1378,7 +1679,10 @@ async function searchChunkWithFallback(
 
     if (!splitState.anyResolved && !headRes.ok) {
       const probesRetryable = [headRes, tailRes].every((r) => r === null || r.ok || r.retryable);
-      return !sawNonRetryable && probesRetryable && splitState.failedLeafSlices >= 2;
+      if (!sawNonRetryable && probesRetryable && splitState.failedLeafSlices >= 2) {
+        return { statusCode: headRes.statusCode, message: headRes.message };
+      }
+      return null;
     }
 
     if (splitState.anyResolved) releaseGateIfResolved();
@@ -1398,7 +1702,7 @@ async function searchChunkWithFallback(
   if (tasks.length > 0) {
     settleAndReport(await Promise.allSettled(tasks), reportBatchError);
   }
-  return false;
+  return null;
 }
 
 /**
@@ -1419,19 +1723,32 @@ async function runFallbackSearches(
   ctx: FallbackBatchContext,
   aliases: FallbackSearchAlias[],
   chunk: RepoRef[],
-  combinedError: { statusCode: number | null; message: string },
+  combinedError?: { statusCode: number | null; message: string },
 ): Promise<void> {
   const { splitState, reportBatchError } = ctx;
 
   // Wait while another chunk evaluates the fallback. The loop exit, the checks
   // below, and claiming the gate must stay free of awaits so two chunks can never
   // both claim it.
-  while (!splitState.anyResolved && !splitState.outage && !splitState.unauthorizedError && splitState.gate) {
+  while (
+    !splitState.anyResolved &&
+    !splitState.outage &&
+    !splitState.unauthorizedError &&
+    !splitState.rateLimitedError &&
+    !isSecondaryRateLimited("graphql") &&
+    splitState.gate
+  ) {
     await splitState.gate;
   }
   if (splitState.unauthorizedError) throw splitState.unauthorizedError;
+  const activeRl = getActiveRateLimitError(splitState);
+  if (activeRl) {
+    reportBatchError(activeRl.statusCode, activeRl.message, false);
+    return;
+  }
   if (!splitState.anyResolved && splitState.outage) {
-    reportBatchError(combinedError.statusCode, combinedError.message, true);
+    const err = combinedError ?? splitState.outage;
+    reportBatchError(err.statusCode, err.message, true);
     return;
   }
 
@@ -1448,9 +1765,9 @@ async function runFallbackSearches(
     splitState.gate = new Promise<void>((resolve) => { resolveGate = resolve; });
   }
   try {
-    const outageEvidence = await searchChunkWithFallback(ctx, aliases, chunk, releaseGate);
-    if (holdsGate && outageEvidence && !splitState.anyResolved) {
-      splitState.outage = combinedError;
+    const outageError = await searchChunkWithFallback(ctx, aliases, chunk, releaseGate);
+    if (holdsGate && outageError && !splitState.anyResolved) {
+      splitState.outage = combinedError ?? outageError;
     }
   } catch (err) {
     if (isUnauthorizedError(err)) {
@@ -1462,6 +1779,50 @@ async function runFallbackSearches(
   }
 }
 
+/**
+ * Executes a chunk directly via single-alias sub-chunks when a fresh fallback
+ * hint exists for `hintKey`. Returns true if handled via hint, false otherwise.
+ */
+async function runHintedChunkFallback(
+  octokit: GitHubOctokit,
+  batchLabel: string,
+  source: ApiCallSource,
+  splitState: SearchSplitState,
+  totalTopChunks: number,
+  chunk: RepoRef[],
+  hintKey: string,
+  buildAliases: () => FallbackSearchAlias[],
+  reportBatchError: BatchErrorReporter,
+  hadBatchError: () => boolean,
+  onSearchWindowExceeded?: () => void,
+): Promise<boolean> {
+  const hintedMaxChunkSize = getTtlEntry(_searchFallbackHints, hintKey);
+  if (hintedMaxChunkSize === null) return false;
+
+  let minResolvedSize = Infinity;
+  const aliases = buildAliases();
+  const subChunks = chunkArray(chunk, hintedMaxChunkSize);
+  const ctx: FallbackBatchContext = {
+    octokit,
+    batchLabel,
+    cap: SEARCH_RESULT_CAP,
+    source,
+    splitState,
+    hasMultipleChunks: totalTopChunks > 1 || subChunks.length > 1,
+    reportBatchError,
+    onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+    onSearchWindowExceeded,
+  };
+  const hintSettled = await Promise.allSettled(
+    subChunks.map((sub) => runFallbackSearches(ctx, aliases, sub)),
+  );
+  settleAndReport(hintSettled, reportBatchError);
+  if (!hadBatchError() && minResolvedSize < hintedMaxChunkSize && !getActiveRateLimitError(splitState)) {
+    recordSearchFallbackHint(hintKey, minResolvedSize);
+  }
+  return true;
+}
+
 /** Cap-check, notify, and assemble a LightSearchResult from working collections. */
 function finalizeSearchResult(
   issues: Issue[],
@@ -1471,7 +1832,19 @@ function finalizeSearchResult(
   prSource: string,
   issueLabel: string,
   prLabel: string,
+  searchWindowExceeded = false,
 ): LightSearchResult {
+  if (searchWindowExceeded) {
+    const windowLabel = GITHUB_SEARCH_WINDOW.toLocaleString("en-US");
+    console.warn(`[api] ${issueLabel}: a search matched more than ${windowLabel} items`);
+    // Its own source, so the "capped" warning on issueSource can't overwrite it.
+    pushNotification(
+      "search/window",
+      `Some repo groups matched more than ${windowLabel} items — GitHub search returns only the first ${windowLabel}, so some items are hidden`,
+      "warning",
+    );
+  }
+
   if (issues.length >= SEARCH_RESULT_CAP) {
     console.warn(`[api] ${issueLabel} capped at ${SEARCH_RESULT_CAP}`);
     pushNotification(issueSource, `${issueLabel} capped at ${SEARCH_RESULT_CAP.toLocaleString("en-US")} — some items are hidden`, "warning");
@@ -1510,6 +1883,17 @@ async function graphqlLightCombinedSearch(
   if (repos.length === 0) return { issues: [], pullRequests: [], errors: [] };
   if (sharedSplitState?.unauthorizedError) throw sharedSplitState.unauthorizedError;
 
+  const splitState = sharedSplitState ?? createSplitState();
+  const initialRl = getActiveRateLimitError(splitState);
+  if (initialRl) {
+    const batchCount = Math.ceil(repos.length / SEARCH_REPO_BATCH_SIZE);
+    return {
+      issues: [],
+      pullRequests: [],
+      errors: [{ repo: `light-batch-1/${batchCount}`, statusCode: initialRl.statusCode, message: initialRl.message, retryable: false }],
+    };
+  }
+
   // An earlier search over this repo set already confirmed an outage: skip the
   // combined queries entirely instead of sending every chunk into it again.
   // Use the `light-batch-1/N` label format so poll.ts recognizes it as a search
@@ -1530,72 +1914,154 @@ async function graphqlLightCombinedSearch(
   const prMap = new Map<number, PullRequest>();
   const nodeIdMap = new Map<number, string>();
   const errors: ApiError[] = [];
-  const splitState = sharedSplitState ?? createSplitState();
+  const isBotVariant = userLogin.endsWith("[bot]");
+  let searchWindowExceeded = false;
+  const markSearchWindowExceeded = (): void => { searchWindowExceeded = true; };
 
-  const settled = await Promise.allSettled(chunks.map(async (chunk, chunkIdx) => {
-    const repoQualifiers = buildRepoQualifiers(chunk);
-    // archived:false drops items from repos archived since they were selected
-    // (archived repos are read-only, so their PRs can't be acted on).
-    const issueQ = `is:issue is:open archived:false involves:${userLogin} ${repoQualifiers}`;
-    const prInvQ = `is:pr is:open archived:false involves:${userLogin} ${repoQualifiers}`;
-    const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
-    const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
-    const reportBatchError = createBatchErrorReporter(errors, batchLabel);
+  const buildAliases = (): FallbackSearchAlias[] => {
+    const aliases: FallbackSearchAlias[] = [
+      {
+        kind: "mixed",
+        buildQuery: (q) => `is:open archived:false involves:${userLogin} ${q}`,
+        processNode: (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP),
+        currentCount: () => Math.min(issues.length, prMap.size),
+      },
+    ];
+    // GitHub does not allow requesting PR reviews from `[bot]` app accounts, so
+    // skip the review-requested alias for `[bot]` variants.
+    if (!isBotVariant) {
+      aliases.push({
+        kind: "pr",
+        buildQuery: (q) => `is:pr is:open archived:false review-requested:${userLogin} ${q}`,
+        processNode: (node) => processLightPRNode(node, prMap, nodeIdMap, source === "lightSearch"),
+        currentCount: () => prMap.size,
+      });
+    }
+    return aliases;
+  };
 
-    try {
-      await executeLightCombinedQuery(
-        octokit, issueQ, prInvQ, prRevQ, batchLabel,
-        issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
-      );
-      splitState.anyResolved = true;
-    } catch (err) {
-      if (isUnauthorizedError(err)) {
-        recordUnauthorized(splitState, err);
-        throw err;
-      }
-      const { statusCode, message } = extractRejectionError(err);
-      const retryable = isRetryableSearchError(err, statusCode);
-      if (!retryable) {
-        reportBatchError(statusCode, message, false);
+  const maxChunkConcurrency = source === "globalUserSearch" ? 1 : MAX_FALLBACK_SEARCH_CONCURRENCY;
+  const settled = await pooledAllSettled(
+    chunks.map((chunk, chunkIdx) => async () => {
+      const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
+      const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
+      let hadBatchError = false;
+      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
+        hadBatchError = true;
+        rawReportBatchError(statusCode, message, retryable);
+      };
+
+      const chunkRl = getActiveRateLimitError(splitState);
+      if (chunkRl) {
+        reportBatchError(chunkRl.statusCode, chunkRl.message, false);
         return;
       }
 
-      try {
-        await runFallbackSearches(
-          { octokit, batchLabel, cap: SEARCH_RESULT_CAP, source, splitState, hasMultipleChunks: chunks.length > 1, reportBatchError },
-          [
-            {
-              kind: "issue",
-              buildQuery: (q) => `is:issue is:open archived:false involves:${userLogin} ${q}`,
-              processNode: (node) => processIssueNode(node, issueSeen, issues),
-              currentCount: () => issues.length,
-            },
-            {
-              kind: "pr",
-              buildQuery: (q) => `is:pr is:open archived:false involves:${userLogin} ${q}`,
-              processNode: (node) => processLightPRNode(node, prMap, nodeIdMap),
-              currentCount: () => prMap.size,
-            },
-            {
-              kind: "pr",
-              buildQuery: (q) => `is:pr is:open archived:false review-requested:${userLogin} ${q}`,
-              processNode: (node) => processLightPRNode(node, prMap, nodeIdMap, source === "lightSearch"),
-              currentCount: () => prMap.size,
-            },
-          ],
-          chunk,
-          { statusCode, message },
-        );
-      } catch (fallbackErr) {
-        if (isUnauthorizedError(fallbackErr)) {
-          recordUnauthorized(splitState, fallbackErr);
-          throw fallbackErr;
-        }
-        const fallbackInfo = extractRejectionError(fallbackErr);
-        reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
+      const hintKey = makeSearchHintKey(`${source}:${userLogin.toLowerCase()}`, chunk);
+      if (
+        await runHintedChunkFallback(
+          octokit, batchLabel, source, splitState, chunks.length, chunk,
+          hintKey, buildAliases, reportBatchError, () => hadBatchError, markSearchWindowExceeded,
+        )
+      ) {
+        return;
       }
-    }
-  }));
+
+      const repoQualifiers = buildRepoQualifiers(chunk);
+      // archived:false drops items from repos archived since they were selected
+      // (archived repos are read-only, so their PRs can't be acted on).
+      const invQ = `is:open archived:false involves:${userLogin} ${repoQualifiers}`;
+      const prRevQ = `is:pr is:open archived:false review-requested:${userLogin} ${repoQualifiers}`;
+
+      try {
+        const exceeded = isBotVariant
+          ? await executeInvolvedOnlyQuery(
+              octokit, invQ, batchLabel,
+              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+            )
+          : await executeLightCombinedQuery(
+              octokit, invQ, prRevQ, batchLabel,
+              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+            );
+        if (exceeded) markSearchWindowExceeded();
+        splitState.anyResolved = true;
+      } catch (err) {
+        if (isUnauthorizedError(err)) {
+          recordUnauthorized(splitState, err);
+          throw err;
+        }
+        const { statusCode, message } = extractRejectionError(err);
+        if (isSecondaryRateLimitError(err)) {
+          recordRateLimited(splitState, err, statusCode, message);
+          reportBatchError(statusCode, message, false);
+          return;
+        }
+        const retryable = isRetryableSearchError(err, statusCode);
+        if (!retryable) {
+          reportBatchError(statusCode, message, false);
+          return;
+        }
+
+        // A `[bot]` variant already ran a single-alias query; if it's already at leaf size,
+        // there is nothing smaller to split into.
+        if (isBotVariant && chunk.length <= MIN_SEARCH_REPO_SPLIT_SIZE) {
+          reportBatchError(statusCode, message, true);
+          return;
+        }
+
+        let minResolvedSize = Infinity;
+        try {
+          const fallbackCtx: FallbackBatchContext = {
+            octokit,
+            batchLabel,
+            cap: SEARCH_RESULT_CAP,
+            source,
+            splitState,
+            hasMultipleChunks: chunks.length > 1,
+            reportBatchError,
+            onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+            onSearchWindowExceeded: markSearchWindowExceeded,
+          };
+          if (isBotVariant) {
+            // Bot already failed the single-alias full chunk; split directly into halves
+            // rather than re-running the same single-alias chunk. Mark hasMultipleChunks
+            // true so one failing half cannot declare an outage without probing the other.
+            const aliases = buildAliases();
+            const mid = Math.floor(chunk.length / 2);
+            const botCtx: FallbackBatchContext = { ...fallbackCtx, hasMultipleChunks: true };
+            const botSplitSettled = await Promise.allSettled([
+              runFallbackSearches(botCtx, aliases, chunk.slice(0, mid), { statusCode, message }),
+              runFallbackSearches(botCtx, aliases, chunk.slice(mid), { statusCode, message }),
+            ]);
+            settleAndReport(botSplitSettled, reportBatchError);
+          } else {
+            await runFallbackSearches(
+              fallbackCtx,
+              buildAliases(),
+              chunk,
+              { statusCode, message },
+            );
+          }
+          if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
+            recordSearchFallbackHint(hintKey, minResolvedSize);
+          }
+        } catch (fallbackErr) {
+          if (isUnauthorizedError(fallbackErr)) {
+            recordUnauthorized(splitState, fallbackErr);
+            throw fallbackErr;
+          }
+          const fallbackInfo = extractRejectionError(fallbackErr);
+          if (isSecondaryRateLimitError(fallbackErr)) {
+            recordRateLimited(splitState, fallbackErr, fallbackInfo.statusCode, fallbackInfo.message);
+            reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, false);
+            return;
+          }
+          reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
+        }
+      }
+    }),
+    maxChunkConcurrency,
+  );
 
   rethrowIfUnauthorized(settled);
 
@@ -1603,6 +2069,7 @@ async function graphqlLightCombinedSearch(
     issues, prMap, errors,
     "search/issues", "search/prs",
     "Issue search results", "PR search results",
+    searchWindowExceeded,
   );
 }
 
@@ -1618,116 +2085,175 @@ async function graphqlUnfilteredSearch(
 ): Promise<LightSearchResult> {
   if (repos.length === 0) return { issues: [], pullRequests: [], errors: [] };
 
+  const splitState = createSplitState();
+  const initialRl = getActiveRateLimitError(splitState);
+  if (initialRl) {
+    const batchCount = Math.ceil(repos.length / SEARCH_REPO_BATCH_SIZE);
+    return {
+      issues: [],
+      pullRequests: [],
+      errors: [{ repo: `unfiltered-batch-1/${batchCount}`, statusCode: initialRl.statusCode, message: initialRl.message, retryable: false }],
+    };
+  }
+
   const chunks = chunkArray(repos, SEARCH_REPO_BATCH_SIZE);
   const issueSeen = new Set<number>();
   const issues: Issue[] = [];
   const prMap = new Map<number, PullRequest>();
   const nodeIdMap = new Map<number, string>();
   const errors: ApiError[] = [];
-  const splitState = createSplitState();
 
-  const settled = await Promise.allSettled(chunks.map(async (chunk, chunkIdx) => {
-    const repoQualifiers = buildRepoQualifiers(chunk);
-    const issueQ = `is:issue is:open archived:false ${repoQualifiers}`;
-    const prQ = `is:pr is:open archived:false ${repoQualifiers}`;
-    const batchLabel = `unfiltered-batch-${chunkIdx + 1}/${chunks.length}`;
-    const reportBatchError = createBatchErrorReporter(errors, batchLabel);
+  const buildUnfilteredAliases = (): FallbackSearchAlias[] => [
+    {
+      kind: "issue",
+      buildQuery: (q) => `is:issue is:open archived:false ${q}`,
+      processNode: (node) => processIssueNode(node, issueSeen, issues),
+      currentCount: () => issues.length,
+    },
+    {
+      kind: "pr",
+      buildQuery: (q) => `is:pr is:open archived:false ${q}`,
+      processNode: (node) => processLightPRNode(node, prMap, nodeIdMap),
+      currentCount: () => prMap.size,
+    },
+  ];
 
-    try {
-      let response: UnfilteredSearchResponse;
-      let isPartial = false;
+  const settled = await pooledAllSettled(
+    chunks.map((chunk, chunkIdx) => async () => {
+      const batchLabel = `unfiltered-batch-${chunkIdx + 1}/${chunks.length}`;
+      const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
+      let hadBatchError = false;
+      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
+        hadBatchError = true;
+        rawReportBatchError(statusCode, message, retryable);
+      };
+
+      const chunkRl = getActiveRateLimitError(splitState);
+      if (chunkRl) {
+        reportBatchError(chunkRl.statusCode, chunkRl.message, false);
+        return;
+      }
+
+      const hintKey = makeSearchHintKey("unfilteredSearch", chunk);
+      if (
+        await runHintedChunkFallback(
+          octokit, batchLabel, "unfilteredSearch", splitState, chunks.length, chunk,
+          hintKey, buildUnfilteredAliases, reportBatchError, () => hadBatchError,
+        )
+      ) {
+        return;
+      }
+
+      const repoQualifiers = buildRepoQualifiers(chunk);
+      const issueQ = `is:issue is:open archived:false ${repoQualifiers}`;
+      const prQ = `is:pr is:open archived:false ${repoQualifiers}`;
+
       try {
-        response = await octokit.graphql<UnfilteredSearchResponse>(UNFILTERED_SEARCH_QUERY, {
-          issueQ, prQ, issueCursor: null, prCursor: null,
-          request: { apiSource: "unfilteredSearch", retries: 0 },
-        });
+        let response: UnfilteredSearchResponse;
+        let isPartial = false;
+        try {
+          response = await octokit.graphql<UnfilteredSearchResponse>(UNFILTERED_SEARCH_QUERY, {
+            issueQ, prQ, issueCursor: null, prCursor: null,
+            request: { apiSource: "unfilteredSearch", retries: 0 },
+          });
+        } catch (err) {
+          if (isUnauthorizedError(err)) {
+            recordUnauthorized(splitState, err);
+            throw err;
+          }
+          const isSecondaryRl = isSecondaryRateLimitError(err);
+          if (isSecondaryRl) {
+            const { statusCode, message } = extractRejectionError(err);
+            recordRateLimited(splitState, err, statusCode, message);
+          }
+          const partial = extractPartialGraphqlData<UnfilteredSearchResponse>(err);
+          if (partial && (partial.issues || partial.prs)) {
+            response = {
+              issues: partial.issues ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              prs: partial.prs ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              rateLimit: partial.rateLimit,
+            };
+            isPartial = true;
+            const { statusCode, message } = extractRejectionError(err);
+            reportBatchError(isSecondaryRl ? (statusCode ?? 403) : null, message, !isSecondaryRl);
+          } else {
+            const { statusCode, message } = extractRejectionError(err);
+            if (isSecondaryRl) {
+              reportBatchError(statusCode, message, false);
+              return;
+            }
+            const retryable = isRetryableSearchError(err, statusCode);
+            if (!retryable) {
+              reportBatchError(statusCode, message, false);
+              return;
+            }
+            let minResolvedSize = Infinity;
+            await runFallbackSearches(
+              {
+                octokit,
+                batchLabel,
+                cap: SEARCH_RESULT_CAP,
+                source: "unfilteredSearch",
+                splitState,
+                hasMultipleChunks: chunks.length > 1,
+                reportBatchError,
+                onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+              },
+              buildUnfilteredAliases(),
+              chunk,
+              { statusCode, message },
+            );
+            if (!hadBatchError && minResolvedSize < Infinity && !getActiveRateLimitError(splitState)) {
+              recordSearchFallbackHint(hintKey, minResolvedSize);
+            }
+            return;
+          }
+        }
+
+        if (response.rateLimit) {
+          updateGraphqlRateLimit(response.rateLimit);
+        }
+        splitState.anyResolved = true;
+
+        for (const node of response.issues.nodes) {
+          if (issues.length >= SEARCH_RESULT_CAP) break;
+          if (!node) continue;
+          processIssueNode(node, issueSeen, issues);
+        }
+        for (const node of response.prs.nodes) {
+          if (prMap.size >= SEARCH_RESULT_CAP) break;
+          if (!node) continue;
+          processLightPRNode(node, prMap, nodeIdMap);
+        }
+
+        if (isPartial) return;
+
+        if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < SEARCH_RESULT_CAP) {
+          await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
+            octokit, ISSUES_SEARCH_QUERY, issueQ, batchLabel, errors,
+            (node) => processIssueNode(node, issueSeen, issues),
+            () => issues.length, SEARCH_RESULT_CAP, "unfilteredSearch", response.issues.pageInfo.endCursor,
+          );
+        }
+
+        if (response.prs.pageInfo.hasNextPage && response.prs.pageInfo.endCursor && prMap.size < SEARCH_RESULT_CAP) {
+          await paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
+            octokit, LIGHT_PR_SEARCH_QUERY, prQ, batchLabel, errors,
+            (node) => processLightPRNode(node, prMap, nodeIdMap),
+            () => prMap.size, SEARCH_RESULT_CAP, "unfilteredSearch", response.prs.pageInfo.endCursor,
+          );
+        }
       } catch (err) {
         if (isUnauthorizedError(err)) {
           recordUnauthorized(splitState, err);
           throw err;
         }
-        const partial = extractPartialGraphqlData<UnfilteredSearchResponse>(err);
-        if (partial && (partial.issues || partial.prs)) {
-          response = {
-            issues: partial.issues ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-            prs: partial.prs ?? { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-            rateLimit: partial.rateLimit,
-          };
-          isPartial = true;
-          const { message } = extractRejectionError(err);
-          reportBatchError(null, message, true);
-        } else {
-          const { statusCode, message } = extractRejectionError(err);
-          const retryable = isRetryableSearchError(err, statusCode);
-          if (!retryable) {
-            reportBatchError(statusCode, message, false);
-            return;
-          }
-          await runFallbackSearches(
-            { octokit, batchLabel, cap: SEARCH_RESULT_CAP, source: "unfilteredSearch", splitState, hasMultipleChunks: chunks.length > 1, reportBatchError },
-            [
-              {
-                kind: "issue",
-                buildQuery: (q) => `is:issue is:open archived:false ${q}`,
-                processNode: (node) => processIssueNode(node, issueSeen, issues),
-                currentCount: () => issues.length,
-              },
-              {
-                kind: "pr",
-                buildQuery: (q) => `is:pr is:open archived:false ${q}`,
-                processNode: (node) => processLightPRNode(node, prMap, nodeIdMap),
-                currentCount: () => prMap.size,
-              },
-            ],
-            chunk,
-            { statusCode, message },
-          );
-          return;
-        }
+        const { statusCode, message } = extractRejectionError(err);
+        reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode));
       }
-
-      if (response.rateLimit) {
-        updateGraphqlRateLimit(response.rateLimit);
-      }
-      splitState.anyResolved = true;
-
-      for (const node of response.issues.nodes) {
-        if (issues.length >= SEARCH_RESULT_CAP) break;
-        if (!node) continue;
-        processIssueNode(node, issueSeen, issues);
-      }
-      for (const node of response.prs.nodes) {
-        if (prMap.size >= SEARCH_RESULT_CAP) break;
-        if (!node) continue;
-        processLightPRNode(node, prMap, nodeIdMap);
-      }
-
-      if (isPartial) return;
-
-      if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < SEARCH_RESULT_CAP) {
-        await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
-          octokit, ISSUES_SEARCH_QUERY, issueQ, batchLabel, errors,
-          (node) => processIssueNode(node, issueSeen, issues),
-          () => issues.length, SEARCH_RESULT_CAP, "unfilteredSearch", response.issues.pageInfo.endCursor,
-        );
-      }
-
-      if (response.prs.pageInfo.hasNextPage && response.prs.pageInfo.endCursor && prMap.size < SEARCH_RESULT_CAP) {
-        await paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
-          octokit, LIGHT_PR_SEARCH_QUERY, prQ, batchLabel, errors,
-          (node) => processLightPRNode(node, prMap, nodeIdMap),
-          () => prMap.size, SEARCH_RESULT_CAP, "unfilteredSearch", response.prs.pageInfo.endCursor,
-        );
-      }
-    } catch (err) {
-      if (isUnauthorizedError(err)) {
-        recordUnauthorized(splitState, err);
-        throw err;
-      }
-      const { statusCode, message } = extractRejectionError(err);
-      reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode));
-    }
-  }));
+    }),
+    MAX_FALLBACK_SEARCH_CONCURRENCY,
+  );
 
   rethrowIfUnauthorized(settled);
 
@@ -1910,11 +2436,24 @@ export async function fetchPREnrichment(
         if (batchErrorPushed) return;
         batchErrorPushed = true;
         console.warn(`[api] PR enrichment batch ${batchLabel} failed:`, err);
-        captureException(err, { tags: { source: "prEnrichment" } });
+        if (!isSecondaryRateLimitError(err)) {
+          captureException(err, { tags: { source: "prEnrichment" } });
+        }
         errors.push({ repo: `${BACKFILL_ERROR_PREFIX}${batchLabel}`, statusCode, message, retryable });
       };
 
       const fetchBatchWithSplit = async (batchIds: string[]): Promise<void> => {
+        if (isSecondaryRateLimited("graphql")) {
+          if (!batchErrorPushed) {
+            batchErrorPushed = true;
+            errors.push({
+              repo: `${BACKFILL_ERROR_PREFIX}${batchLabel}`,
+              ...makeRateLimitPausedError("enrichment"),
+              retryable: false,
+            });
+          }
+          return;
+        }
         try {
           const response = await octokit.graphql<HeavyBackfillResponse>(HEAVY_PR_BACKFILL_QUERY, {
             ids: batchIds,
@@ -1927,6 +2466,12 @@ export async function fetchPREnrichment(
           ingestBackfillPayload(response, false);
         } catch (err) {
           if (isUnauthorizedError(err)) throw err;
+          if (isSecondaryRateLimitError(err)) {
+            recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+            const { statusCode, message } = extractRejectionError(err);
+            reportBatchFailure(err, statusCode, message, false);
+            return;
+          }
           ingestBackfillPayload(
             extractPartialGraphqlData<HeavyBackfillResponse>(err),
             false,
@@ -1944,7 +2489,7 @@ export async function fetchPREnrichment(
           const { statusCode, message } = extractRejectionError(err);
           const retryable = statusCode === null || statusCode >= 500;
 
-          if (!retryable) {
+          if (!retryable || isSecondaryRateLimited("graphql")) {
             reportBatchFailure(err, statusCode, message, false);
             return;
           }
@@ -1969,6 +2514,8 @@ export async function fetchPREnrichment(
 
           reportBatchFailure(err, statusCode, message, true);
 
+          if (isSecondaryRateLimited("graphql")) return;
+
           try {
             const lightResponse = await octokit.graphql<HeavyBackfillResponse>(LIGHT_PR_BACKFILL_QUERY, {
               ids: remainingIds,
@@ -1977,6 +2524,9 @@ export async function fetchPREnrichment(
             ingestBackfillPayload(lightResponse, true);
           } catch (lightErr) {
             if (isUnauthorizedError(lightErr)) throw lightErr;
+            if (isSecondaryRateLimitError(lightErr)) {
+              recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(lightErr));
+            }
             ingestBackfillPayload(
               extractPartialGraphqlData<HeavyBackfillResponse>(lightErr),
               true,
@@ -2054,6 +2604,13 @@ export interface NodeBodiesFetchResult<K, V> {
   bodies: Map<K, V>;
   /** Requested node IDs belonging to a batch that errored or timed out. */
   failedIds: Set<string>;
+  /**
+   * Requested node IDs not fetched because a GraphQL secondary-rate-limit cooldown
+   * was active or tripped mid-batch. Not failures: they don't count toward the
+   * consecutive-failure notification, and callers shouldn't put them on a per-node
+   * failure cooldown. Omitted when empty.
+   */
+  skippedIds?: Set<string>;
   /** True when any batch short-circuited due to an HTTP 401 response. */
   unauthorized?: boolean;
 }
@@ -2074,6 +2631,8 @@ export interface NodeBodiesFetchResult<K, V> {
  * timeout, rate-limit, and error-reporting plumbing. Leaf sub-batches or
  * non-retryable batches that fail contribute their unresolved ids to `failedIds`
  * so callers can avoid retrying a persistently-failing id on every poll cycle.
+ * Ids skipped because of a secondary-rate-limit cooldown are returned in
+ * `skippedIds`, not `failedIds`.
  */
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters
 async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V>(
@@ -2086,6 +2645,7 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
 ): Promise<NodeBodiesFetchResult<K, V>> {
   const bodies = new Map<K, V>();
   const failedIds = new Set<string>();
+  const skippedIds = new Set<string>();
   if (nodeIds.length === 0) return { bodies, failedIds };
 
   let sawUnauthorized = false;
@@ -2118,6 +2678,10 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
 
     const fetchBatchWithSplit = async (batchIds: string[], isSplitRetry: boolean): Promise<void> => {
       if (sawUnauthorized) return;
+      if (isSecondaryRateLimited("graphql")) {
+        for (const id of batchIds) skippedIds.add(id);
+        return;
+      }
       const controller = new AbortController();
       let timeoutDefused = false;
       let cancelTimeout: (() => void) | undefined;
@@ -2151,13 +2715,24 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
           sawUnauthorized = true;
           return;
         }
+        const isSecondaryRl = isSecondaryRateLimitError(err);
+        if (isSecondaryRl) {
+          recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+        }
         ingestBodyPayload(extractPartialGraphqlData<NodeBodiesResponse<TNode>>(err));
 
         const remainingIds = batchIds.filter((id) => !resolvedNodeIds.has(id));
         if (remainingIds.length === 0) return;
 
+        if (isSecondaryRl) {
+          // Rate-limited, not a node or batch failure: don't count it or report it to Sentry.
+          for (const id of remainingIds) skippedIds.add(id);
+          console.warn(`[api] ${source} batch paused by secondary rate limit:`, err);
+          return;
+        }
+
         const { statusCode } = extractRejectionError(err);
-        const retryable = (statusCode === null || statusCode >= 500) && !controller.signal.aborted;
+        const retryable = !isSecondaryRateLimited("graphql") && (statusCode === null || statusCode >= 500) && !controller.signal.aborted;
 
         if (retryable && remainingIds.length > MIN_SPLIT_BATCH_SIZE) {
           const mid = Math.floor(remainingIds.length / 2);
@@ -2191,12 +2766,18 @@ async function fetchNodeBodiesBatched<TNode extends { id?: string | null }, K, V
       if (consecutive >= BODY_FETCH_NOTIFICATION_THRESHOLD) {
         pushNotification(source, notificationMessage, "warning", true, undefined, { silentToast: true });
       }
-    } else {
+    } else if (skippedIds.size === 0) {
+      // A run that only skipped ids learned nothing — leave the failure streak alone.
       resetBodyFetchFailures(source);
     }
   }
 
-  return { bodies, failedIds, ...(sawUnauthorized ? { unauthorized: true } : {}) };
+  return {
+    bodies,
+    failedIds,
+    ...(skippedIds.size > 0 ? { skippedIds } : {}),
+    ...(sawUnauthorized ? { unauthorized: true } : {}),
+  };
 }
 
 // ── Dashboard issue body fetch ────────────────────────────────────────────────
@@ -2453,6 +3034,7 @@ export function resetPREnrichmentCache(): void {
   _enrichmentCacheGen++;
   _prEnrichmentCache.clear();
   resetBodyFetchFailures();
+  resetSearchSplitCache();
 }
 
 export function invalidatePREnrichmentCacheForRepos(repoFullNames: Iterable<string>): void {
@@ -2628,23 +3210,44 @@ export async function fetchIssuesAndPullRequests(
     ? fetchPREnrichment(octokit, mainNodeIds)
     : Promise.resolve({ enrichments: new Map<number, PREnrichmentData>(), errors: [] as ApiError[] });
 
-  // Tracked user searches — scoped to normalRepos only. Monitored repos are already
-  // covered by graphqlUnfilteredSearch (all open items, no user qualifier), so running
-  // involves: on them would duplicate work and add spurious surfacedBy annotations.
-  // Bot users get both base and [bot] variant searches for coverage.
-  const trackedSearchTasks: { login: string; promise: Promise<LightSearchResult> }[] = [];
+  // Tracked user searches — scoped to normalRepos only and paced through a
+  // bounded worker pool (MAX_TRACKED_SEARCH_CONCURRENCY) so multiple tracked
+  // users/bots don't trigger a GraphQL CPU burst that trips secondary rate limits.
+  // Bot users probe both base and `[bot]` variants initially; if strictly one
+  // variant matches items while the other is empty, remember the active variant
+  // for 30 minutes (manual `force` refresh re-probes both).
+  const trackedSearchSpecs: { login: string; queryLogin: string; botVariant?: BotVariantPreference; botHintKey?: string }[] = [];
   if (hasTrackedUsers && normalRepos.length > 0) {
     for (const u of trackedUsers!) {
-      trackedSearchTasks.push({ login: u.login, promise: graphqlLightCombinedSearch(octokit, normalRepos, u.login, "globalUserSearch", normalReposSplitState) });
       if (u.type === "bot") {
-        const botVariant = `${u.login}[bot]`;
-        trackedSearchTasks.push({ login: u.login, promise: graphqlLightCombinedSearch(octokit, normalRepos, botVariant, "globalUserSearch", normalReposSplitState) });
+        if (u.login.endsWith("[bot]")) {
+          trackedSearchSpecs.push({ login: u.login, queryLogin: u.login });
+        } else {
+          const botHintKey = makeSearchHintKey(u.login.toLowerCase(), normalRepos);
+          const preferred = force ? null : getTtlEntry(_botVariantHints, botHintKey);
+          if (preferred !== "bot") {
+            trackedSearchSpecs.push({ login: u.login, queryLogin: u.login, botVariant: "base", botHintKey });
+          }
+          if (preferred !== "base") {
+            trackedSearchSpecs.push({ login: u.login, queryLogin: `${u.login}[bot]`, botVariant: "bot", botHintKey });
+          }
+        }
+      } else {
+        trackedSearchSpecs.push({ login: u.login, queryLogin: u.login });
       }
     }
   }
-  const trackedSearchPromise = trackedSearchTasks.length > 0
-    ? Promise.allSettled(trackedSearchTasks.map((t) => t.promise))
-    : Promise.resolve([] as PromiseSettledResult<LightSearchResult>[]);
+  const trackedSearchPromise: Promise<PromiseSettledResult<LightSearchResult>[]> =
+    trackedSearchSpecs.length === 0
+      ? Promise.resolve([])
+      : pooledAllSettled(
+          trackedSearchSpecs.map((spec) => () =>
+            graphqlLightCombinedSearch(
+              octokit, normalRepos, spec.queryLogin, "globalUserSearch", normalReposSplitState,
+            ),
+          ),
+          MAX_TRACKED_SEARCH_CONCURRENCY,
+        );
 
   // Unfiltered search for monitored repos — runs in parallel with tracked searches
   const unfilteredPromise = monitoredReposList.length > 0
@@ -2682,18 +3285,43 @@ export async function fetchIssuesAndPullRequests(
 
   // Merge tracked user results and collect new (delta) node IDs for both
   // monitored repo PRs (added above) and tracked user PRs (added below).
-  if (trackedSearchTasks.length > 0) {
+  if (trackedSearchSpecs.length > 0) {
     const settled = trackedResults;
+    const botProbeCounts = new Map<string, { base?: number; bot?: number; hadError: boolean }>();
     for (let i = 0; i < settled.length; i++) {
       const result = settled[i];
-      const trackedLogin = trackedSearchTasks[i].login;
+      const spec = trackedSearchSpecs[i];
+      const trackedLogin = spec.login;
       if (result.status === "fulfilled") {
         allErrors.push(...result.value.errors);
         mergeTrackedUserResults(issueMap, prMap, nodeIdMap, result.value, trackedLogin);
+        if (spec.botHintKey && spec.botVariant) {
+          const entry = botProbeCounts.get(spec.botHintKey) ?? { hadError: false };
+          if (result.value.errors.length > 0) entry.hadError = true;
+          entry[spec.botVariant] = result.value.issues.length + result.value.pullRequests.length;
+          botProbeCounts.set(spec.botHintKey, entry);
+        }
       } else {
         if (isUnauthorizedError(result.reason)) throw result.reason;
         const { statusCode, message } = extractRejectionError(result.reason);
         allErrors.push({ repo: `tracked-user:${trackedLogin}`, statusCode, message, retryable: statusCode === null || statusCode >= 500 });
+        if (spec.botHintKey) {
+          const entry = botProbeCounts.get(spec.botHintKey) ?? { hadError: false };
+          entry.hadError = true;
+          botProbeCounts.set(spec.botHintKey, entry);
+        }
+      }
+    }
+    if (!isSecondaryRateLimited("graphql")) {
+      for (const [hintKey, counts] of botProbeCounts) {
+        if (counts.hadError || counts.base === undefined || counts.bot === undefined) continue;
+        if (counts.bot > 0 && counts.base === 0) {
+          setTtlEntry(_botVariantHints, hintKey, "bot");
+        } else if (counts.base > 0 && counts.bot === 0) {
+          setTtlEntry(_botVariantHints, hintKey, "base");
+        } else {
+          _botVariantHints.delete(hintKey);
+        }
       }
     }
   }
@@ -3012,10 +3640,31 @@ export async function fetchWorkflowRuns(
   const targetRunsPerRepo = maxWorkflows * maxRuns;
   const perPage = Math.min(Math.max(targetRunsPerRepo + 5, 20), 100);
 
+  if (repos.length === 0) {
+    return { workflowRuns: [], errors: [] };
+  }
+  if (isSecondaryRateLimited("rest")) {
+    return {
+      workflowRuns: [],
+      errors: [{ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false }],
+    };
+  }
+
   const RUNS_CONCURRENCY = 20;
   let sawUnauthorized = false;
+  let recordedRateLimitError = false;
+  /** Returns true (and records one paused error per call) when the REST cooldown is active. */
+  const pausedByRateLimit = (): boolean => {
+    if (!isSecondaryRateLimited("rest")) return false;
+    if (!recordedRateLimitError) {
+      recordedRateLimitError = true;
+      allErrors.push({ repo: "workflow-runs", ...makeRateLimitPausedError("workflow run fetches"), retryable: false });
+    }
+    return true;
+  };
   const tasks = repos.map((repo) => async () => {
     if (sawUnauthorized) return;
+    if (pausedByRateLimit()) return;
     // Skip repos known to have zero workflow runs (cached empty result)
     if (_emptyActionRepos.has(repo.fullName)) return;
 
@@ -3025,6 +3674,7 @@ export async function fetchWorkflowRuns(
     try {
       // Paginate until we have enough runs or exhaust results
       while (rawRuns.length < targetRunsPerRepo) {
+        if (pausedByRateLimit()) return;
         const result = await cachedRequest(
           octokit,
           `runs2:${repo.fullName}:p${page}`,
@@ -3044,6 +3694,9 @@ export async function fetchWorkflowRuns(
     } catch (err) {
       if (isUnauthorizedError(err)) {
         sawUnauthorized = true;
+      }
+      if (isSecondaryRateLimitError(err)) {
+        recordSecondaryRateLimit("rest", extractRetryAfterSeconds(err));
       }
       throw err;
     }
@@ -3123,6 +3776,7 @@ export async function fetchHotPRStatus(
 ): Promise<{ results: Map<number, HotPRStatusUpdate>; hadErrors: boolean }> {
   const results = new Map<number, HotPRStatusUpdate>();
   if (nodeIds.length === 0) return { results, hadErrors: false };
+  if (isSecondaryRateLimited("graphql")) return { results, hadErrors: true };
 
   // Same batch size as heavy backfill: HOT_PR_STATUS_QUERY requests the same
   // mergeStateStatus + statusCheckRollup fields that time out at larger batch sizes.
@@ -3158,21 +3812,38 @@ export async function fetchHotPRStatus(
     }
   };
 
-  const settled = await Promise.allSettled(batches.map(async (batch) => {
-    const response = await octokit.graphql<HotPRStatusResponse>(HOT_PR_STATUS_QUERY, { ids: batch, request: { apiSource: "hotPRStatus" } });
-    if (response.rateLimit) {
-      updateGraphqlRateLimit(response.rateLimit);
-    }
-    ingestHotNodes(response.nodes);
-  }));
+  const settled = await pooledAllSettled(
+    batches.map((batch) => async () => {
+      if (isSecondaryRateLimited("graphql")) {
+        hadErrors = true;
+        return;
+      }
+      try {
+        const response = await octokit.graphql<HotPRStatusResponse>(HOT_PR_STATUS_QUERY, { ids: batch, request: { apiSource: "hotPRStatus" } });
+        if (response.rateLimit) {
+          updateGraphqlRateLimit(response.rateLimit);
+        }
+        ingestHotNodes(response.nodes);
+      } catch (err) {
+        if (isSecondaryRateLimitError(err)) {
+          recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+        }
+        throw err;
+      }
+    }),
+    MAX_FALLBACK_SEARCH_CONCURRENCY,
+  );
 
   for (const s of settled) {
     if (s.status === "rejected") {
       // Token is invalid — let the caller trigger re-auth instead of retrying forever.
       if (isUnauthorizedError(s.reason)) throw s.reason;
+      if (isSecondaryRateLimitError(s.reason)) {
+        recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(s.reason));
+      }
       hadErrors = true;
       console.warn("[hot-poll] PR status batch failed:", s.reason);
-      if (options?.reportToSentry) {
+      if (options?.reportToSentry && !isSecondaryRateLimitError(s.reason)) {
         captureException(s.reason, { tags: { source: "hot-poll-pr-batch" } });
       }
       // Salvage nodes GraphQL resolved before the batch errored so stale/pending

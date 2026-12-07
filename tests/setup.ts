@@ -60,4 +60,11 @@ afterEach(() => {
     originalClearTimeout(id);
   }
   pendingTimers.clear();
+  // secondary-rate-limit.ts persists cooldowns in sessionStorage and restores them at
+  // module load, so a cooldown from one test would otherwise survive vi.resetModules().
+  try {
+    sessionStorage.removeItem("github-tracker:secondary-rate-limit");
+  } catch {
+    // sessionStorage unavailable in this environment
+  }
 });

@@ -5,6 +5,7 @@ import {
   fetchOrgs,
   fetchRepos,
   fetchWorkflowRuns,
+  fetchDashboardIssueBodies,
   validateGitHubUser,
   fetchPREnrichment,
   fetchHotPRStatus,
@@ -21,17 +22,22 @@ import {
   evictPREnrichmentCacheNode,
   HEAVY_BACKFILL_BATCH_SIZE,
   MIN_SPLIT_BATCH_SIZE,
+  SEARCH_REPO_BATCH_SIZE,
   MIN_SEARCH_REPO_SPLIT_SIZE,
   MAX_FALLBACK_SEARCH_CONCURRENCY,
+  MAX_TRACKED_SEARCH_CONCURRENCY,
+  resetSearchSplitCache,
   SPLIT_SUPPRESSION_BATCH_THRESHOLD,
   MIN_ENRICHMENT_CACHE_TTL_MS,
   setPREnrichmentCacheRefreshInterval,
   type RepoRef,
 } from "../../src/app/services/api";
 import { APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION } from "../../src/app/services/github";
+import { resetSecondaryRateLimit, isSecondaryRateLimited, recordSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
 import { clearCache } from "../../src/app/stores/cache";
 import { pushNotification } from "../../src/app/lib/errors";
 import { makePullRequest } from "../helpers/factories";
+import { makeSecondaryRateLimitError, waitUntilRateLimited } from "../helpers/secondary-rate-limit";
 
 import orgsFixture from "../fixtures/github-orgs.json";
 import reposFixture from "../fixtures/github-repos.json";
@@ -108,6 +114,7 @@ const testRepo: RepoRef = {
 beforeEach(async () => {
   await clearCache();
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
   vi.resetAllMocks();
 });
 
@@ -678,6 +685,79 @@ describe("fetchWorkflowRuns pagination", () => {
   });
 });
 
+// ── fetchWorkflowRuns secondary rate limit mid-flight ─────────────────────────
+
+describe("fetchWorkflowRuns secondary rate limit mid-flight", () => {
+  function makeRawRuns(count: number, startId: number) {
+    return Array.from({ length: count }, (_, i) => ({
+      id: startId + i,
+      name: `Workflow ${(i % 5) + 1}`,
+      status: "completed",
+      conclusion: "success",
+      event: "push",
+      workflow_id: 1001 + (i % 5),
+      head_sha: `sha-${startId + i}`,
+      head_branch: "main",
+      run_number: startId + i,
+      html_url: `https://github.com/octocat/x/actions/runs/${startId + i}`,
+      created_at: "2024-01-15T09:00:00Z",
+      updated_at: "2024-01-15T09:10:00Z",
+    }));
+  }
+
+  it("skips queued repos beyond the 20-wide pool and reports one paused error after an early repo hits a secondary limit", async () => {
+    const repos: RepoRef[] = Array.from({ length: 25 }, (_, i) => ({
+      owner: "octocat",
+      name: `rl-repo-${i}`,
+      fullName: `octocat/rl-repo-${i}`,
+    }));
+    const requestedRepos: string[] = [];
+    const octokit = {
+      request: vi.fn(async (_route: string, params?: unknown) => {
+        const { repo } = params as { repo: string };
+        requestedRepos.push(repo);
+        if (repo === "rl-repo-0") throw makeSecondaryRateLimitError();
+        await waitUntilRateLimited("rest");
+        return { data: { workflow_runs: makeRawRuns(1, 100), total_count: 1 }, headers: {} };
+      }),
+      paginate: { iterator: vi.fn() },
+    };
+
+    const res = await fetchWorkflowRuns(octokit as never, repos, 5, 3);
+
+    expect(isSecondaryRateLimited("rest")).toBe(true);
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+    for (let i = 20; i < 25; i++) expect(requestedRepos).not.toContain(`rl-repo-${i}`);
+    expect(res.errors.filter((e) => /pausing workflow run fetches/.test(e.message))).toHaveLength(1);
+  });
+
+  it("does not request later pages once another repo hits a secondary limit", async () => {
+    // maxWorkflows=5, maxRuns=25 -> target 125 runs, per_page 100, so each repo wants page 2.
+    const repos: RepoRef[] = [
+      { owner: "octocat", name: "rl-a", fullName: "octocat/rl-a" },
+      { owner: "octocat", name: "rl-b", fullName: "octocat/rl-b" },
+    ];
+    const pagesRequested: string[] = [];
+    const octokit = {
+      request: vi.fn(async (_route: string, params?: unknown) => {
+        const { repo, page } = params as { repo: string; page: number };
+        pagesRequested.push(`${repo}:p${page}`);
+        if (repo === "rl-a" && page === 2) throw makeSecondaryRateLimitError();
+        if (repo === "rl-b") await waitUntilRateLimited("rest");
+        return { data: { workflow_runs: makeRawRuns(100, page * 1000), total_count: 150 }, headers: {} };
+      }),
+      paginate: { iterator: vi.fn() },
+    };
+
+    const res = await fetchWorkflowRuns(octokit as never, repos, 5, 25);
+
+    expect(pagesRequested).toContain("rl-a:p2");
+    expect(pagesRequested).toContain("rl-b:p1");
+    expect(pagesRequested).not.toContain("rl-b:p2");
+    expect(res.errors.filter((e) => /pausing workflow run fetches/.test(e.message))).toHaveLength(1);
+  });
+});
+
 // ── validateGitHubUser — bot login and type detection (C1) ───────────────────
 
 function makeUserOctokit(userData: {
@@ -874,11 +954,13 @@ describe("fetchIssuesAndPullRequests — monitoredRepos", () => {
         const vars = variables as Record<string, unknown>;
         if (vars.issueQ) queriesUsed.push(vars.issueQ as string);
         if (vars.prQ) queriesUsed.push(vars.prQ as string);
+        if (vars.invQ) queriesUsed.push(vars.invQ as string);
+        if (vars.q) queriesUsed.push(vars.q as string);
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           // Also handle regular combined search format
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -927,10 +1009,12 @@ describe("fetchIssuesAndPullRequests — all repos monitored (edge case)", () =>
       async (_query: string, variables: unknown) => {
         const vars = variables as Record<string, unknown>;
         if (vars.issueQ) queriesUsed.push(vars.issueQ as string);
+        if (vars.invQ) queriesUsed.push(vars.invQ as string);
+        if (vars.q) queriesUsed.push(vars.q as string);
         return {
           issues: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [issueNode] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1011,19 +1095,16 @@ describe("fetchIssuesAndPullRequests — cross-feature: monitored repo + bot tra
             rateLimit: { limit: 5000, remaining: 4990, resetAt: new Date(Date.now() + 3600000).toISOString() },
           };
         }
-        // Bot tracked user search on normal repos returns botIssueNode
-        if (typeof vars.issueQ === "string" && vars.issueQ.includes("involves:dependabot")) {
+        // Bot tracked user search on normal repos returns botIssueNode (1-alias INVOLVED_SEARCH_QUERY)
+        if (typeof vars.q === "string" && vars.q.includes("involves:dependabot")) {
           return {
-            issues: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [botIssueNode] },
-            prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-            prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [botIssueNode] },
             rateLimit: { limit: 5000, remaining: 4985, resetAt: new Date(Date.now() + 3600000).toISOString() },
           };
         }
         // Main user search returns nothing
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1123,7 +1204,7 @@ describe("fetchIssuesAndPullRequests — unfiltered search error handling", () =
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1158,7 +1239,7 @@ describe("fetchIssuesAndPullRequests — unfiltered search error handling", () =
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1219,7 +1300,7 @@ describe("fetchIssuesAndPullRequests — unfiltered search error handling", () =
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1254,11 +1335,12 @@ describe("fetchIssuesAndPullRequests — all monitored + tracked users skips inv
       async (_query: string, variables: unknown) => {
         const vars = variables as Record<string, unknown>;
         if (vars.issueQ) queriesUsed.push(vars.issueQ as string);
-        if (vars.prInvQ) queriesUsed.push(vars.prInvQ as string);
+        if (vars.invQ) queriesUsed.push(vars.invQ as string);
+        if (vars.q) queriesUsed.push(vars.q as string);
         return {
           issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: new Date(Date.now() + 3600000).toISOString() },
         };
@@ -1932,6 +2014,26 @@ describe("fetchPREnrichment — 25-node chunking, binary splitting, and light fa
     ]);
   });
 
+  it("reports a secondary rate limit as a non-retryable batch failure without sending it to Sentry", async () => {
+    const sentrySpy = vi.mocked(Sentry.captureException);
+    const octokit = makeOctokit(
+      async () => ({ data: {} }),
+      async () => {
+        throw makeSecondaryRateLimitError();
+      }
+    );
+
+    const nodeIds = Array.from({ length: 25 }, (_, i) => `PR_${i + 1}`);
+    const { errors } = await fetchPREnrichment(octokit as never, nodeIds);
+
+    expect(octokit.graphql).toHaveBeenCalledTimes(1);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(sentrySpy).not.toHaveBeenCalled();
+    expect(errors).toEqual([
+      expect.objectContaining({ repo: "backfill-batch-1/1", statusCode: 403, retryable: false }),
+    ]);
+  });
+
   it("falls back to LIGHT_PR_BACKFILL_QUERY when a <= 6 leaf batch fails HEAVY_PR_BACKFILL_QUERY, setting checkStatusStale: true and preserving prior checkStatus in fallbackToPreviousEnrichment", async () => {
     const sentrySpy = vi.mocked(Sentry.captureException);
     const queriesExecuted: string[] = [];
@@ -2517,13 +2619,13 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
       async (_query: string, variables?: unknown) => {
         const vars = (variables ?? {}) as Record<string, unknown>;
         if ("ids" in vars) return { nodes: [makeHeavyPR()] };
-        for (const key of ["issueQ", "prInvQ", "prRevQ", "prQ"]) {
+        for (const key of ["invQ", "prRevQ", "issueQ", "prQ"]) {
           if (typeof vars[key] === "string") searchQueries.push(vars[key]);
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prs: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -2534,8 +2636,8 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
       monitoredRepos: [monitoredRepo],
     });
 
-    // 3 light-search queries (issues, involves, review-requested) + 2 unfiltered (issues, prs)
-    expect(searchQueries.length).toBeGreaterThanOrEqual(5);
+    // 2 light-search queries (merged involved, review-requested) + 2 unfiltered (issues, prs)
+    expect(searchQueries.length).toBeGreaterThanOrEqual(4);
     expect(searchQueries.some((q) => q.includes("review-requested:octocat"))).toBe(true);
     expect(searchQueries.some((q) => q.includes("repo:org/monitored") && !q.includes("involves:"))).toBe(true);
     for (const q of searchQueries) {
@@ -2574,8 +2676,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -2611,8 +2712,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           return { nodes: [makeHeavyPR()] };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: {
+          involved: {
             issueCount: 1,
             pageInfo: { hasNextPage: false, endCursor: null },
             nodes: [makeLightPR({ updatedAt: currentUpdatedAt })],
@@ -2745,8 +2845,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -2822,8 +2921,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -2943,8 +3041,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 3, pageInfo: { hasNextPage: false, endCursor: null }, nodes: lightForkPRs },
+          involved: { issueCount: 3, pageInfo: { hasNextPage: false, endCursor: null }, nodes: lightForkPRs },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -3025,8 +3122,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -3081,8 +3177,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           throw Object.assign(new Error("Search 502"), { status: 502 });
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: {
+          involved: {
             issueCount: includeMainPr ? 1 : 0,
             pageInfo: { hasNextPage: false, endCursor: null },
             nodes: includeMainPr ? [makeLightPR()] : [],
@@ -3146,8 +3241,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           return { nodes: [makeHeavyPR()] };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -3207,8 +3301,7 @@ describe("fetchIssuesAndPullRequests — settled-PR enrichment cache", () => {
           return { nodes: [makeHeavyPR()] };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPR()] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -3320,12 +3413,11 @@ describe("401 propagation and non-5xx retryability", () => {
         callCount++;
         if (callCount === 1) {
           return {
-            issues: {
+            involved: {
               issueCount: 150,
               pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
               nodes: [],
             },
-            prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
             prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           };
         }
@@ -3394,8 +3486,7 @@ describe("401 propagation and non-5xx retryability", () => {
           };
         }
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: {
+          involved: {
             issueCount: 1,
             pageInfo: { hasNextPage: false, endCursor: null },
             nodes: [
@@ -3557,8 +3648,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     };
   }
 
-  it("falls back from a 502 combined light search (retries: 0) to 3 individual queries and preserves viewerReviewRequested", async () => {
-    const repos = makeRepos(24);
+  it("falls back from a 502 combined light search (retries: 0) to 2 individual queries and preserves viewerReviewRequested", async () => {
+    const repos = makeRepos(20);
     const seenRetries: Array<{ kind: string; retries: number | undefined }> = [];
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
@@ -3570,17 +3661,23 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         seenRetries.push({ kind: "combined", retries: vars.request?.retries });
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
       seenRetries.push({ kind: "single", retries: vars.request?.retries });
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(101)] } };
-      }
       if (q.includes("involves:")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(201)] } };
+        return {
+          search: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              { __typename: "Issue", ...makeIssueNode(101) },
+              { __typename: "PullRequest", ...makeLightPRNode(201) },
+            ],
+          },
+        };
       }
       if (q.includes("review-requested:")) {
         return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(202)] } };
@@ -3595,37 +3692,113 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([201, 202]);
     expect(result.pullRequests.find((p) => p.id === 202)?.viewerReviewRequested).toBe(true);
     expect(result.pullRequests.find((p) => p.id === 201)?.viewerReviewRequested).toBe(false);
-    // Combined query and splittable (> MIN_SEARCH_REPO_SPLIT_SIZE) individual queries pass retries: 0
-    expect(seenRetries[0]).toEqual({ kind: "combined", retries: 0 });
-    expect(seenRetries.slice(1)).toEqual([
-      { kind: "single", retries: 0 },
+    // Combined query and both single-alias fallback queries pass retries: 0
+    expect(seenRetries).toEqual([
+      { kind: "combined", retries: 0 },
       { kind: "single", retries: 0 },
       { kind: "single", retries: 0 },
     ]);
   });
 
+  describe("search-window warning on the single-alias fallback path", () => {
+    const windowWarning = expect.stringMatching(/GitHub search returns only the first 1,000/);
+    const pageInfo = { hasNextPage: false, endCursor: null };
+
+    beforeEach(() => {
+      vi.mocked(pushNotification).mockClear();
+    });
+
+    /** Combined query 502s (retryable); each single-alias query reports the given issueCount. */
+    function makeFallbackOctokit(counts: { mixed: number; reviewRequested: number }) {
+      return makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+        const vars = variables as { q?: string; ids?: string[] };
+        if (vars.ids) {
+          return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+        }
+        if (query.includes("involved: search(")) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        const q = vars.q ?? "";
+        if (q.includes("involves:")) {
+          return {
+            search: {
+              issueCount: counts.mixed,
+              pageInfo,
+              nodes: [
+                { __typename: "Issue", ...makeIssueNode(101) },
+                { __typename: "PullRequest", ...makeLightPRNode(201) },
+              ],
+            },
+          };
+        }
+        if (q.includes("review-requested:")) {
+          return { search: { issueCount: counts.reviewRequested, pageInfo, nodes: [makeLightPRNode(202)] } };
+        }
+        throw new Error(`Unexpected query: ${q}`);
+      });
+    }
+
+    it("warns that items are hidden when the fallback's mixed (involves:) alias matched more than 1,000 items", async () => {
+      const octokit = makeFallbackOctokit({ mixed: 1200, reviewRequested: 1 });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(result.errors).toEqual([]);
+      expect(result.issues.map((i) => i.id)).toEqual([101]);
+      expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("does not warn when only the review-requested (kind: pr) alias matched more than 1,000 items", async () => {
+      const octokit = makeFallbackOctokit({ mixed: 1000, reviewRequested: 1200 });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(result.errors).toEqual([]);
+      expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([201, 202]);
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("does not warn for an unfiltered (monitored repos) search that matched more than 1,000 items", async () => {
+      const monitored = [{ owner: "org", name: "monitored", fullName: "org/monitored" }];
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+        const vars = variables as { ids?: string[] };
+        if (vars.ids) return { nodes: [] };
+        return {
+          issues: { issueCount: 1200, pageInfo, nodes: [makeIssueNode(701, "org/monitored")] },
+          prs: { issueCount: 1200, pageInfo, nodes: [] },
+          rateLimit: { limit: 5000, remaining: 4999, resetAt: "2026-01-01T01:00:00Z" },
+        };
+      });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, monitored, "octocat", {
+        monitoredRepos: monitored,
+      });
+
+      expect(result.errors).toEqual([]);
+      expect(result.issues.map((i) => i.id)).toEqual([701]);
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+  });
+
   it("binary-splits a failing individual search alias down to <= MIN_SEARCH_REPO_SPLIT_SIZE on CORS-masked Failed to fetch", async () => {
-    const repos = makeRepos(24);
-    const prInvChunkSizes: number[] = [];
+    const repos = makeRepos(20);
+    const invChunkSizes: number[] = [];
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string; ids?: string[] };
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw new TypeError("Failed to fetch");
       }
       const q = vars.q ?? "";
       const repoCount = countRepoQualifiers(q);
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
-      }
       if (q.includes("review-requested:")) {
         return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
       }
       if (q.includes("involves:")) {
-        prInvChunkSizes.push(repoCount);
+        invChunkSizes.push(repoCount);
         if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
           throw new TypeError("Failed to fetch");
         }
@@ -3635,7 +3808,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
           search: {
             issueCount: 1,
             pageInfo: { hasNextPage: false, endCursor: null },
-            nodes: [makeLightPRNode(prId, `octocat/repo-${firstRepoMatch?.[1] ?? 0}`)],
+            nodes: [{ __typename: "PullRequest", ...makeLightPRNode(prId, `octocat/repo-${firstRepoMatch?.[1] ?? 0}`) }],
           },
         };
       }
@@ -3645,9 +3818,9 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
     expect(result.errors).toEqual([]);
-    // 24 -> [12, 12] -> [6, 6, 6, 6]
-    expect(prInvChunkSizes).toEqual([24, 12, 12, 6, 6, 6, 6]);
-    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([300, 306, 312, 318]);
+    // 20 -> [10, 10]
+    expect(invChunkSizes).toEqual([20, 10, 10]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([300, 310]);
   });
 
   it("unlocks remaining alias splits when the first probe split succeeds on smaller halves", async () => {
@@ -3658,7 +3831,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
@@ -3668,11 +3841,17 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(400 + firstRepo)] } };
-      }
       if (q.includes("involves:")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(500 + firstRepo)] } };
+        return {
+          search: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              { __typename: "Issue", ...makeIssueNode(400 + firstRepo) },
+              { __typename: "PullRequest", ...makeLightPRNode(500 + firstRepo) },
+            ],
+          },
+        };
       }
       return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(600 + firstRepo)] } };
     });
@@ -3685,7 +3864,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("caps probe splits during a broad outage and records a single batch error", async () => {
-    const repos = makeRepos(36);
+    const repos = makeRepos(20);
     let graphqlCalls = 0;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
@@ -3695,8 +3874,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // 1 combined + 3 individual (36 repos) + head and tail leaf probes (10 repos each) = 6 total; no further fan-out
-    expect(graphqlCalls).toBe(6);
+    // 1 combined + 2 individual (20 repos) + head and tail leaf probes (10 repos each) = 5 total; no further fan-out
+    expect(graphqlCalls).toBe(5);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
     ]);
@@ -3719,15 +3898,15 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     let calls401 = 0;
     const octokit401 = makeOctokit(async () => ({ data: [], headers: {} }), async (query) => {
       calls401++;
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       throw Object.assign(new Error("Bad credentials"), { status: 401 });
     });
 
     await expect(fetchIssuesAndPullRequests(octokit401 as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
-    // 1 combined + 3 concurrent single-alias fallbacks, all of which hit 401
-    expect(calls401).toBe(4);
+    // 1 combined + at most MAX_FALLBACK_SEARCH_CONCURRENCY single-alias fallbacks before queued waiters see 401
+    expect(calls401).toBe(1 + MAX_FALLBACK_SEARCH_CONCURRENCY);
   });
 
   it("falls back and splits repo chunks on 502 in graphqlUnfilteredSearch (monitoredRepos)", async () => {
@@ -3766,27 +3945,27 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("awaits an in-flight probe split across multiple top-level chunks and unlocks splitting when the probe succeeds", async () => {
-    // 70 repos -> 2 top-level chunks: 50 + 20. Both chunks fail combined + full-chunk singles;
+    // 36 repos -> 2 top-level chunks: 20 + 16. Both chunks fail combined + full-chunk singles;
     // chunk 1 starts the probe split while chunk 2 awaits it, then both chunks split and recover.
-    const repos = makeRepos(70);
+    const repos = makeRepos(36);
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string; ids?: string[] };
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
       const repoCount = countRepoQualifiers(q);
-      // Fail anything > 15 repos so chunk 1 (50 -> 25 -> 12/13) and chunk 2 (20 -> 10/10) both need splitting
-      if (repoCount > 15) {
+      // Fail anything > 10 repos so chunk 1 (20 -> 10/10) and chunk 2 (16 -> 8/8) both need splitting
+      if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(900 + firstRepo)] } };
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(900 + firstRepo) }] } };
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
     });
@@ -3794,9 +3973,9 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
     expect(result.errors).toEqual([]);
-    // Both chunk 1 (repos 0..49) and chunk 2 (repos 50..69) must have recovered issues
-    expect(result.issues.some((i) => i.id < 950)).toBe(true);
-    expect(result.issues.some((i) => i.id >= 950)).toBe(true);
+    // Both chunk 1 (repos 0..19) and chunk 2 (repos 20..35) must have recovered issues
+    expect(result.issues.some((i) => i.id < 920)).toBe(true);
+    expect(result.issues.some((i) => i.id >= 920)).toBe(true);
   });
 
   it("paginates follow-up pages on fallback single-alias queries and preserves viewerReviewRequested", async () => {
@@ -3807,7 +3986,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
@@ -3850,20 +4029,20 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
       if (vars.cursor) {
         page2Called = true;
       }
-      if (q.startsWith("is:issue ")) {
+      if (q.includes("involves:")) {
         const partialErr = Object.assign(new Error("Partial GraphQL timeout"), {
           data: {
             search: {
               issueCount: 2,
               pageInfo: { hasNextPage: true, endCursor: "should-not-paginate" },
-              nodes: [makeIssueNode(1101)],
+              nodes: [{ __typename: "Issue", ...makeIssueNode(1101) }],
             },
           },
         });
@@ -3882,13 +4061,13 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("bounds fallback probing to one chunk across multiple top-level chunks during a broad outage and reports errors for each chunk", async () => {
-    // 70 repos -> 2 top-level chunks (50 + 20)
-    const repos = makeRepos(70);
+    // 36 repos -> 2 top-level chunks (20 + 16)
+    const repos = makeRepos(36);
     const singleChunkSizes: number[] = [];
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string };
-      if (!query.includes("prInvolves: search(") && vars.q) {
+      if (!query.includes("involved: search(") && vars.q) {
         singleChunkSizes.push(countRepoQualifiers(vars.q));
       }
       throw Object.assign(new Error("Bad Gateway"), { status: 502 });
@@ -3896,10 +4075,10 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // Only one chunk evaluates the fallback (3 full-chunk singles + head and tail leaf probes of 10);
+    // Only one chunk evaluates the fallback (2 full-chunk singles + head and tail leaf probes of 10);
     // the other waits on the gate and reports the combined error without sending its own singles.
     expect(singleChunkSizes.filter((n) => n === MIN_SEARCH_REPO_SPLIT_SIZE)).toHaveLength(2);
-    expect(singleChunkSizes).toHaveLength(5);
+    expect(singleChunkSizes).toHaveLength(4);
     expect(result.errors.map((e) => e.repo).toSorted()).toEqual(["light-batch-1/2", "light-batch-2/2"]);
   });
 
@@ -3909,22 +4088,21 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const smallOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string; request?: { retries?: number } };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         smallRetries.push({ kind: "combined", retries: vars.request?.retries });
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       smallRetries.push({ kind: "single", retries: vars.request?.retries });
-      if ((vars.q ?? "").startsWith("is:issue ")) {
+      if ((vars.q ?? "").includes("involves:")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
     });
 
     const smallResult = await fetchIssuesAndPullRequests(smallOctokit as never, smallRepos, "octocat");
-    // 1 combined (retries: 0) + 3 individual leaf calls (retries: 0), no probe/split
+    // 1 combined (retries: 0) + 2 individual leaf calls (retries: 0), no probe/split
     expect(smallRetries).toEqual([
       { kind: "combined", retries: 0 },
-      { kind: "single", retries: 0 },
       { kind: "single", retries: 0 },
       { kind: "single", retries: 0 },
     ]);
@@ -3937,11 +4115,11 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     const leafRetries: Array<number | undefined> = [];
     const splitOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string; request?: { retries?: number } };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
-      if (q.includes("involves:") && q.startsWith("is:pr ")) {
+      if (q.includes("involves:")) {
         const size = countRepoQualifiers(q);
         if (size > MIN_SEARCH_REPO_SPLIT_SIZE) {
           throw Object.assign(new Error("Bad Gateway"), { status: 502 });
@@ -3957,30 +4135,29 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("recovers remaining repos and aliases when a leaf probe fails after another chunk resolves", async () => {
-    // 65 repos -> chunk 1 (50: repo-0..repo-49) and chunk 2 (15: repo-50..repo-64).
+    // 35 repos -> chunk 1 (20: repo-0..repo-19) and chunk 2 (15: repo-20..repo-34).
     // Chunk 1 starts leaf probe on repo-0..repo-9 which hits a slow outlier (fails 502),
     // while chunk 2 resolves cleanly (flipping anyResolved = true). Chunk 1 must still
-    // recover repo-10..repo-49 and the other aliases instead of abandoning the whole chunk.
-    const repos = makeRepos(65);
+    // recover repo-10..repo-19 and the review-requested alias instead of abandoning the whole chunk.
+    const repos = makeRepos(35);
     let signalProbeStarted!: () => void;
     const probeStarted = new Promise<void>((r) => { signalProbeStarted = r; });
     let releaseProbe!: () => void;
     const probeGate = new Promise<void>((r) => { releaseProbe = r; });
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
-      const vars = variables as { q?: string; issueQ?: string; ids?: string[] };
+      const vars = variables as { q?: string; invQ?: string; ids?: string[] };
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
-        const issueQ = vars.issueQ ?? "";
-        if (issueQ.includes("repo:octocat/repo-50")) {
+      if (query.includes("involved: search(")) {
+        const invQ = vars.invQ ?? "";
+        if (invQ.includes("repo:octocat/repo-20")) {
           // Wait until chunk 1's leaf probe is in flight, then resolve chunk 2 (sets anyResolved = true)
           await probeStarted;
           queueMicrotask(() => releaseProbe());
           return {
-            issues: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1250, "octocat/repo-50")] },
-            prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(1220, "octocat/repo-20") }] },
             prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           };
         }
@@ -3988,21 +4165,21 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       }
       const q = vars.q ?? "";
       const repoCount = countRepoQualifiers(q);
-      // Chunk 1 full-50 singles fail
-      if (repoCount > 25) {
+      // Chunk 1 full-20 singles fail
+      if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       // Chunk 1 leaf probe (repo-0..repo-9) signals chunk 2, waits for chunk 2 to resolve, then fails 502
-      if (q.startsWith("is:issue ") && q.includes("repo:octocat/repo-0") && repoCount === MIN_SEARCH_REPO_SPLIT_SIZE) {
+      if (q.includes("involves:") && q.includes("repo:octocat/repo-0") && repoCount === MIN_SEARCH_REPO_SPLIT_SIZE) {
         signalProbeStarted();
         await probeGate;
         throw Object.assign(new Error("Slow monorepo 502"), { status: 502 });
       }
       const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1200 + firstRepo)] } };
-      }
       if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(1200 + firstRepo) }] } };
+      }
+      if (q.includes("review-requested:")) {
         return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeLightPRNode(1300 + firstRepo)] } };
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
@@ -4010,9 +4187,9 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // Chunk 2 issue (1250), chunk 1 remaining issues (repo-10..repo-49 -> 1210/1230), and chunk 1 PRs recovered
-    expect(result.issues.map((i) => i.id)).toContain(1250);
-    expect(result.issues.some((i) => i.id >= 1210 && i.id < 1250)).toBe(true);
+    // Chunk 2 issue (1220), chunk 1 remaining issues (repo-10..repo-19 -> 1210), and chunk 1 review-requested PRs recovered
+    expect(result.issues.map((i) => i.id)).toContain(1220);
+    expect(result.issues.some((i) => i.id >= 1210 && i.id < 1220)).toBe(true);
     expect(result.pullRequests.some((p) => p.id >= 1300)).toBe(true);
     // The failed leaf probe still records a batch error for chunk 1
     expect(result.errors).toEqual([
@@ -4025,10 +4202,10 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
-      if ((vars.q ?? "").startsWith("is:issue ")) {
+      if ((vars.q ?? "").includes("involves:")) {
         throw Object.assign(new Error("Malformed partial"), {
           status: 422,
           data: { search: { nodes: null } },
@@ -4044,7 +4221,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("shares outage suppression across main and tracked-user searches over normalRepos", async () => {
-    const repos = makeRepos(36);
+    const repos = makeRepos(20);
     let graphqlCalls = 0;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
@@ -4059,9 +4236,9 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       ],
     });
 
-    // Main user: 1 combined + 3 singles + 2 leaf probes (head + tail) = 6 calls (confirms outage).
+    // Main user: 1 combined + 2 singles + 2 leaf probes (head + tail) = 5 calls (confirms outage).
     // The 3 tracked searches (alice, khepri-bot, khepri-bot[bot]) skip the combined queries entirely.
-    expect(graphqlCalls).toBe(6);
+    expect(graphqlCalls).toBe(5);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
@@ -4085,8 +4262,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       ],
     });
 
-    // Main user: 1 combined + 3 leaf-sized singles = 4 calls; tracked search makes none.
-    expect(graphqlCalls).toBe(4);
+    // Main user: 1 combined + 2 leaf-sized singles = 3 calls; tracked search makes none.
+    expect(graphqlCalls).toBe(3);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
@@ -4094,8 +4271,8 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("recovers healthy repos in a single chunk when one slow repo fails the head probe slice", async () => {
-    // 30 repos -> one chunk, so no other chunk can flip anyResolved. Any query containing repo-0 502s.
-    const repos = makeRepos(30);
+    // 20 repos -> one chunk, so no other chunk can flip anyResolved. Any query containing repo-0 502s.
+    const repos = makeRepos(20);
     const slowRepo = /repo:octocat\/repo-0(\s|$)/;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
@@ -4103,7 +4280,7 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
       if (vars.ids) {
         return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
@@ -4111,39 +4288,38 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1400 + firstRepo, `octocat/repo-${firstRepo}`)] } };
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(1400 + firstRepo, `octocat/repo-${firstRepo}`) }] } };
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
     });
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    // The head slice (repo-0..9) fails, the tail (repo-20..29) resolves, and the middle (repo-10..19) is recovered.
+    // The head slice (repo-0..9) fails, the tail (repo-10..19) resolves and recovers repo-10.
     const issueIds = result.issues.map((i) => i.id);
     expect(issueIds).toContain(1410);
-    expect(issueIds).toContain(1420);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 502, retryable: true }),
     ]);
   });
 
   it("bounds in-flight fallback queries when splitting across many chunks", async () => {
-    const repos = makeRepos(1000);
+    const repos = makeRepos(200);
     let inFlight = 0;
     let peak = 0;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string; ids?: string[] };
       if (vars.ids) return { nodes: [] };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       inFlight++;
       peak = Math.max(peak, inFlight);
       await new Promise((resolve) => setTimeout(resolve, 1));
       inFlight--;
-      if (countRepoQualifiers(vars.q ?? "") > 13) {
+      if (countRepoQualifiers(vars.q ?? "") > 10) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
@@ -4161,17 +4337,14 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
-      if (q.startsWith("is:issue ")) {
+      if (q.includes("involves:")) {
         throw Object.assign(new Error("Partial GraphQL timeout"), {
-          data: { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1500)] } },
+          data: { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(1500) }] } },
         });
-      }
-      if (q.includes("review-requested:")) {
-        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
       }
       throw Object.assign(new Error("Bad Gateway"), { status: 502 });
     });
@@ -4190,16 +4363,16 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string; cursor?: string | null; request?: { retries?: number } };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
-      if (q.startsWith("is:issue ") && vars.cursor) {
+      if (q.includes("involves:") && vars.cursor) {
         pageRetries.push(vars.request?.retries);
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 2, pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [makeIssueNode(1600)] } };
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 2, pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [{ __typename: "Issue", ...makeIssueNode(1600) }] } };
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
     });
@@ -4215,16 +4388,16 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
   it("does not split on non-retryable 403 inside fallback searches and records retryable: false", async () => {
     const repos = makeRepos(20);
-    let prInvCalls = 0;
+    let invCalls = 0;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
       const vars = variables as { q?: string };
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       const q = vars.q ?? "";
-      if (q.includes("involves:") && q.startsWith("is:pr ")) {
-        prInvCalls++;
+      if (q.includes("involves:")) {
+        invCalls++;
         throw Object.assign(new Error("Forbidden"), { status: 403 });
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
@@ -4232,20 +4405,20 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
 
     const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
 
-    expect(prInvCalls).toBe(1);
+    expect(invCalls).toBe(1);
     expect(result.errors).toEqual([
       expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
     ]);
   });
 
   it("propagates 401 from the gate-holding chunk to waiting chunks without extra fallback calls", async () => {
-    // 70 repos -> 2 top-level chunks (50 + 20). Both combined queries 502; chunk 1 holds the gate
-    // and hits 401 on its 3 singles. Chunk 2 must rethrow that 401 immediately without firing singles.
-    const repos = makeRepos(70);
+    // 36 repos -> 2 top-level chunks (20 + 16). Both combined queries 502; chunk 1 holds the gate
+    // and hits 401 on its 2 singles. Chunk 2 must rethrow that 401 immediately without firing singles.
+    const repos = makeRepos(36);
     let singleCalls = 0;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query) => {
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
       singleCalls++;
@@ -4253,27 +4426,26 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     });
 
     await expect(fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
-    expect(singleCalls).toBe(3);
+    expect(singleCalls).toBe(MAX_FALLBACK_SEARCH_CONCURRENCY);
   });
 
   it("does not fall back or split on GraphQL RATE_LIMITED or non-partial GraphqlResponseError even after anyResolved", async () => {
-    // 70 repos -> 2 chunks (50 + 20). Chunk 1 succeeds (setting anyResolved = true);
+    // 36 repos -> 2 chunks (20 + 16). Chunk 1 succeeds (setting anyResolved = true);
     // chunk 2 hits @octokit/plugin-throttling's GraphQL Rate Limit Exceeded (no .status).
-    const repos = makeRepos(70);
+    const repos = makeRepos(36);
     let chunk2Calls = 0;
 
     const rateLimitOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
-      const vars = variables as { issueQ?: string; q?: string };
-      const q = vars.issueQ ?? vars.q ?? "";
-      if (q.includes("repo:octocat/repo-50")) {
+      const vars = variables as { invQ?: string; q?: string };
+      const q = vars.invQ ?? vars.q ?? "";
+      if (q.includes("repo:octocat/repo-20")) {
         chunk2Calls++;
         const res = { data: { errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] } };
         throw Object.assign(new Error("GraphQL Rate Limit Exceeded"), { response: res, data: res.data });
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         return {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
         };
       }
@@ -4306,33 +4478,33 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("does not falsely declare a global outage when a small trailing chunk fails first in a multi-chunk search", async () => {
-    // 51 repos -> chunk 1 (50 healthy repos) + chunk 2 (1 slow repo: repo-50).
+    // 21 repos -> chunk 1 (20 healthy repos) + chunk 2 (1 slow repo: repo-20).
     // Chunk 2's combined query fails immediately and acquires the gate first; chunk 1's combined
     // query fails slightly later. Chunk 2 must not declare an outage and drop chunk 1.
-    const repos = makeRepos(51);
+    const repos = makeRepos(21);
     let releaseChunk1!: () => void;
     const chunk1Gate = new Promise<void>((r) => { releaseChunk1 = r; });
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
-      const vars = variables as { issueQ?: string; q?: string; ids?: string[] };
+      const vars = variables as { invQ?: string; q?: string; ids?: string[] };
       if (vars.ids) return { nodes: [] };
-      const q = vars.issueQ ?? vars.q ?? "";
-      if (q.includes("repo:octocat/repo-50")) {
+      const q = vars.invQ ?? vars.q ?? "";
+      if (q.includes("repo:octocat/repo-20")) {
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
-      if (query.includes("prInvolves: search(")) {
+      if (query.includes("involved: search(")) {
         // Delay chunk 1 so chunk 2 (1 repo) completes its entire fallback first
         await chunk1Gate;
         throw Object.assign(new Error("Bad Gateway"), { status: 502 });
       }
-      if (q.startsWith("is:issue ")) {
-        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [makeIssueNode(1700)] } };
+      if (q.includes("involves:")) {
+        return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(1700) }] } };
       }
       return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
     });
 
     const resultPromise = fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
-    // Give chunk 2 time to finish its combined + 3 leaf-sized fallback queries
+    // Give chunk 2 time to finish its combined + 2 leaf-sized fallback queries
     await new Promise((r) => setTimeout(r, 10));
     releaseChunk1();
     const result = await resultPromise;
@@ -4344,20 +4516,19 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
   });
 
   it("short-circuits queued post-anyResolved fallback splits when a 401 occurs", async () => {
-    // 250 repos -> 5 chunks. Chunk 1 succeeds (anyResolved = true); chunks 2-5 fail combined (502)
-    // and enter fallback (12 concurrent alias calls, exceeding MAX_FALLBACK_SEARCH_CONCURRENCY = 10).
+    // 100 repos -> 5 chunks of 20. Chunk 1 succeeds (anyResolved = true); chunks 2-5 fail combined (502)
+    // and enter fallback (8 concurrent alias calls, exceeding MAX_FALLBACK_SEARCH_CONCURRENCY = 2).
     // The first fallback call throws 401; queued calls waiting for slots must not execute.
-    const repos = makeRepos(250);
+    const repos = makeRepos(100);
     let fallbackCalls = 0;
 
     const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
-      const vars = variables as { issueQ?: string; q?: string };
-      const q = vars.issueQ ?? vars.q ?? "";
-      if (query.includes("prInvolves: search(")) {
+      const vars = variables as { invQ?: string; q?: string };
+      const q = vars.invQ ?? vars.q ?? "";
+      if (query.includes("involved: search(")) {
         if (q.includes("repo:octocat/repo-0")) {
           return {
-            issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-            prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
             prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           };
         }
@@ -4371,5 +4542,714 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
     await expect(fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).rejects.toMatchObject({ status: 401 });
     // At most the initial concurrent batch (<= MAX_FALLBACK_SEARCH_CONCURRENCY) started before 401 short-circuited waiters
     expect(fallbackCalls).toBeLessThanOrEqual(MAX_FALLBACK_SEARCH_CONCURRENCY);
+  });
+
+  it("short-circuits remaining tracked searches, splits, and backfill when a secondary rate limit is hit", async () => {
+    resetSecondaryRateLimit();
+    const repos = makeRepos(20);
+    let graphqlCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      throw Object.assign(
+        new Error("You have exceeded a secondary rate limit. Please wait a few minutes before you try again."),
+        { status: 403, response: { status: 403, headers: { "retry-after": "60" } } },
+      );
+    });
+
+    try {
+      const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+        trackedUsers: [
+          { login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" },
+          { login: "khepri-bot", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "bot" },
+        ],
+      });
+
+      // Only the very first combined call should hit GitHub; all tracked searches short-circuit immediately
+      expect(graphqlCalls).toBe(1);
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      expect(result.errors.some((e) => /secondary rate limit/i.test(e.message))).toBe(true);
+
+      // fetchPREnrichment also short-circuits while secondary rate limit cooldown is active
+      const enrichRes = await fetchPREnrichment(octokit as never, ["PR_1", "PR_2"]);
+      expect(graphqlCalls).toBe(1);
+      expect(enrichRes.errors).toHaveLength(1);
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("remembers working fallback chunk size so subsequent polls skip doomed combined 502 queries", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    const repos = makeRepos(20);
+    let combinedCalls = 0;
+    const singleSizes: number[] = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("involved: search(")) {
+        combinedCalls++;
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      const q = vars.q ?? "";
+      const size = countRepoQualifiers(q);
+      singleSizes.push(size);
+      if (size > 10) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    // Poll 1: hits combined 502 once, splits down to 10-repo chunks and learns maxChunkSize <= 10
+    const poll1 = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(poll1.errors).toEqual([]);
+    expect(combinedCalls).toBe(1);
+
+    singleSizes.length = 0;
+    // Poll 2: skips combined query completely and goes straight to <= 10-repo single-alias queries
+    const poll2 = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(poll2.errors).toEqual([]);
+    expect(combinedCalls).toBe(1);
+    expect(singleSizes.length).toBeGreaterThan(0);
+    expect(singleSizes.every((s) => s <= 10)).toBe(true);
+  });
+
+  it("uses 1-alias INVOLVED_SEARCH_QUERY for [bot] variants on happy path and splits directly into halves on 502", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    const repos = makeRepos(20);
+    const botQueries: Array<{ hasReviewReq: boolean; repoCount: number }> = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; invQ?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      if (query.includes("involved: search(")) {
+        return {
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      const q = vars.q ?? "";
+      if (q.includes("khepri-bot[bot]")) {
+        const repoCount = countRepoQualifiers(q);
+        botQueries.push({ hasReviewReq: query.includes("prReviewReq"), repoCount });
+        if (repoCount > MIN_SEARCH_REPO_SPLIT_SIZE) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        const firstRepo = Number(q.match(/repo:octocat\/repo-(\d+)/)?.[1] ?? 0);
+        return {
+          search: {
+            issueCount: 1,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ __typename: "PullRequest", ...makeLightPRNode(1800 + firstRepo) }],
+          },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [
+        { login: "khepri-bot", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "bot" },
+      ],
+    });
+
+    expect(result.errors).toEqual([]);
+    // 1 initial 20-repo INVOLVED_SEARCH_QUERY (502) -> splits straight into 10 + 10 (no duplicate 20-repo call, no prReviewReq)
+    expect(botQueries).toEqual([
+      { hasReviewReq: false, repoCount: 20 },
+      { hasReviewReq: false, repoCount: 10 },
+      { hasReviewReq: false, repoCount: 10 },
+    ]);
+    expect(result.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([1800, 1810]);
+  });
+
+  it("prunes empty tracked-bot variant on subsequent polls and re-probes both on force refresh", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    const repos = makeRepos(5);
+    const queriedLogins: string[] = [];
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; invQ?: string; ids?: string[] };
+      if (vars.ids) {
+        return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      }
+      const q = vars.invQ ?? vars.q ?? "";
+      const loginMatch = q.match(/involves:([^\s]+)/);
+      if (loginMatch) queriedLogins.push(loginMatch[1]);
+
+      if (query.includes("involved: search(")) {
+        return {
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      // Only khepri-bot[bot] returns items; bare khepri-bot returns 0
+      if (q.includes("involves:khepri-bot[bot]")) {
+        return {
+          search: {
+            issueCount: 1,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ __typename: "PullRequest", ...makeLightPRNode(1901) }],
+          },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const bot = { login: "khepri-bot", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "bot" as const };
+
+    // Poll 1: probes both khepri-bot and khepri-bot[bot]
+    await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", { trackedUsers: [bot] });
+    expect(queriedLogins).toContain("khepri-bot");
+    expect(queriedLogins).toContain("khepri-bot[bot]");
+
+    // Poll 2: skips empty bare khepri-bot, queries only khepri-bot[bot]
+    queriedLogins.length = 0;
+    await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", { trackedUsers: [bot] });
+    expect(queriedLogins).not.toContain("khepri-bot");
+    expect(queriedLogins).toContain("khepri-bot[bot]");
+
+    // Force refresh: re-probes both variants
+    queriedLogins.length = 0;
+    await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", { trackedUsers: [bot], force: true });
+    expect(queriedLogins).toContain("khepri-bot");
+    expect(queriedLogins).toContain("khepri-bot[bot]");
+  });
+
+  it("caps concurrent tracked-user searches at MAX_TRACKED_SEARCH_CONCURRENCY and batches 36 repos into SEARCH_REPO_BATCH_SIZE = 20 chunks", async () => {
+    resetSearchSplitCache();
+    resetSecondaryRateLimit();
+    expect(SEARCH_REPO_BATCH_SIZE).toBe(20);
+    const repos = makeRepos(36);
+    const mainChunkSizes: number[] = [];
+    let inFlightTracked = 0;
+    let peakTracked = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { invQ?: string; q?: string };
+      const q = vars.invQ ?? vars.q ?? "";
+      const isMain = q.includes("involves:octocat");
+      if (isMain) {
+        mainChunkSizes.push(countRepoQualifiers(q));
+      } else {
+        inFlightTracked++;
+        if (inFlightTracked > peakTracked) peakTracked = inFlightTracked;
+        await new Promise((r) => setTimeout(r, 10));
+        inFlightTracked--;
+      }
+      if (query.includes("involved: search(")) {
+        return {
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [
+        { login: "user1", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" },
+        { login: "user2", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: null, type: "user" },
+        { login: "bot1", avatarUrl: "https://avatars.githubusercontent.com/u/3", name: null, type: "bot" },
+        { login: "bot2", avatarUrl: "https://avatars.githubusercontent.com/u/4", name: null, type: "bot" },
+      ],
+    });
+
+    expect(mainChunkSizes.toSorted((a, b) => b - a)).toEqual([20, 16]);
+    expect(peakTracked).toBeGreaterThan(0);
+    expect(peakTracked).toBeLessThanOrEqual(MAX_TRACKED_SEARCH_CONCURRENCY);
+  });
+
+  it("pre-existing secondary rate limit cooldown prevents any search call from firing", async () => {
+    resetSecondaryRateLimit();
+    recordSecondaryRateLimit("graphql", 60);
+    let graphqlCalls = 0;
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      graphqlCalls++;
+      return {};
+    });
+
+    try {
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(5), "octocat", {
+        monitoredRepos: makeRepos(2),
+      });
+      expect(graphqlCalls).toBe(0);
+      expect(result.errors.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("stops paginateGraphQLSearch mid-pagination on HTTP 429 and activates secondary rate limit cooldown", async () => {
+    const repos = makeRepos(5);
+    let pageCalls = 0;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { cursor?: string | null; ids?: string[] };
+      if (vars.ids) return { nodes: [] };
+      if (query.includes("involved: search(")) {
+        return {
+          involved: {
+            issueCount: 150,
+            pageInfo: { hasNextPage: true, endCursor: "page-2" },
+            nodes: [{ __typename: "Issue", ...makeIssueNode(2001) }],
+          },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      pageCalls++;
+      expect(vars.cursor).toBe("page-2");
+      throw Object.assign(new Error("Too Many Requests"), {
+        status: 429,
+        response: { status: 429, headers: { "retry-after": "45" } },
+      });
+    });
+
+    const result = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(pageCalls).toBe(1);
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(result.issues.map((i) => i.id)).toEqual([2001]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 429, retryable: false }),
+    ]);
+  });
+
+  it("tightens hinted fallback chunk size on subsequent 502, re-attempts combined after 30m TTL, and covers unfilteredSearch hints + mid-flight 429", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T12:00:00Z"));
+    try {
+      const repos = makeRepos(20);
+      let combinedCalls = 0;
+      let maxAllowedSize = 20;
+      const singleSizes: number[] = [];
+
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+        const vars = variables as { q?: string; ids?: string[] };
+        if (vars.ids) return { nodes: [] };
+        if (query.includes("involved: search(")) {
+          combinedCalls++;
+          if (combinedCalls === 1) throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+          return {
+            involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          };
+        }
+        const size = countRepoQualifiers(vars.q ?? "");
+        singleSizes.push(size);
+        if (size > maxAllowedSize) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      });
+
+      // Poll 1: combined 502s, single-alias succeeds at 20 -> caches hint = 20
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(1);
+
+      // Poll 2: 20 now 502s -> hinted fallback splits 20 -> 10+10 and tightens hint to 10
+      maxAllowedSize = 10;
+      singleSizes.length = 0;
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(1);
+      expect(singleSizes).toContain(10);
+
+      // Poll 3: uses tightened hint = 10 directly (no 20-repo calls, no combined calls)
+      singleSizes.length = 0;
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(1);
+      expect(singleSizes.every((s) => s === 10)).toBe(true);
+
+      // Advance past 30-minute TTL -> re-attempts combined query and succeeds
+      vi.advanceTimersByTime(31 * 60 * 1000);
+      expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+      expect(combinedCalls).toBe(2);
+
+      // Monitored repos (graphqlUnfilteredSearch): learns hint on 502, reuses on poll 2, and stops on mid-flight 429
+      resetSearchSplitCache();
+      resetSecondaryRateLimit();
+      let unfilteredCombined = 0;
+      let throw429 = false;
+      const monRepos = makeRepos(20);
+      const monOctokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+        const vars = variables as { q?: string; ids?: string[] };
+        if (vars.ids) return { nodes: [] };
+        if (throw429) {
+          throw Object.assign(new Error("Too Many Requests"), { status: 429 });
+        }
+        if (query.includes("prs: search(")) {
+          unfilteredCombined++;
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        if (countRepoQualifiers(vars.q ?? "") > 10) {
+          throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        }
+        return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+      });
+
+      expect((await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos })).errors).toEqual([]);
+      expect(unfilteredCombined).toBe(1);
+      // Poll 2 uses hinted single-alias path without hitting UNFILTERED_SEARCH_QUERY again
+      expect((await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos })).errors).toEqual([]);
+      expect(unfilteredCombined).toBe(1);
+      // Mid-flight 429 triggers cooldown
+      throw429 = true;
+      const rlRes = await fetchIssuesAndPullRequests(monOctokit as never, monRepos, "octocat", { monitoredRepos: monRepos });
+      expect(isSecondaryRateLimited("graphql")).toBe(true);
+      expect(rlRes.errors).toEqual([expect.objectContaining({ statusCode: 429, retryable: false })]);
+    } finally {
+      resetSecondaryRateLimit();
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles tracked-bot edge cases: login already ending in [bot], error preserving probe, both-active clearing hint, and leaf-sized [bot] 502", async () => {
+    const repos = makeRepos(5);
+
+    // 1. Login already ending in [bot] must query once as dependabot[bot] (never dependabot[bot][bot])
+    const seenBotQueries: string[] = [];
+    const octokit1 = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; invQ?: string };
+      const q = vars.invQ ?? vars.q ?? "";
+      if (q.includes("dependabot")) seenBotQueries.push(q);
+      if (query.includes("involved: search(")) {
+        return {
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+    await fetchIssuesAndPullRequests(octokit1 as never, repos, "octocat", {
+      trackedUsers: [{ login: "dependabot[bot]", avatarUrl: "", name: null, type: "bot" }],
+    });
+    expect(seenBotQueries).toHaveLength(1);
+    expect(seenBotQueries[0]).toContain("involves:dependabot[bot]");
+    expect(seenBotQueries[0]).not.toContain("[bot][bot]");
+
+    // 2. Transient error on base variant must NOT prune it on the next poll; leaf-sized [bot] 502 makes 1 call
+    resetSearchSplitCache();
+    let failBase = true;
+    let baseCalls = 0;
+    let botLeaf502Calls = 0;
+    let failBotLeaf = false;
+    let returnBaseItem = false;
+    const botUser = { login: "khepri-bot", avatarUrl: "", name: null, type: "bot" as const };
+    const octokit2 = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+      const vars = variables as { q?: string; invQ?: string; ids?: string[] };
+      if (vars.ids) return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      const q = vars.invQ ?? vars.q ?? "";
+      if (q.includes("involves:khepri-bot ")) {
+        baseCalls++;
+        if (failBase) throw Object.assign(new Error("Forbidden"), { status: 403 });
+        return {
+          involved: {
+            issueCount: returnBaseItem ? 1 : 0,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: returnBaseItem ? [{ __typename: "Issue", ...makeIssueNode(2101) }] : [],
+          },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      if (q.includes("involves:khepri-bot[bot]")) {
+        botLeaf502Calls++;
+        if (failBotLeaf) throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        return {
+          search: {
+            issueCount: 1,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{ __typename: "PullRequest", ...makeLightPRNode(2102) }],
+          },
+        };
+      }
+      return {
+        involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    });
+
+    // Poll 1: base fails 403 while [bot] succeeds -> must NOT cache "bot" hint
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(baseCalls).toBe(1);
+
+    // Poll 2: base succeeds with 0 items while [bot] has 1 item -> caches "bot" hint
+    failBase = false;
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(baseCalls).toBe(2);
+
+    // Poll 3 (force: true): both variants return items -> clears hint so Poll 4 checks both again
+    returnBaseItem = true;
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser], force: true });
+    expect(baseCalls).toBe(3);
+    await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(baseCalls).toBe(4);
+
+    // Leaf-sized (<= 10) [bot] 502 makes exactly 1 call without re-entering fallback
+    botLeaf502Calls = 0;
+    failBotLeaf = true;
+    const leafErrRes = await fetchIssuesAndPullRequests(octokit2 as never, repos, "octocat", { trackedUsers: [botUser] });
+    expect(botLeaf502Calls).toBe(1);
+    expect(leafErrRes.errors).toEqual([expect.objectContaining({ statusCode: 502, retryable: true })]);
+  });
+
+  it("routes mixed nodes without __typename via PR field heuristic and supports executeInvolvedOnlyQuery pagination + partial salvage", async () => {
+    const repos = makeRepos(5);
+    let partialBot = false;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query, variables) => {
+      const vars = variables as { q?: string; cursor?: string | null; ids?: string[] };
+      if (vars.ids) return { nodes: vars.ids.map((id) => makeHeavyNode(Number(id.replace("PR_", "")))) };
+      if (query.includes("involved: search(")) {
+        // Mixed nodes deliberately omitting __typename
+        return {
+          involved: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [makeIssueNode(2201), makeLightPRNode(2202)],
+          },
+          prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        };
+      }
+      if ((vars.q ?? "").includes("involves:renovate[bot]")) {
+        if (partialBot) {
+          throw Object.assign(new Error("Partial bot timeout"), {
+            data: {
+              search: {
+                issueCount: 1,
+                pageInfo: { hasNextPage: true, endCursor: "ignored" },
+                nodes: [makeLightPRNode(2205)],
+              },
+            },
+          });
+        }
+        if (!vars.cursor) {
+          return {
+            search: {
+              issueCount: 2,
+              pageInfo: { hasNextPage: true, endCursor: "bot-p2" },
+              nodes: [makeLightPRNode(2203)],
+            },
+          };
+        }
+        expect(vars.cursor).toBe("bot-p2");
+        return {
+          search: {
+            issueCount: 2,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [makeLightPRNode(2204)],
+          },
+        };
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.issues.map((i) => i.id)).toEqual([2201]);
+    expect(res.pullRequests.map((p) => p.id).toSorted((a, b) => a - b)).toEqual([2202, 2203, 2204]);
+
+    // Partial salvage on executeInvolvedOnlyQuery keeps node 2205 and records retryable error
+    partialBot = true;
+    const partialRes = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
+    });
+    expect(partialRes.pullRequests.map((p) => p.id)).toContain(2205);
+    expect(partialRes.errors).toEqual([expect.objectContaining({ statusCode: null, retryable: true })]);
+  });
+
+  it("propagates real GitHub outage error (never synthetic string) from hinted fallback into splitState.outage and tracked-user errors", async () => {
+    const repos = makeRepos(20);
+    let outageMode = false;
+
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (query) => {
+      if (outageMode) {
+        throw Object.assign(new Error("Upstream 502 Bad Gateway"), { status: 502 });
+      }
+      if (query.includes("involved: search(")) {
+        throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+      }
+      return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } };
+    });
+
+    // Poll 1 learns fallback hint = 20
+    expect((await fetchIssuesAndPullRequests(octokit as never, repos, "octocat")).errors).toEqual([]);
+
+    // Poll 2 runs during a real outage -> hinted fallback must record real 502 message (not synthetic placeholder)
+    outageMode = true;
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "alice", avatarUrl: "", name: null, type: "user" }],
+    });
+    expect(res.errors.length).toBeGreaterThanOrEqual(2);
+    for (const err of res.errors) {
+      expect(err.statusCode).toBe(502);
+      expect(err.message).toBe("Upstream 502 Bad Gateway");
+      expect(err.message).not.toMatch(/Hinted search fallback failed/i);
+    }
+  });
+
+  it("short-circuits runForkPRFallback (marking checkStatusStale) and fetchDashboardIssueBodies during a GraphQL secondary rate limit, but not REST workflow runs", async () => {
+    const repos = makeRepos(2);
+    let forkCalls = 0;
+
+    // 1. Trigger secondary rate limit in tracked user search AFTER main backfill resolved a fork PR
+    const octokit = makeOctokit(async () => ({ data: { workflow_runs: [], total_count: 0 }, headers: {} }), async (query, variables) => {
+      const vars = variables as { ids?: string[]; invQ?: string };
+      if (query.includes("fork0:")) {
+        forkCalls++;
+        return { fork0: { object: { statusCheckRollup: { state: "SUCCESS" } } } };
+      }
+      if (vars.ids) {
+        return {
+          nodes: [
+            {
+              ...makeHeavyNode(2301),
+              headRepository: { owner: { login: "external-fork" }, nameWithOwner: "external-fork/repo-0" },
+              statusCheckRollup: null,
+            },
+          ],
+        };
+      }
+      if ((vars.invQ ?? "").includes("involves:alice")) {
+        throw Object.assign(new Error("You have exceeded a secondary rate limit"), {
+          status: 403,
+          headers: { "retry-after": "90" },
+        });
+      }
+      return {
+        involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "PullRequest", ...makeLightPRNode(2301) }] },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    });
+
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat", {
+      trackedUsers: [{ login: "alice", avatarUrl: "", name: null, type: "user" }],
+    });
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(forkCalls).toBe(0);
+    // Skipped fork PR must be marked checkStatusStale: true so it is not cached as settled
+    expect(res.pullRequests[0].checkStatusStale).toBe(true);
+
+    // 2. fetchDashboardIssueBodies (fetchNodeBodiesBatched) skips GraphQL calls during cooldown
+    let bodyCalls = 0;
+    const bodyOctokit = makeOctokit(async () => ({ data: {} }), async () => {
+      bodyCalls++;
+      return { nodes: [] };
+    });
+    const bodyRes = await fetchDashboardIssueBodies(bodyOctokit as never, ["I_1", "I_2"]);
+    expect(bodyCalls).toBe(0);
+    // Skipped, not failed: no per-node failure cooldown and no failure streak.
+    expect(bodyRes.failedIds.size).toBe(0);
+    expect(bodyRes.skippedIds).toEqual(new Set(["I_1", "I_2"]));
+
+    // 3. A GraphQL cooldown doesn't pause REST workflow run fetches
+    let runsCalls = 0;
+    const runsOctokit = makeOctokit(async () => {
+      runsCalls++;
+      return { data: { workflow_runs: [], total_count: 0 }, headers: {} };
+    });
+    const runsRes = await fetchWorkflowRuns(runsOctokit as never, repos, 5, 5);
+    expect(runsCalls).toBe(repos.length);
+    expect(runsRes.errors).toEqual([]);
+
+    // 4. A REST cooldown does
+    recordSecondaryRateLimit("rest", 60);
+    runsCalls = 0;
+    const pausedRes = await fetchWorkflowRuns(runsOctokit as never, [{ owner: "octocat", name: "paused-repo", fullName: "octocat/paused-repo" }], 5, 5);
+    expect(runsCalls).toBe(0);
+    expect(pausedRes.errors).toEqual([
+      expect.objectContaining({ repo: "workflow-runs", statusCode: 403, retryable: false }),
+    ]);
+  });
+
+  it("activates secondary rate limit cooldown even when an HTTP-200 GraphQL error includes partial data", async () => {
+    const repos = makeRepos(5);
+    const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => {
+      throw Object.assign(new Error("You have exceeded a secondary rate limit"), {
+        headers: { "retry-after": "75" },
+        data: {
+          involved: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "Issue", ...makeIssueNode(2401) }] },
+          prReviewReq: null,
+        },
+      });
+    });
+
+    const res = await fetchIssuesAndPullRequests(octokit as never, repos, "octocat");
+    expect(isSecondaryRateLimited("graphql")).toBe(true);
+    expect(res.issues.map((i) => i.id)).toEqual([2401]);
+    expect(res.errors).toEqual([
+      expect.objectContaining({ repo: "light-batch-1/1", statusCode: 403, retryable: false }),
+    ]);
+  });
+
+  describe("involved search beyond GitHub's 1,000-result window", () => {
+    const windowWarning = expect.stringMatching(/GitHub search returns only the first 1,000/);
+
+    function involvedResponse(issueCount: number) {
+      return {
+        involved: {
+          issueCount,
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [{ __typename: "Issue", ...makeIssueNode(2501) }, { __typename: "PullRequest", ...makeLightPRNode(2502) }],
+        },
+        prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+      };
+    }
+
+    beforeEach(() => {
+      vi.mocked(pushNotification).mockClear();
+    });
+
+    it("warns that items are hidden when the merged involved search matched more than 1,000 items", async () => {
+      // e.g. 600 issues + 600 PRs: neither type reaches SEARCH_RESULT_CAP, but GitHub returns only 1,000 combined.
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) =>
+        (variables as { ids?: string[] }).ids ? { nodes: [] } : involvedResponse(1200),
+      );
+
+      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("does not warn when the involved search matched 1,000 items or fewer", async () => {
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) =>
+        (variables as { ids?: string[] }).ids ? { nodes: [] } : involvedResponse(1000),
+      );
+
+      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
+
+    it("warns for a tracked `[bot]` variant's involved-only search", async () => {
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+        const vars = variables as { ids?: string[]; q?: string };
+        if (vars.ids) return { nodes: [] };
+        if (vars.q?.includes("involves:renovate[bot]")) {
+          return {
+            search: {
+              issueCount: 1500,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ __typename: "PullRequest", ...makeLightPRNode(2601) }],
+            },
+          };
+        }
+        return involvedResponse(1);
+      });
+
+      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat", {
+        trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
+      });
+
+      expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+    });
   });
 });
