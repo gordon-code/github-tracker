@@ -16,7 +16,7 @@ export function rateLimitSkippedMessage(remainingMs: number): string {
 export function pushApiErrors(errors: readonly ApiError[]): void {
   let sawRateLimit = false;
   for (const err of errors) {
-    if (isSecondaryRateLimitMessage(err.message)) {
+    if (err.secondaryRateLimit || isSecondaryRateLimitMessage(err.message)) {
       sawRateLimit = true;
       continue;
     }

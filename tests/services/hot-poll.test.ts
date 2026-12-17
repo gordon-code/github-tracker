@@ -2715,5 +2715,31 @@ describe("fetchHotData secondary rate limit mid-pool", () => {
       expect(isSecondaryRateLimited("graphql")).toBe(false);
       expect(captureException).toHaveBeenCalledWith(error, { tags: { source: "hot-poll-pr-batch" } });
     });
+
+    it("surfaces non-rate-limit errors when one PR status batch hits a secondary limit and a concurrent batch fails with 502", async () => {
+      const error502 = Object.assign(new Error("Bad Gateway"), { status: 502 });
+      let callCount = 0;
+      const octokit = makeOctokit(undefined, async () => {
+        callCount++;
+        if (callCount === 1) throw makeSecondaryRateLimitError();
+        throw error502;
+      });
+      mockGetClient.mockReturnValue(octokit);
+
+      // 35 PRs split into 2 concurrent batches (HEAVY_BACKFILL_BATCH_SIZE = 20, concurrency = 2).
+      const prs = Array.from({ length: 35 }, (_, i) =>
+        makePullRequest({ id: i + 1, checkStatus: "running", enriched: true, nodeId: `PR_${i + 1}` }),
+      );
+      const statusRes = await fetchHotPRStatus(octokit as never, prs.map((p) => p.nodeId!));
+      expect(statusRes.hadErrors).toBe(true);
+      expect(statusRes.hadNonRateLimitErrors).toBe(true);
+
+      resetSecondaryRateLimit();
+      callCount = 0;
+      rebuildHotSets({ ...emptyData, pullRequests: prs });
+      const hotRes = await fetchHotData();
+      expect(hotRes.hadErrors).toBe(true);
+      expect(hotRes.rateLimitOnly).toBe(false);
+    });
   });
 });

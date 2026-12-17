@@ -1553,6 +1553,20 @@ describe("createPollCoordinator", () => {
       expect(rateLimitSkippedMessage(59_200)).toMatch(/will load in 60s$/);
     });
 
+    it("collapses HTTP 429 generic Too Many Requests tagged as secondaryRateLimit while keeping primary-quota 429 distinct", () => {
+      mockPushError.mockClear();
+      mockPushNotification.mockClear();
+      pushApiErrors([
+        { repo: "workflow-runs", statusCode: 429, message: "Too Many Requests", retryable: false, secondaryRateLimit: true },
+        { repo: "light-batch-1/2", statusCode: 429, message: "Too Many Requests", retryable: false, secondaryRateLimit: true },
+        { repo: "org/primary", statusCode: 429, message: "API rate limit exceeded", retryable: false },
+      ]);
+
+      expect(mockPushError.mock.calls).toEqual([["org/primary", "API rate limit exceeded", false]]);
+      expect(mockPushNotification).toHaveBeenCalledTimes(1);
+      expect(mockPushNotification).toHaveBeenCalledWith("rate-limit", rateLimitSkippedMessage(0), "warning", true);
+    });
+
     it("shows one rate-limit warning when a poll cycle's fetchAll resolves with rate-limit errors under several repo labels", async () => {
       mockPushError.mockClear();
       mockPushNotification.mockClear();
@@ -1685,6 +1699,262 @@ describe("createPollCoordinator", () => {
         });
       } finally {
         resetSecondaryRateLimit();
+      }
+    });
+
+    it("arms and extends recovery refresh when fetchAll itself trips a GraphQL cooldown with auto-refresh Off", async () => {
+      vi.useFakeTimers();
+      let calls = 0;
+      const fetchAll = makeFetchAll(async () => {
+        calls++;
+        if (calls === 1) {
+          recordSecondaryRateLimit("graphql", 30);
+          // A second concurrent request extending Retry-After pushes recovery to 60s.
+          recordSecondaryRateLimit("graphql", 60);
+        }
+        return emptyData;
+      });
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Original 30s deadline passes without firing because cooldown was extended to 60s.
+            await vi.advanceTimersByTimeAsync(35_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Extended 60s + 1s buffer triggers automatic recovery refresh.
+            await vi.advanceTimersByTimeAsync(27_000);
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("arms recovery refresh for REST-only cooldowns (both pre-existing and tripped mid-fetch) with auto-refresh Off", async () => {
+      vi.useFakeTimers();
+      recordSecondaryRateLimit("rest", 40);
+      const fetchAll = makeFetchAll();
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(39_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(3_000);
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+
+            // A REST cooldown tripped during a later fetch also arms recovery.
+            recordSecondaryRateLimit("rest", 25);
+            await vi.advanceTimersByTimeAsync(27_000);
+            expect(fetchAll).toHaveBeenCalledTimes(3);
+
+            // When GraphQL has a shorter cooldown than REST, refresh once GraphQL clears
+            // and then re-arm for the remaining REST cooldown.
+            recordSecondaryRateLimit("graphql", 20);
+            recordSecondaryRateLimit("rest", 60);
+            await vi.advanceTimersByTimeAsync(22_000);
+            expect(fetchAll).toHaveBeenCalledTimes(4);
+            await vi.advanceTimersByTimeAsync(41_000);
+            expect(fetchAll).toHaveBeenCalledTimes(5);
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("queues a recovery refresh when the rate-limit retry timer fires while a refresh is still in flight", async () => {
+      vi.useFakeTimers();
+      let resolveFirst!: (data: DashboardData) => void;
+      let calls = 0;
+      const fetchAll = makeFetchAll(() => {
+        calls++;
+        if (calls === 1) {
+          recordSecondaryRateLimit("rest", 10);
+          return new Promise<DashboardData>((resolve) => { resolveFirst = resolve; });
+        }
+        return Promise.resolve(emptyData);
+      });
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Cooldown + 1s buffer expires while the first fetch is still in flight.
+            await vi.advanceTimersByTimeAsync(12_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Completing the in-flight fetch drains pendingRateLimitRecovery immediately.
+            resolveFirst(emptyData);
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("defers pendingRateLimitRecovery when hidden and clears it when a newer cooldown re-arms the timer", async () => {
+      vi.useFakeTimers();
+      let resolveFirst!: (data: DashboardData) => void;
+      let calls = 0;
+      const fetchAll = makeFetchAll(() => {
+        calls++;
+        if (calls === 1) {
+          recordSecondaryRateLimit("rest", 10);
+          return new Promise<DashboardData>((resolve) => { resolveFirst = resolve; });
+        }
+        return Promise.resolve(emptyData);
+      });
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // First retry timer fires while fetchAll is in flight (sets pendingRateLimitRecovery = true).
+            await vi.advanceTimersByTimeAsync(12_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // A newer REST cooldown re-arms the timer and must clear stale pendingRateLimitRecovery.
+            recordSecondaryRateLimit("rest", 60);
+            resolveFirst(emptyData);
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Switch to hidden before the new 60s timer fires: should not poll in background.
+            setDocumentVisible(false);
+            await vi.advanceTimersByTimeAsync(62_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Returning to visible triggers the wake catch-up fetch.
+            setDocumentVisible(true);
+            await vi.advanceTimersByTimeAsync(WAKE_GRACE_MS + 100);
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+          } finally {
+            setDocumentVisible(true);
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not run pendingRateLimitRecovery while tab became hidden before in-flight refresh finished", async () => {
+      vi.useFakeTimers();
+      let resolveFirst!: (data: DashboardData) => void;
+      let calls = 0;
+      const fetchAll = makeFetchAll(() => {
+        calls++;
+        if (calls === 1) {
+          recordSecondaryRateLimit("rest", 10);
+          return new Promise<DashboardData>((resolve) => { resolveFirst = resolve; });
+        }
+        return Promise.resolve(emptyData);
+      });
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Timer fires while visible and in-flight -> pendingRateLimitRecovery = true.
+            await vi.advanceTimersByTimeAsync(12_000);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Tab becomes hidden before fetchAll resolves -> finally must defer to wake catch-up.
+            setDocumentVisible(false);
+            resolveFirst(emptyData);
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Returning to visible triggers wake catch-up fetch.
+            setDocumentVisible(true);
+            await vi.advanceTimersByTimeAsync(WAKE_GRACE_MS + 100);
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+          } finally {
+            setDocumentVisible(true);
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
+      }
+    });
+
+    it("recovers skipped workflow runs when a pre-existing REST cooldown expires while the initial fetch is still in flight", async () => {
+      vi.useFakeTimers();
+      recordSecondaryRateLimit("rest", 10);
+      let resolveFirst!: (data: DashboardData) => void;
+      let calls = 0;
+      const fetchAll = makeFetchAll(() => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<DashboardData>((resolve) => { resolveFirst = resolve; });
+        }
+        return Promise.resolve(emptyData);
+      });
+
+      try {
+        await createRoot(async (dispose) => {
+          const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+          try {
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Pre-existing REST cooldown expires while fetchAll is still running.
+            await vi.advanceTimersByTimeAsync(12_000);
+            expect(isSecondaryRateLimited("rest")).toBe(false);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
+
+            // Resolving the initial fetch drains pendingRateLimitRecovery so workflow runs reload.
+            resolveFirst(emptyData);
+            await flushPromises();
+            expect(fetchAll).toHaveBeenCalledTimes(2);
+          } finally {
+            coordinator.destroy();
+            dispose();
+          }
+        });
+      } finally {
+        resetSecondaryRateLimit();
+        vi.useRealTimers();
       }
     });
   });

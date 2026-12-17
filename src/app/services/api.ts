@@ -840,7 +840,7 @@ async function paginateGraphQLSearch<TResponse extends { search: SearchPageResul
         if (isSecondaryRateLimitError(err)) {
           recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
           const { statusCode, message } = extractRejectionError(err);
-          errors.push({ repo: batchLabel, statusCode, message, retryable: false });
+          errors.push({ repo: batchLabel, statusCode, message, retryable: false, secondaryRateLimit: true });
           break;
         }
         const partial = extractSearchPartialData<TResponse>(err);
@@ -1180,7 +1180,13 @@ async function executeLightCombinedQuery(
       };
       isPartial = true;
       const { statusCode, message } = extractRejectionError(err);
-      errors.push({ repo: errorLabel, statusCode: isSecondaryRl ? (statusCode ?? 403) : null, message, retryable: !isSecondaryRl });
+      errors.push({
+        repo: errorLabel,
+        statusCode: isSecondaryRl ? (statusCode ?? 403) : null,
+        message,
+        retryable: !isSecondaryRl,
+        ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
+      });
     } else {
       throw err;
     }
@@ -1272,7 +1278,13 @@ async function executeInvolvedOnlyQuery(
       response = partial;
       isPartial = true;
       const { statusCode, message } = extractRejectionError(err);
-      errors.push({ repo: errorLabel, statusCode: isSecondaryRl ? (statusCode ?? 403) : null, message, retryable: !isSecondaryRl });
+      errors.push({
+        repo: errorLabel,
+        statusCode: isSecondaryRl ? (statusCode ?? 403) : null,
+        message,
+        retryable: !isSecondaryRl,
+        ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
+      });
     } else {
       throw err;
     }
@@ -1313,7 +1325,7 @@ interface SearchSplitState {
   anyResolved: boolean;
   failedLeafSlices: number;
   outage: { statusCode: number | null; message: string } | null;
-  rateLimitedError: { statusCode: number | null; message: string } | null;
+  rateLimitedError: { statusCode: number | null; message: string; secondaryRateLimit: true } | null;
   unauthorizedError: unknown;
   gate: Promise<void> | null;
 }
@@ -1334,26 +1346,32 @@ function recordRateLimited(
 ): void {
   recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
   if (!splitState.rateLimitedError) {
-    splitState.rateLimitedError = { statusCode, message };
+    splitState.rateLimitedError = { statusCode, message, secondaryRateLimit: true };
   }
 }
 
-function makeRateLimitPausedError(label = "search requests"): { statusCode: number; message: string } {
+function makeRateLimitPausedError(label = "search requests"): { statusCode: number; message: string; secondaryRateLimit: true } {
   return {
     statusCode: 403,
     message: `GitHub secondary rate limit active — pausing ${label} until cooldown expires`,
+    secondaryRateLimit: true,
   };
 }
 
 function getActiveRateLimitError(
   splitState: SearchSplitState,
-): { statusCode: number | null; message: string } | null {
+): { statusCode: number | null; message: string; secondaryRateLimit: true } | null {
   if (splitState.rateLimitedError) return splitState.rateLimitedError;
   if (isSecondaryRateLimited("graphql")) return makeRateLimitPausedError();
   return null;
 }
 
-type BatchErrorReporter = (statusCode: number | null, message: string, retryable: boolean) => void;
+type BatchErrorReporter = (
+  statusCode: number | null,
+  message: string,
+  retryable: boolean,
+  secondaryRateLimit?: boolean,
+) => void;
 
 /**
  * Records at most one error per batch. A later error with a concrete status code
@@ -1362,16 +1380,27 @@ type BatchErrorReporter = (statusCode: number | null, message: string, retryable
  */
 function createBatchErrorReporter(errors: ApiError[], batchLabel: string): BatchErrorReporter {
   let recorded: ApiError | null = null;
-  return (statusCode, message, retryable) => {
+  return (statusCode, message, retryable, secondaryRateLimit) => {
     if (recorded) {
       if (recorded.statusCode === null && statusCode !== null) {
         recorded.statusCode = statusCode;
         recorded.message = message;
         recorded.retryable = retryable;
+        if (secondaryRateLimit) {
+          recorded.secondaryRateLimit = true;
+        } else {
+          delete recorded.secondaryRateLimit;
+        }
       }
       return;
     }
-    recorded = { repo: batchLabel, statusCode, message, retryable };
+    recorded = {
+      repo: batchLabel,
+      statusCode,
+      message,
+      retryable,
+      ...(secondaryRateLimit ? { secondaryRateLimit: true } : {}),
+    };
     errors.push(recorded);
   };
 }
@@ -1411,7 +1440,7 @@ type FallbackSearchAlias =
 
 type SingleSearchOutcome =
   | { ok: true }
-  | { ok: false; statusCode: number | null; message: string; retryable: boolean };
+  | { ok: false; statusCode: number | null; message: string; retryable: boolean; secondaryRateLimit?: boolean };
 
 function settleAndReport(
   settled: PromiseSettledResult<unknown>[],
@@ -1421,7 +1450,12 @@ function settleAndReport(
   for (const outcome of settled) {
     if (outcome.status === "rejected") {
       const { statusCode, message } = extractRejectionError(outcome.reason);
-      reportBatchError(statusCode, message, isRetryableSearchError(outcome.reason, statusCode));
+      reportBatchError(
+        statusCode,
+        message,
+        isRetryableSearchError(outcome.reason, statusCode),
+        isSecondaryRateLimitError(outcome.reason),
+      );
     }
   }
 }
@@ -1434,7 +1468,7 @@ async function runSearchAlias(
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   const activeRl = getActiveRateLimitError(ctx.splitState);
   if (activeRl) {
-    return { ok: false, statusCode: activeRl.statusCode, message: activeRl.message, retryable: false };
+    return { ok: false, statusCode: activeRl.statusCode, message: activeRl.message, retryable: false, secondaryRateLimit: true };
   }
   if (repos.length === 0 || alias.currentCount() >= ctx.cap) {
     return { ok: true };
@@ -1459,7 +1493,7 @@ async function runSearchAlias(
     if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
     const slotRl = getActiveRateLimitError(ctx.splitState);
     if (slotRl) {
-      return { ok: false, statusCode: slotRl.statusCode, message: slotRl.message, retryable: false };
+      return { ok: false, statusCode: slotRl.statusCode, message: slotRl.message, retryable: false, secondaryRateLimit: true };
     }
     type SinglePageResponse = { search: SearchPageResult<TNode>; rateLimit?: GraphQLRateLimit };
     let response: SinglePageResponse;
@@ -1474,7 +1508,7 @@ async function runSearchAlias(
       if (isSecondaryRateLimitError(err)) {
         const { statusCode, message } = extractRejectionError(err);
         recordRateLimited(ctx.splitState, err, statusCode, message);
-        return { ok: false, statusCode, message, retryable: false };
+        return { ok: false, statusCode, message, retryable: false, secondaryRateLimit: true };
       }
       const partial = extractSearchPartialData<SinglePageResponse>(err);
       if (partial && Array.isArray(partial.search?.nodes)) {
@@ -1513,7 +1547,7 @@ async function runSearchAlias(
           ctx.octokit, query, q, ctx.batchLabel, pageErrors,
           processNode, alias.currentCount, ctx.cap, ctx.source, pageInfo.endCursor, 0,
         );
-        for (const e of pageErrors) ctx.reportBatchError(e.statusCode, e.message, e.retryable);
+        for (const e of pageErrors) ctx.reportBatchError(e.statusCode, e.message, e.retryable, e.secondaryRateLimit);
       }
       return { ok: true };
     } catch (err) {
@@ -1524,7 +1558,7 @@ async function runSearchAlias(
       if (isSecondaryRateLimitError(err)) {
         const { statusCode, message } = extractRejectionError(err);
         recordRateLimited(ctx.splitState, err, statusCode, message);
-        return { ok: false, statusCode, message, retryable: false };
+        return { ok: false, statusCode, message, retryable: false, secondaryRateLimit: true };
       }
       const { statusCode, message } = extractRejectionError(err);
       return { ok: false, statusCode, message, retryable: isRetryableSearchError(err, statusCode) };
@@ -1549,7 +1583,7 @@ async function splitRepoSearch(
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   const activeRl = getActiveRateLimitError(ctx.splitState);
   if (activeRl) {
-    ctx.reportBatchError(activeRl.statusCode, activeRl.message, false);
+    ctx.reportBatchError(activeRl.statusCode, activeRl.message, false, true);
     return;
   }
   const mid = Math.floor(repos.length / 2);
@@ -1568,7 +1602,7 @@ async function runSingleSearchWithRepoSplit(
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   const activeRl = getActiveRateLimitError(ctx.splitState);
   if (activeRl) {
-    ctx.reportBatchError(activeRl.statusCode, activeRl.message, false);
+    ctx.reportBatchError(activeRl.statusCode, activeRl.message, false, true);
     return;
   }
   const splittable = repos.length > MIN_SEARCH_REPO_SPLIT_SIZE;
@@ -1577,7 +1611,7 @@ async function runSingleSearchWithRepoSplit(
 
   if (ctx.splitState.unauthorizedError) throw ctx.splitState.unauthorizedError;
   if (getActiveRateLimitError(ctx.splitState)) {
-    ctx.reportBatchError(result.statusCode, result.message, false);
+    ctx.reportBatchError(result.statusCode, result.message, false, result.secondaryRateLimit);
     return;
   }
   if (result.retryable && splittable && ctx.splitState.anyResolved) {
@@ -1585,7 +1619,7 @@ async function runSingleSearchWithRepoSplit(
     return;
   }
 
-  ctx.reportBatchError(result.statusCode, result.message, result.retryable);
+  ctx.reportBatchError(result.statusCode, result.message, result.retryable, result.secondaryRateLimit);
 }
 
 /**
@@ -1626,7 +1660,7 @@ async function searchChunkWithFallback(
       } else {
         sawNonRetryable = true;
       }
-      reportBatchError(statusCode, message, retryable);
+      reportBatchError(statusCode, message, retryable, isSecondaryRateLimitError(outcome.reason));
       continue;
     }
     const res = outcome.value;
@@ -1639,7 +1673,7 @@ async function searchChunkWithFallback(
       retryableFailed.push(aliases[i]);
     } else {
       if (!res.retryable) sawNonRetryable = true;
-      reportBatchError(res.statusCode, res.message, res.retryable);
+      reportBatchError(res.statusCode, res.message, res.retryable, res.secondaryRateLimit);
     }
   }
 
@@ -1674,8 +1708,8 @@ async function searchChunkWithFallback(
         }
       }
     }
-    if (!headRes.ok) reportBatchError(headRes.statusCode, headRes.message, headRes.retryable);
-    if (tailRes && !tailRes.ok) reportBatchError(tailRes.statusCode, tailRes.message, tailRes.retryable);
+    if (!headRes.ok) reportBatchError(headRes.statusCode, headRes.message, headRes.retryable, headRes.secondaryRateLimit);
+    if (tailRes && !tailRes.ok) reportBatchError(tailRes.statusCode, tailRes.message, tailRes.retryable, tailRes.secondaryRateLimit);
 
     if (!splitState.anyResolved && !headRes.ok) {
       const probesRetryable = [headRes, tailRes].every((r) => r === null || r.ok || r.retryable);
@@ -1743,7 +1777,7 @@ async function runFallbackSearches(
   if (splitState.unauthorizedError) throw splitState.unauthorizedError;
   const activeRl = getActiveRateLimitError(splitState);
   if (activeRl) {
-    reportBatchError(activeRl.statusCode, activeRl.message, false);
+    reportBatchError(activeRl.statusCode, activeRl.message, false, true);
     return;
   }
   if (!splitState.anyResolved && splitState.outage) {
@@ -1890,7 +1924,7 @@ async function graphqlLightCombinedSearch(
     return {
       issues: [],
       pullRequests: [],
-      errors: [{ repo: `light-batch-1/${batchCount}`, statusCode: initialRl.statusCode, message: initialRl.message, retryable: false }],
+      errors: [{ repo: `light-batch-1/${batchCount}`, statusCode: initialRl.statusCode, message: initialRl.message, retryable: false, secondaryRateLimit: true }],
     };
   }
 
@@ -1946,14 +1980,14 @@ async function graphqlLightCombinedSearch(
       const batchLabel = `light-batch-${chunkIdx + 1}/${chunks.length}`;
       const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
       let hadBatchError = false;
-      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
+      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable, secondaryRateLimit) => {
         hadBatchError = true;
-        rawReportBatchError(statusCode, message, retryable);
+        rawReportBatchError(statusCode, message, retryable, secondaryRateLimit);
       };
 
       const chunkRl = getActiveRateLimitError(splitState);
       if (chunkRl) {
-        reportBatchError(chunkRl.statusCode, chunkRl.message, false);
+        reportBatchError(chunkRl.statusCode, chunkRl.message, false, true);
         return;
       }
 
@@ -1993,7 +2027,7 @@ async function graphqlLightCombinedSearch(
         const { statusCode, message } = extractRejectionError(err);
         if (isSecondaryRateLimitError(err)) {
           recordRateLimited(splitState, err, statusCode, message);
-          reportBatchError(statusCode, message, false);
+          reportBatchError(statusCode, message, false, true);
           return;
         }
         const retryable = isRetryableSearchError(err, statusCode);
@@ -2053,7 +2087,7 @@ async function graphqlLightCombinedSearch(
           const fallbackInfo = extractRejectionError(fallbackErr);
           if (isSecondaryRateLimitError(fallbackErr)) {
             recordRateLimited(splitState, fallbackErr, fallbackInfo.statusCode, fallbackInfo.message);
-            reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, false);
+            reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, false, true);
             return;
           }
           reportBatchError(fallbackInfo.statusCode, fallbackInfo.message, isRetryableSearchError(fallbackErr, fallbackInfo.statusCode));
@@ -2092,7 +2126,7 @@ async function graphqlUnfilteredSearch(
     return {
       issues: [],
       pullRequests: [],
-      errors: [{ repo: `unfiltered-batch-1/${batchCount}`, statusCode: initialRl.statusCode, message: initialRl.message, retryable: false }],
+      errors: [{ repo: `unfiltered-batch-1/${batchCount}`, statusCode: initialRl.statusCode, message: initialRl.message, retryable: false, secondaryRateLimit: true }],
     };
   }
 
@@ -2123,14 +2157,14 @@ async function graphqlUnfilteredSearch(
       const batchLabel = `unfiltered-batch-${chunkIdx + 1}/${chunks.length}`;
       const rawReportBatchError = createBatchErrorReporter(errors, batchLabel);
       let hadBatchError = false;
-      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable) => {
+      const reportBatchError: BatchErrorReporter = (statusCode, message, retryable, secondaryRateLimit) => {
         hadBatchError = true;
-        rawReportBatchError(statusCode, message, retryable);
+        rawReportBatchError(statusCode, message, retryable, secondaryRateLimit);
       };
 
       const chunkRl = getActiveRateLimitError(splitState);
       if (chunkRl) {
-        reportBatchError(chunkRl.statusCode, chunkRl.message, false);
+        reportBatchError(chunkRl.statusCode, chunkRl.message, false, true);
         return;
       }
 
@@ -2175,11 +2209,11 @@ async function graphqlUnfilteredSearch(
             };
             isPartial = true;
             const { statusCode, message } = extractRejectionError(err);
-            reportBatchError(isSecondaryRl ? (statusCode ?? 403) : null, message, !isSecondaryRl);
+            reportBatchError(isSecondaryRl ? (statusCode ?? 403) : null, message, !isSecondaryRl, isSecondaryRl);
           } else {
             const { statusCode, message } = extractRejectionError(err);
             if (isSecondaryRl) {
-              reportBatchError(statusCode, message, false);
+              reportBatchError(statusCode, message, false, true);
               return;
             }
             const retryable = isRetryableSearchError(err, statusCode);
@@ -2249,7 +2283,7 @@ async function graphqlUnfilteredSearch(
           throw err;
         }
         const { statusCode, message } = extractRejectionError(err);
-        reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode));
+        reportBatchError(statusCode, message, isRetryableSearchError(err, statusCode), isSecondaryRateLimitError(err));
       }
     }),
     MAX_FALLBACK_SEARCH_CONCURRENCY,
@@ -2436,10 +2470,17 @@ export async function fetchPREnrichment(
         if (batchErrorPushed) return;
         batchErrorPushed = true;
         console.warn(`[api] PR enrichment batch ${batchLabel} failed:`, err);
-        if (!isSecondaryRateLimitError(err)) {
+        const isSecondaryRl = isSecondaryRateLimitError(err);
+        if (!isSecondaryRl) {
           captureException(err, { tags: { source: "prEnrichment" } });
         }
-        errors.push({ repo: `${BACKFILL_ERROR_PREFIX}${batchLabel}`, statusCode, message, retryable });
+        errors.push({
+          repo: `${BACKFILL_ERROR_PREFIX}${batchLabel}`,
+          statusCode,
+          message,
+          retryable,
+          ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
+        });
       };
 
       const fetchBatchWithSplit = async (batchIds: string[]): Promise<void> => {
@@ -3304,7 +3345,14 @@ export async function fetchIssuesAndPullRequests(
       } else {
         if (isUnauthorizedError(result.reason)) throw result.reason;
         const { statusCode, message } = extractRejectionError(result.reason);
-        allErrors.push({ repo: `tracked-user:${trackedLogin}`, statusCode, message, retryable: statusCode === null || statusCode >= 500 });
+        const isSecondaryRl = isSecondaryRateLimitError(result.reason);
+        allErrors.push({
+          repo: `tracked-user:${trackedLogin}`,
+          statusCode,
+          message,
+          retryable: !isSecondaryRl && (statusCode === null || statusCode >= 500),
+          ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
+        });
         if (spec.botHintKey) {
           const entry = botProbeCounts.get(spec.botHintKey) ?? { hadError: false };
           entry.hadError = true;
@@ -3741,7 +3789,14 @@ export async function fetchWorkflowRuns(
     if (result.status === "rejected") {
       if (isUnauthorizedError(result.reason)) throw result.reason;
       const { statusCode, message } = extractRejectionError(result.reason);
-      allErrors.push({ repo: "workflow-runs", statusCode, message, retryable: statusCode === null || statusCode >= 500 });
+      const isSecondaryRl = isSecondaryRateLimitError(result.reason);
+      allErrors.push({
+        repo: "workflow-runs",
+        statusCode,
+        message,
+        retryable: !isSecondaryRl && (statusCode === null || statusCode >= 500),
+        ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
+      });
     }
   }
 
@@ -3773,15 +3828,16 @@ export async function fetchHotPRStatus(
   octokit: GitHubOctokit,
   nodeIds: string[],
   options?: { reportToSentry?: boolean }
-): Promise<{ results: Map<number, HotPRStatusUpdate>; hadErrors: boolean }> {
+): Promise<{ results: Map<number, HotPRStatusUpdate>; hadErrors: boolean; hadNonRateLimitErrors: boolean }> {
   const results = new Map<number, HotPRStatusUpdate>();
-  if (nodeIds.length === 0) return { results, hadErrors: false };
-  if (isSecondaryRateLimited("graphql")) return { results, hadErrors: true };
+  if (nodeIds.length === 0) return { results, hadErrors: false, hadNonRateLimitErrors: false };
+  if (isSecondaryRateLimited("graphql")) return { results, hadErrors: true, hadNonRateLimitErrors: false };
 
   // Same batch size as heavy backfill: HOT_PR_STATUS_QUERY requests the same
   // mergeStateStatus + statusCheckRollup fields that time out at larger batch sizes.
   const batches = chunkArray(nodeIds, HEAVY_BACKFILL_BATCH_SIZE);
   let hadErrors = false;
+  let hadNonRateLimitErrors = false;
   const ingestHotNodes = (
     nodes: readonly (HotPRStatusNode | null)[] | undefined,
     erroredIndices?: ReadonlySet<number>,
@@ -3838,12 +3894,15 @@ export async function fetchHotPRStatus(
     if (s.status === "rejected") {
       // Token is invalid — let the caller trigger re-auth instead of retrying forever.
       if (isUnauthorizedError(s.reason)) throw s.reason;
-      if (isSecondaryRateLimitError(s.reason)) {
+      const isSecondaryRl = isSecondaryRateLimitError(s.reason);
+      if (isSecondaryRl) {
         recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(s.reason));
+      } else {
+        hadNonRateLimitErrors = true;
       }
       hadErrors = true;
       console.warn("[hot-poll] PR status batch failed:", s.reason);
-      if (options?.reportToSentry && !isSecondaryRateLimitError(s.reason)) {
+      if (options?.reportToSentry && !isSecondaryRl) {
         captureException(s.reason, { tags: { source: "hot-poll-pr-batch" } });
       }
       // Salvage nodes GraphQL resolved before the batch errored so stale/pending
@@ -3856,7 +3915,7 @@ export async function fetchHotPRStatus(
     }
   }
 
-  return { results, hadErrors };
+  return { results, hadErrors, hadNonRateLimitErrors };
 }
 
 export interface HotWorkflowRunUpdate {

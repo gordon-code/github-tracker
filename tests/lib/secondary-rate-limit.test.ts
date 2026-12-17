@@ -8,6 +8,7 @@ import {
   isSecondaryRateLimitError,
   MAX_BACKOFF_COOLDOWN_MS,
   noteRequestSucceeded,
+  onSecondaryRateLimitChange,
   recordSecondaryRateLimit,
   resetSecondaryRateLimit,
   SECONDARY_RATE_LIMIT_STORAGE_KEY,
@@ -196,5 +197,26 @@ describe("secondary-rate-limit", () => {
     expect(getSecondaryRateLimitTripCount("rest")).toBe(restBefore + 1);
     expect(isSecondaryRateLimited("graphql")).toBe(false);
     expect(isSecondaryRateLimited("rest")).toBe(false);
+  });
+
+  it("notifies listeners when a cooldown activates or extends and stops after unsubscribing", () => {
+    const events: Array<[string, number]> = [];
+    const unsubscribe = onSecondaryRateLimitChange((scope, untilMs) => {
+      events.push([scope, untilMs]);
+    });
+
+    const start = Date.now();
+    recordSecondaryRateLimit("graphql", 30);
+    recordSecondaryRateLimit("graphql", 10); // shorter than existing 30s — does not extend
+    recordSecondaryRateLimit("graphql", 90); // extends deadline
+    recordSecondaryRateLimit("rest", 45);
+    unsubscribe();
+    recordSecondaryRateLimit("rest", 120);
+
+    expect(events).toEqual([
+      ["graphql", start + 30_000],
+      ["graphql", start + 90_000],
+      ["rest", start + 45_000],
+    ]);
   });
 });

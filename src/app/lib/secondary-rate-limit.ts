@@ -22,6 +22,17 @@ const _scopes: Record<SecondaryRateLimitScope, ScopeState> = {
   rest: { untilMs: 0, streak: 0, trips: 0 },
 };
 
+type CooldownChangeListener = (scope: SecondaryRateLimitScope, untilMs: number) => void;
+const _cooldownListeners = new Set<CooldownChangeListener>();
+
+/** Subscribes to cooldown activations and extensions for either scope. */
+export function onSecondaryRateLimitChange(listener: CooldownChangeListener): () => void {
+  _cooldownListeners.add(listener);
+  return () => {
+    _cooldownListeners.delete(listener);
+  };
+}
+
 /**
  * sessionStorage key holding each scope's cooldown end and backoff streak, so a
  * page reload in the same tab still honors GitHub's wait.
@@ -151,8 +162,18 @@ export function recordSecondaryRateLimit(scope: SecondaryRateLimitScope, retryAf
     retryAfterSec != null && Number.isFinite(retryAfterSec) && retryAfterSec > 0
       ? retryAfterSec * 1000
       : Math.min(DEFAULT_SECONDARY_RATE_LIMIT_COOLDOWN_MS * 2 ** (state.streak - 1), MAX_BACKOFF_COOLDOWN_MS);
+  const prevUntil = state.untilMs;
   state.untilMs = Math.max(state.untilMs, now + delayMs);
   persist();
+  if (state.untilMs > prevUntil) {
+    for (const listener of _cooldownListeners) {
+      try {
+        listener(scope, state.untilMs);
+      } catch {
+        /* never break callers */
+      }
+    }
+  }
 }
 
 /** Clears the backoff streak for `scope` once a request succeeds outside a cooldown. */

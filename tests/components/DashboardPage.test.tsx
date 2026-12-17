@@ -726,6 +726,170 @@ describe("DashboardPage — data flow", () => {
     });
   });
 
+  it("applies deselected-repo filtering and the 4th-interruption cap even when an interrupted refresh returns no items", async () => {
+    selectRepos("owner/repo", "owner/gone");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [
+        makeIssue({ id: 1, title: "Still polled" }),
+        makeIssue({ id: 2, title: "From deselected repo", repoFullName: "owner/gone" }),
+      ],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+
+    // Deselect owner/gone, then return an all-empty rate-limited response.
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [{ repo: "light-batch-1/1", statusCode: 403, message: "secondary rate limit", retryable: false, secondaryRateLimit: true }],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      // owner/gone is dropped immediately; owner/repo is kept for up to 3 interruptions.
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+
+    // 2nd and 3rd consecutive all-empty interruptions still keep owner/repo's issue.
+    await capturedFetchAll?.();
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+
+    // 4th consecutive all-empty interruption expires stale data instead of keeping it indefinitely.
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("0");
+    });
+  });
+
+  it("keeps stale dashboard data on an all-empty response when a non-rate-limit error occurs alongside a cross-scope rate limit", async () => {
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [makeIssue({ id: 1, title: "Loaded issue" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+
+    // REST was rate-limited while GraphQL failed with a 502 returning no issues/PRs.
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [
+        { repo: "light-batch-1/1", statusCode: 502, message: "Bad Gateway", retryable: true },
+        { repo: "workflow-runs", statusCode: 403, message: "secondary rate limit", retryable: false, secondaryRateLimit: true },
+      ],
+      rateLimitInterrupted: { graphql: false, rest: true },
+    });
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+  });
+
+  it("does not prune open tracked items when a clean recovery refresh follows an all-empty rate-limited refresh", async () => {
+    selectRepos("owner/repo");
+    configStore.updateConfig({ enableTracking: true });
+    viewStore.updateViewState({
+      trackedItems: [
+        {
+          id: 1,
+          type: "issue",
+          source: "github",
+          repoFullName: "owner/repo",
+          number: 1,
+          title: "Open tracked issue",
+          htmlUrl: "https://github.com/owner/repo/issues/1",
+          addedAt: Date.now(),
+        },
+      ],
+    });
+
+    // Cold-start all-empty interrupted refresh followed by a clean recovery returning Issue #1.
+    vi.mocked(pollService.fetchAllData).mockResolvedValueOnce({
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+      rateLimitInterrupted: { graphql: true, rest: false },
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("0");
+    });
+
+    vi.mocked(pollService.fetchAllData).mockResolvedValueOnce({
+      issues: [makeIssue({ id: 1, title: "Open tracked issue" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+    });
+    expect(viewStore.viewState.trackedItems.map((t) => t.id)).toEqual([1]);
+  });
+
+  it("does not overwrite loaded issues during phase-1 progressive render when PRs are empty", async () => {
+    selectRepos("owner/repo");
+    vi.mocked(pollService.fetchAllData).mockResolvedValueOnce({
+      issues: [
+        makeIssue({ id: 1, title: "Existing issue one" }),
+        makeIssue({ id: 2, title: "Existing issue two" }),
+      ],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+
+    // Next refresh fires phase-1 with only a truncated issue list before finishing rate-limited.
+    vi.mocked(pollService.fetchAllData).mockImplementationOnce(async (onLightData) => {
+      const partial = [makeIssue({ id: 2, title: "Existing issue two" })];
+      onLightData?.({
+        issues: partial,
+        pullRequests: [],
+        workflowRuns: [],
+        errors: [],
+      });
+      return {
+        issues: partial,
+        pullRequests: [],
+        workflowRuns: [],
+        errors: [],
+        rateLimitInterrupted: { graphql: true, rest: false },
+      };
+    });
+
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      // Issue 1 must still be preserved by the phase-2 merge instead of truncated by phase-1.
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent?.replace(/\D+/g, "")).toBe("2");
+    });
+  });
+
   it("replaces workflow runs but keeps previous issues when only the GraphQL scope was interrupted", async () => {
     const user = userEvent.setup();
     selectRepos("owner/repo");

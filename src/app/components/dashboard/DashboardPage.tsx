@@ -47,7 +47,7 @@ import { checkPatExpiryReminder } from "../../lib/pat-expiry";
 import { detectNewItems, dispatchNotifications } from "../../lib/notifications";
 import { getClient, getGraphqlRateLimit, fetchRateLimitDetails } from "../../services/github";
 import { isGitHubApiOutage } from "../../services/github-status";
-import { isSecondaryRateLimited } from "../../lib/secondary-rate-limit";
+import { isSecondaryRateLimited, isSecondaryRateLimitMessage } from "../../lib/secondary-rate-limit";
 import { canApprovePR, canMarkPRReady, formatCount, prSizeCategory, rateLimitCssClass, stripParenthetical } from "../../lib/format";
 import { mergeById, setsEqual } from "../../lib/collections";
 import { Tooltip } from "../shared/Tooltip";
@@ -469,10 +469,10 @@ async function pollFetch(force = false): Promise<DashboardData> {
     const data = await fetchAllData((lightData) => {
       if (fetchEpoch !== identityEpoch()) return;
       // Phase 1: render light issues + PRs immediately — but only on initial
-      // load (no cached data). On reload with cached data, the cache already
-      // has enriched PRs; replacing them with light PRs would cause a visible
-      // flicker (badges disappear then reappear when phase 2 arrives).
-      if (dashboardData.pullRequests.length === 0) {
+      // load (no cached or previously loaded data). Replacing existing data
+      // with phase-1 results causes PR badge flicker and would overwrite
+      // loaded issues before a rate-limited phase-2 merge can preserve them.
+      if (dashboardData.pullRequests.length === 0 && dashboardData.issues.length === 0) {
         realDataCommitted = true;
         batch(() => {
           setDashboardData(
@@ -504,20 +504,25 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // An interrupted fetch is partial even if it carried no error entries; treat it
     // as errored so tracked-item auto-removal waits for a clean refresh.
     const hasErrors = data.errors.length > 0 || wasInterrupted;
-    setLastFetchHadErrors(hasErrors);
+    const hasNonRateLimitError = data.errors.some(
+      (e) => !e.secondaryRateLimit && !isSecondaryRateLimitMessage(e.message),
+    );
 
-    // When the fetch had errors and returned no data, keep stale dashboard
-    // visible rather than wiping it to empty. This prevents the summary strip,
-    // tab counts, and tracked items from vanishing during rate limiting.
-    if (hasErrors && data.issues.length === 0 && data.pullRequests.length === 0 && data.workflowRuns.length === 0) {
+    // When a non-rate-limit failure returns no data, keep the stale dashboard
+    // visible rather than wiping it to empty. Rate-limit-only interrupted refreshes
+    // fall through to the per-scope merge/filter logic below so deselected repos
+    // are dropped and stale items expire after MAX_CONSECUTIVE_INTERRUPTED_MERGES.
+    if ((!wasInterrupted || hasNonRateLimitError) && hasErrors && data.issues.length === 0 && data.pullRequests.length === 0 && data.workflowRuns.length === 0) {
+      setLastFetchHadErrors(hasErrors);
       setDashboardData("loading", false);
       return data;
     }
 
-    setHasFetchedFresh(true);
     const now = new Date();
     const currentLogin = user()?.login ?? "";
+    const previousIssues = unwrap(dashboardData.issues);
     const previousPullRequests = unwrap(dashboardData.pullRequests);
+    const previousRuns = unwrap(dashboardData.workflowRuns);
     const freshPullRequests = fallbackToPreviousEnrichment(previousPullRequests, data.pullRequests);
     // A secondary rate limit skipped part of this fetch: fetched items win by id and
     // previously loaded items from still-polled repos are kept, for at most
@@ -529,7 +534,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
       ...config.upstreamRepos.map((r) => r.fullName),
     ]);
     const issues = keepPrevious("graphql")
-      ? mergeById(unwrap(dashboardData.issues).filter((i) => polledRepos.has(i.repoFullName)), data.issues)
+      ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName)), data.issues)
       : data.issues;
     const pullRequests = keepPrevious("graphql")
       ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName)), freshPullRequests)
@@ -540,10 +545,16 @@ async function pollFetch(force = false): Promise<DashboardData> {
     }
     // A repo's fetched runs are authoritative; previous runs are kept only for
     // selected repos that returned none this time.
-    const runs = keepPrevious("rest") ? mergeRunsForSkippedRepos(unwrap(dashboardData.workflowRuns), data.workflowRuns) : data.workflowRuns;
+    const runs = keepPrevious("rest") ? mergeRunsForSkippedRepos(previousRuns, data.workflowRuns) : data.workflowRuns;
     const filteredRuns = config.enableActions ? runs : [];
-    realDataCommitted = true;
+    const hasMergedData = issues.length > 0 || pullRequests.length > 0 || filteredRuns.length > 0;
+    const hadPreviousData = previousIssues.length > 0 || previousPullRequests.length > 0 || previousRuns.length > 0;
+    if (!wasInterrupted || hasMergedData || hadPreviousData) {
+      realDataCommitted = true;
+    }
     batch(() => {
+      setLastFetchHadErrors(hasErrors);
+      setHasFetchedFresh(true);
       setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(filteredRuns, KEYED));
@@ -557,7 +568,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // Persist for stale-while-revalidate on full page reload.
     // Errors are transient and not persisted.
     const snapshotLogin = user()?.login;
-    if (snapshotLogin) {
+    if (snapshotLogin && (!wasInterrupted || hasMergedData || hadPreviousData)) {
       writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
     }
     _targetedPushedEnrichmentDegraded = false;

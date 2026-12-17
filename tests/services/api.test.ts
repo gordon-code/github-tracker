@@ -756,6 +756,34 @@ describe("fetchWorkflowRuns secondary rate limit mid-flight", () => {
     expect(pagesRequested).not.toContain("rl-b:p2");
     expect(res.errors.filter((e) => /pausing workflow run fetches/.test(e.message))).toHaveLength(1);
   });
+
+  it("tags generic HTTP 429 Too Many Requests as secondaryRateLimit while leaving primary-quota 429 untagged", async () => {
+    const repo: RepoRef[] = [{ owner: "octocat", name: "rl-429", fullName: "octocat/rl-429" }];
+
+    const secondaryOctokit = {
+      request: vi.fn().mockRejectedValue(
+        Object.assign(new Error("Too Many Requests"), { status: 429, response: { headers: { "x-ratelimit-remaining": "4200" } } }),
+      ),
+      paginate: { iterator: vi.fn() },
+    };
+    const secondaryRes = await fetchWorkflowRuns(secondaryOctokit as never, repo, 5, 3);
+    expect(secondaryRes.errors).toEqual([
+      expect.objectContaining({ repo: "workflow-runs", statusCode: 429, message: "Too Many Requests", retryable: false, secondaryRateLimit: true }),
+    ]);
+
+    resetSecondaryRateLimit();
+
+    const primaryOctokit = {
+      request: vi.fn().mockRejectedValue(
+        Object.assign(new Error("API rate limit exceeded"), { status: 429, response: { headers: { "x-ratelimit-remaining": "0" } } }),
+      ),
+      paginate: { iterator: vi.fn() },
+    };
+    const primaryRes = await fetchWorkflowRuns(primaryOctokit as never, repo, 5, 3);
+    expect(primaryRes.errors).toHaveLength(1);
+    expect(primaryRes.errors[0].secondaryRateLimit).toBeUndefined();
+    expect(isSecondaryRateLimited("rest")).toBe(false);
+  });
 });
 
 // ── validateGitHubUser — bot login and type detection (C1) ───────────────────

@@ -56,7 +56,7 @@ const mockInvalidatePREnrichmentCacheForRepos = vi.fn();
 vi.mock("../../src/app/services/api", () => ({
   fetchIssuesAndPullRequests: (...args: unknown[]) => mockFetchIssuesAndPullRequests(...args),
   fetchWorkflowRuns: (...args: unknown[]) => mockFetchWorkflowRuns(...args),
-  fetchHotPRStatus: vi.fn(async () => ({ results: new Map(), hadErrors: false })),
+  fetchHotPRStatus: vi.fn(async () => ({ results: new Map(), hadErrors: false, hadNonRateLimitErrors: false })),
   fetchWorkflowRunById: vi.fn(async () => ({ id: 1, status: "completed", conclusion: "success", updatedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:05:00Z" })),
   pooledAllSettled: vi.fn(async (tasks: (() => Promise<unknown>)[]) => {
     const results = await Promise.allSettled(tasks.map((t) => t()));
@@ -1206,6 +1206,78 @@ describe("createEventsPollCoordinator", () => {
       expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
       expect(mockFetchIssuesAndPullRequests).not.toHaveBeenCalled();
       expect(onTargetedData).not.toHaveBeenCalled();
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("replays pending repo summaries after an in-flight cooldown clears even when no newer events arrive", async () => {
+    const eventA = {
+      id: "400",
+      type: "IssuesEvent",
+      actor: { id: 1, login: "user" },
+      repo: { id: 1, name: "owner/repo" },
+      payload: {},
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const eventB = {
+      id: "401",
+      type: "IssuesEvent",
+      actor: { id: 1, login: "user" },
+      repo: { id: 2, name: "owner/dropped" },
+      payload: {},
+      created_at: "2026-01-01T00:00:01Z",
+    };
+    let trackedRepos = new Set(["owner/repo", "owner/dropped"]);
+    mockFetchUserEvents
+      .mockImplementationOnce(async () => {
+        recordSecondaryRateLimit("graphql", 30);
+        return { events: [eventA, eventB], changed: true };
+      })
+      .mockResolvedValue({ events: [], changed: false });
+    mockParseRepoEvents.mockReturnValue(
+      new Map([
+        ["owner/repo", makeRepoSummary({ repoFullName: "owner/repo" })],
+        ["owner/dropped", makeRepoSummary({ repoFullName: "owner/dropped" })],
+      ]),
+    );
+    mockFetchIssuesAndPullRequests.mockResolvedValue({ issues: [], pullRequests: [], errors: [] });
+    const onTargetedData = vi.fn();
+
+    try {
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => trackedRepos,
+          () => false,
+          onTargetedData,
+        );
+        dispose();
+      });
+
+      // Cycle 1: events arrive while GraphQL cooldown trips mid-fetch — deferred, not lost.
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      expect(mockFetchIssuesAndPullRequests).not.toHaveBeenCalled();
+      expect(onTargetedData).not.toHaveBeenCalled();
+
+      // Untrack owner/dropped while cooling down; next cycle after cooldown ends replays only owner/repo.
+      trackedRepos = new Set(["owner/repo"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(2);
+      expect(mockFetchIssuesAndPullRequests).toHaveBeenCalledTimes(1);
+      expect(onTargetedData).toHaveBeenCalledWith(expect.anything(), ["owner/repo"], expect.any(Number));
+
+      // Subsequent empty cycle does not replay again.
+      mockFetchIssuesAndPullRequests.mockClear();
+      onTargetedData.mockClear();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockFetchIssuesAndPullRequests).not.toHaveBeenCalled();
+      expect(onTargetedData).not.toHaveBeenCalled();
+
+      coordinator!.destroy();
     } finally {
       resetSecondaryRateLimit();
     }
