@@ -3,7 +3,7 @@ import * as z from "zod/mini";
 import { captureException } from "../lib/sentry-facade";
 import { clearCache } from "./cache";
 import { clearSnapshot } from "../lib/dashboard-snapshot";
-import { resumePersistence, suspendPersistence } from "../lib/field-persistence";
+import { resumePersistence, resumePersistenceWithoutAdopt, suspendPersistence } from "../lib/field-persistence";
 import { CONFIG_STORAGE_KEY, resetConfig, updateConfig, config, discardPendingConfigPersistence } from "./config";
 import { VIEW_STORAGE_KEY, resetViewState, discardPendingViewPersistence } from "./view";
 import { pushNotification, dismissNotificationBySource } from "../lib/errors";
@@ -412,11 +412,11 @@ export function setAuth(response: TokenExchangeResponse): void {
 }
 
 function resetPerIdentityLocalState(): void {
-  claimLocalAuthOwnership();
   resetConfig();
   resetViewState();
   safeRemoveStorage(CONFIG_STORAGE_KEY);
   safeRemoveStorage(VIEW_STORAGE_KEY);
+  claimLocalAuthOwnership();
 }
 
 function clearPatExpiryDismissalKey(): void {
@@ -538,7 +538,6 @@ export function clearAuth(): void {
   if (_clearing) return;
   _clearing = true;
   try {
-    claimLocalAuthOwnership();
     // Reset in-memory stores to defaults BEFORE clearing localStorage,
     // so the persistence effects re-write defaults (not stale user data).
     resetConfig();
@@ -551,6 +550,7 @@ export function clearAuth(): void {
     safeRemoveStorage(CONFIG_STORAGE_KEY);
     safeRemoveStorage(VIEW_STORAGE_KEY);
     clearDashboardStorageKeys();
+    claimLocalAuthOwnership();
     setTokenInternal(null, false);
     setUser(null);
     _bootValidateAttempted = false;
@@ -785,7 +785,7 @@ export async function validateToken(): Promise<boolean> {
       userData = parsed;
     } else if (resp.status === 401) {
       discardResponseBody(resp);
-      const mod = await import("./auth-401").catch(() => null);
+      const mod = await withManagedChunkImport(() => import("./auth-401")).catch(() => null);
       if (!isCurrentSession(currentToken, startEpoch, controller.signal) || !mod) {
         return false;
       }
@@ -833,7 +833,7 @@ export async function completeOAuthLogin(accessToken: string): Promise<boolean> 
   if (!accessToken || !accessToken.trim()) {
     return false;
   }
-  const mod = await import("./auth-401").catch(() => null);
+  const mod = await withManagedChunkImport(() => import("./auth-401")).catch(() => null);
   return mod ? mod.completeOAuthLogin(accessToken) : false;
 }
 
@@ -841,7 +841,7 @@ let _crossTabFetchGen = 0;
 
 function claimLocalAuthOwnership(): void {
   _crossTabFetchGen++;
-  resumePersistence();
+  resumePersistenceWithoutAdopt();
   dismissNotificationBySource("auth:cross-tab-unconfirmed");
 }
 

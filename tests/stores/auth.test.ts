@@ -2344,6 +2344,50 @@ describe("identityEpoch and clearSnapshot integration", () => {
       config.flushConfigPersistence();
       expect(JSON.parse(localStorageMock.getItem("github-tracker:config") ?? "{}").theme).toBe("nord");
     });
+
+    it("does not adopt another user's on-disk config when local re-auth reclaims a suspended tab", async () => {
+      const configModule = await import("../../src/app/stores/config");
+      let dispose!: () => void;
+      createRoot((d) => {
+        dispose = d;
+        configModule.initConfigPersistence();
+      });
+
+      try {
+        mod.setAuthFromPat("ghp_" + "a".repeat(36), ALICE);
+        configModule.updateConfig({ selectedOrgs: ["alice-org"], theme: "nord" });
+        configModule.flushConfigPersistence();
+
+        // Another tab switches to Bob and writes Bob's config + token to localStorage,
+        // while this tab's /user check fails and leaves persistence suspended.
+        localStorageMock.setItem(
+          "github-tracker:config",
+          JSON.stringify({ selectedOrgs: ["bob-secret-org"], theme: "dracula" }),
+        );
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }));
+        window.dispatchEvent(new StorageEvent("storage", {
+          key: "github-tracker:auth-token",
+          newValue: "ghp_" + "b".repeat(36),
+        }));
+        await new Promise((r) => setTimeout(r, 50));
+
+        // User re-enters Alice's token in this tab: must NOT adopt Bob's on-disk config,
+        // and must overwrite localStorage with Alice's own config.
+        mod.setAuthFromPat("ghp_" + "d".repeat(36), ALICE);
+        configModule.flushConfigPersistence();
+
+        expect(configModule.config.selectedOrgs).toEqual(["alice-org"]);
+        expect(configModule.config.theme).toBe("nord");
+        const stored = JSON.parse(localStorageMock.getItem("github-tracker:config") ?? "{}") as {
+          selectedOrgs?: string[];
+          theme?: string;
+        };
+        expect(stored.selectedOrgs).toEqual(["alice-org"]);
+        expect(stored.theme).toBe("nord");
+      } finally {
+        dispose();
+      }
+    });
   });
 
   it("clearIdentityData() invokes clearSnapshot() synchronously before clearCache() resolves, awaits both, and survives either rejecting", async () => {

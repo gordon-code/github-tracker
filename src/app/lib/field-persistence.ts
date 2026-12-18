@@ -51,16 +51,34 @@ export function suspendPersistence(): void {
   setPersistenceSuspended(true);
 }
 
-// Reconcile callbacks of every initialised store, run when persistence resumes.
+// Reconcile callbacks of every initialised store, run when persistence resumes
+// after a confirmed same-user cross-tab rotation.
 const reconcilers = new Set<() => void>();
+// Full-overwrite callbacks of every initialised store, run when local auth
+// reclaims persistence after an unconfirmed cross-tab change (never adopting
+// unverified disk state from another tab).
+const overwriteReclaimers = new Set<() => void>();
 
 /**
  * Lifts the pause, then has every initialised store re-read what other tabs saved while it was
  * paused and schedule a write for anything this tab changed meanwhile.
  */
 export function resumePersistence(): void {
+  if (!persistenceSuspended()) return;
   setPersistenceSuspended(false);
   for (const reconcile of reconcilers) reconcile();
+}
+
+/**
+ * Lifts a persistence pause without adopting on-disk state from localStorage.
+ * Marks every initialised store for a full overwrite on its next commit so
+ * unverified data written by another tab is replaced rather than merged into
+ * this tab's session.
+ */
+export function resumePersistenceWithoutAdopt(): void {
+  if (!persistenceSuspended()) return;
+  setPersistenceSuspended(false);
+  for (const reclaim of overwriteReclaimers) reclaim();
 }
 
 /**
@@ -154,6 +172,12 @@ export function createFieldPersistence(options: FieldPersistenceOptions): FieldP
     };
     reconcilers.add(reconcile);
     onCleanup(() => reconcilers.delete(reconcile));
+    const reclaimOverwrite = () => {
+      fullOverwritePending = true;
+      setTrigger((n) => n + 1);
+    };
+    overwriteReclaimers.add(reclaimOverwrite);
+    onCleanup(() => overwriteReclaimers.delete(reclaimOverwrite));
     // Leaving read-only mode (the stored layout matches again) catches up the same way.
     createEffect(
       on(options.isReadOnly, (readOnlyNow, wasReadOnly) => {

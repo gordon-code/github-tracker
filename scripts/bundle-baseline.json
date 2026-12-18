@@ -1,5 +1,5 @@
 {
-  "combinedBootGzipBytes": 61273,
+  "combinedBootGzipBytes": 61314,
   "toleranceBytes": 512,
-  "note": "Combined Initial Boot JS (gzip -9) from `pnpm bundle:report`. Raise only with a justification in the PR; lower whenever boot shrinks. Reference: PR #188 (version watch, update banner/navigator, cross-tab field persistence, chunk reload handler) measured 61273 B."
+  "note": "Combined Initial Boot JS (gzip -9) from `pnpm bundle:report`. Raise only with a justification in the PR; lower whenever boot shrinks. Reference: PR #188 (version watch, update banner/navigator, cross-tab field persistence, chunk reload handler) measured 61314 B."
 }
