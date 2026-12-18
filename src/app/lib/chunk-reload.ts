@@ -33,6 +33,22 @@ export function reloadOnceForStaleChunk(): boolean {
   return false;
 }
 
+let managedChunkImports = 0;
+
+/**
+ * Runs a dynamic import whose caller handles stale-chunk recovery itself (such as
+ * outage-gated auth-401 verification), suppressing the global `vite:preloadError`
+ * auto-reload while the import is in flight so caller guards are not bypassed.
+ */
+export async function withManagedChunkImport<T>(loader: () => Promise<T>): Promise<T> {
+  managedChunkImports++;
+  try {
+    return await loader();
+  } finally {
+    managedChunkImports--;
+  }
+}
+
 /**
  * A failed chunk load alone doesn't prove a new deployment (a blocked or flaky request fails
  * the same way), so the page reloads only once a newer build is known. When one is already
@@ -40,6 +56,7 @@ export function reloadOnceForStaleChunk(): boolean {
  * own error handling runs while the update check confirms, and the reload follows if it does.
  */
 function handleVitePreloadError(event: Event): void {
+  if (managedChunkImports > 0) return;
   if (updateAvailable()) {
     if (reloadOnceForStaleChunk()) event.preventDefault();
     return;

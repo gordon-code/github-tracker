@@ -625,6 +625,27 @@ describe("LoginPage — Import from backup", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
+  it("a stale-schema tab blocks encrypted import before unsealing the single-use bundle", async () => {
+    mockValidCredsFile();
+    vi.mocked(proxyLib.unsealCredentialBundle).mockResolvedValue({ ok: true, ciphertext: "CT" });
+
+    const user = userEvent.setup();
+    await openImport(user);
+    fireFileChange();
+    await waitFor(() => screen.getByLabelText("One-time code"));
+    await user.type(screen.getByLabelText("One-time code"), CODE);
+
+    _setSchemaStaleForTests(true);
+    try {
+      await user.click(screen.getByRole("button", { name: "Restore credentials" }));
+      await waitFor(() => screen.getByText(/older version\. Reload this page, then try again/i));
+      expect(proxyLib.unsealCredentialBundle).not.toHaveBeenCalled();
+      expect(settingsTransfer.commitImportedSettings).not.toHaveBeenCalled();
+    } finally {
+      _resetVersionStateForTests();
+    }
+  });
+
   it("a stale-schema tab refuses to commit the import and tells the user to reload", async () => {
     mockValidCredsFile();
     vi.mocked(proxyLib.unsealCredentialBundle).mockResolvedValue({ ok: true, ciphertext: "CT" });

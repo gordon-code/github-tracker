@@ -7,6 +7,7 @@ import {
   reloadOnceForStaleChunk,
   installChunkReloadHandler,
   lazyWithReload,
+  withManagedChunkImport,
 } from "../../src/app/lib/chunk-reload";
 import {
   CONFIG_STORAGE_KEY,
@@ -413,5 +414,32 @@ describe("chunk-reload", () => {
       .filter((file) => /\.(ts|tsx)$/.test(file) && file !== join("lib", "chunk-reload.ts"))
       .filter((file) => /\blazy\(/.test(readFileSync(join(appDir, file), "utf8")));
     expect(offenders).toEqual([]);
+  });
+
+  it("withManagedChunkImport suppresses global vite:preloadError auto-reload while in flight", async () => {
+    vi.useRealTimers();
+    _setUpdateAvailableForTests({ version: "9.9.9", sha: "deadbeef1234", builtAt: "2026-12-18T00:00:00Z" });
+    const cleanup = installChunkReloadHandler();
+    try {
+      let rejectImport!: (err: Error) => void;
+      const pending = withManagedChunkImport(
+        () => new Promise<never>((_resolve, reject) => { rejectImport = reject; }),
+      );
+
+      const suppressed = new Event("vite:preloadError", { cancelable: true });
+      window.dispatchEvent(suppressed);
+      expect(suppressed.defaultPrevented).toBe(false);
+      expect(reloadMock).not.toHaveBeenCalled();
+
+      rejectImport(new Error("chunk 404"));
+      await expect(pending).rejects.toThrow("chunk 404");
+
+      const normal = new Event("vite:preloadError", { cancelable: true });
+      window.dispatchEvent(normal);
+      expect(normal.defaultPrevented).toBe(true);
+      expect(reloadMock).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+    }
   });
 });

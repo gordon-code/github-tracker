@@ -7,7 +7,7 @@ import { resumePersistence, suspendPersistence } from "../lib/field-persistence"
 import { CONFIG_STORAGE_KEY, resetConfig, updateConfig, config, discardPendingConfigPersistence } from "./config";
 import { VIEW_STORAGE_KEY, resetViewState, discardPendingViewPersistence } from "./view";
 import { pushNotification, dismissNotificationBySource } from "../lib/errors";
-import { reloadOnceForStaleChunk } from "../lib/chunk-reload";
+import { reloadOnceForStaleChunk, withManagedChunkImport } from "../lib/chunk-reload";
 import { discardResponseBody } from "../lib/http-errors";
 import { isValidPatExpiryDate } from "../lib/pat";
 import { clearJiraKeyCache } from "../services/jira-keys";
@@ -315,7 +315,7 @@ async function isConfirmedOutsideOutage(failingToken: string, signal: AbortSigna
   } catch {
     return false;
   }
-  const statusMod = await import("../services/github-status").catch(() => null);
+  const statusMod = await withManagedChunkImport(() => import("../services/github-status")).catch(() => null);
   if (!statusMod) return true;
   await statusMod.fetchGitHubStatus();
   return !statusMod.isGitHubApiOutage();
@@ -406,11 +406,13 @@ export function setAuth(response: TokenExchangeResponse): void {
   }
   abortAndClearPendingVerifications();
   clearAuthOutageSuspension();
+  claimLocalAuthOwnership();
   setTokenInternal(response.access_token, persisted);
   console.info("[auth] access token set");
 }
 
 function resetPerIdentityLocalState(): void {
+  claimLocalAuthOwnership();
   resetConfig();
   resetViewState();
   safeRemoveStorage(CONFIG_STORAGE_KEY);
@@ -536,6 +538,7 @@ export function clearAuth(): void {
   if (_clearing) return;
   _clearing = true;
   try {
+    claimLocalAuthOwnership();
     // Reset in-memory stores to defaults BEFORE clearing localStorage,
     // so the persistence effects re-write defaults (not stale user data).
     resetConfig();
@@ -729,7 +732,7 @@ export async function handleRuntimeUnauthorized(
   if (_tokenPersistedToStorage && safeGetStorage(AUTH_STORAGE_KEY) !== failingToken) {
     return "ignored";
   }
-  const mod = await import("./auth-401").catch(() => null);
+  const mod = await withManagedChunkImport(() => import("./auth-401")).catch(() => null);
   if (gen !== _verificationGen || _token() !== failingToken || identityEpoch() !== epoch) {
     return "ignored";
   }
@@ -835,6 +838,12 @@ export async function completeOAuthLogin(accessToken: string): Promise<boolean> 
 }
 
 let _crossTabFetchGen = 0;
+
+function claimLocalAuthOwnership(): void {
+  _crossTabFetchGen++;
+  resumePersistence();
+  dismissNotificationBySource("auth:cross-tab-unconfirmed");
+}
 
 /**
  * Cross-tab identity-switch reload seam, extracted as a mutable object method

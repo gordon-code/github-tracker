@@ -157,6 +157,7 @@ export default function SettingsPage() {
   let pendingFocusHandler: (() => void) | undefined;
 
   function saveWithFeedback(patch: Parameters<typeof updateConfig>[0]) {
+    if (schemaStale()) return;
     updateConfig(patch);
     clearTimeout(saveTimer);
     setShowSaved(true);
@@ -418,6 +419,7 @@ export default function SettingsPage() {
   }
 
   function handleConfirmImport() {
+    if (schemaStale()) return;
     const pending = pendingImport();
     if (!pending) return;
     if (
@@ -450,7 +452,7 @@ export default function SettingsPage() {
   }
 
   async function handleConfirmCredImport() {
-    if (committing()) return; // re-entry guard: exactly one commit
+    if (committing() || schemaStale()) return; // re-entry and stale-schema guard
     const cred = credentialImport.credImport();
     const rc = credentialImport.resolvedCred();
     if (!cred || !rc) return;
@@ -467,6 +469,7 @@ export default function SettingsPage() {
   }
 
   function handleContinueWithoutCredentials() {
+    if (schemaStale()) return;
     const cred = credentialImport.credImport();
     if (!cred) return;
     const { config: cfg, viewPreferences } = cred;
@@ -2454,7 +2457,7 @@ export default function SettingsPage() {
                           <button type="button" onClick={handleCancelCredImport} class="btn btn-sm btn-ghost">
                             Cancel
                           </button>
-                          <button type="button" onClick={handleContinueWithoutCredentials} class="btn btn-sm btn-primary">
+                          <button type="button" onClick={handleContinueWithoutCredentials} disabled={schemaStale()} class="btn btn-sm btn-primary">
                             Continue without credentials
                           </button>
                         </div>
@@ -2492,12 +2495,12 @@ export default function SettingsPage() {
                         <button type="button" onClick={handleCancelCredImport} disabled={credentialImport.unsealInFlight()} class="btn btn-sm btn-ghost">
                           Cancel
                         </button>
-                        <button type="button" onClick={handleContinueWithoutCredentials} disabled={credentialImport.unsealInFlight()} class="btn btn-sm btn-outline">
+                        <button type="button" onClick={handleContinueWithoutCredentials} disabled={credentialImport.unsealInFlight() || schemaStale()} class="btn btn-sm btn-outline">
                           Continue without credentials
                         </button>
                         <button
                           type="submit"
-                          disabled={credentialImport.unsealInFlight()}
+                          disabled={credentialImport.unsealInFlight() || schemaStale()}
                           aria-busy={credentialImport.unsealInFlight()}
                           class="btn btn-sm btn-primary"
                         >
@@ -2522,17 +2525,22 @@ export default function SettingsPage() {
                         your current settings — continue?
                       </p>
                     </div>
+                    <Show when={schemaStale()}>
+                      <p role="alert" class="text-error text-xs">
+                        This tab is on an older version. Reload this page, then import again.
+                      </p>
+                    </Show>
                     <div class="flex justify-end gap-2">
                       <button type="button" onClick={handleCancelCredImport} disabled={committing()} class="btn btn-sm btn-ghost">
                         Cancel
                       </button>
-                      <button type="button" onClick={handleContinueWithoutCredentials} disabled={committing()} class="btn btn-sm btn-outline">
+                      <button type="button" onClick={handleContinueWithoutCredentials} disabled={committing() || schemaStale()} class="btn btn-sm btn-outline">
                         Continue without credentials
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleConfirmCredImport()}
-                        disabled={committing()}
+                        disabled={committing() || schemaStale()}
                         aria-busy={committing()}
                         class="btn btn-sm btn-primary"
                       >

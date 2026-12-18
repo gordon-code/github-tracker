@@ -23,6 +23,7 @@ vi.mock("../../src/app/lib/errors", () => ({
 const mockReloadOnceForStaleChunk = vi.fn();
 vi.mock("../../src/app/lib/chunk-reload", () => ({
   reloadOnceForStaleChunk: () => mockReloadOnceForStaleChunk(),
+  withManagedChunkImport: <T,>(loader: () => Promise<T>) => loader(),
 }));
 
 const mockIsGitHubApiOutage = vi.fn().mockReturnValue(false);

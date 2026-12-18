@@ -2188,6 +2188,11 @@ describe("identityEpoch and clearSnapshot integration", () => {
   describe("persistence while a cross-tab token change is being checked", () => {
     const ALICE = { login: "alice", avatar_url: "https://avatars.githubusercontent.com/u/1", name: "Alice" };
 
+    afterEach(async () => {
+      const fp = await import("../../src/app/lib/field-persistence");
+      fp.resumePersistence();
+    });
+
     // `userResponse` may be a factory so a rejection is only created when fetch is called.
     async function setup(userResponse: Promise<unknown> | (() => Promise<unknown>)) {
       const config = await import("../../src/app/stores/config");
@@ -2302,6 +2307,42 @@ describe("identityEpoch and clearSnapshot integration", () => {
       } finally {
         dispose();
       }
+    });
+
+    it("resumes persistence after a failed cross-tab check when this tab explicitly signs out and signs back in", async () => {
+      const config = await setup(Promise.resolve({ ok: false, status: 403 }));
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Persistence stayed paused after the failed cross-tab check
+      config.updateConfig({ theme: "dracula" });
+      config.flushConfigPersistence();
+      expect(localStorageMock.getItem("github-tracker:config")).toBeNull();
+
+      // Explicit local sign-out and sign-in claims ownership and resumes persistence
+      mod.clearAuth();
+      mod.setAuthFromPat("ghp_" + "b".repeat(36), ALICE, "2027-06-01");
+      config.updateConfig({ theme: "forest" });
+      config.flushConfigPersistence();
+
+      const saved = JSON.parse(localStorageMock.getItem("github-tracker:config") ?? "{}") as {
+        theme?: string;
+        patExpiresAt?: string | null;
+      };
+      expect(saved.theme).toBe("forest");
+      expect(saved.patExpiresAt).toBe("2027-06-01");
+    });
+
+    it("does not re-suspend persistence when local sign-in runs during an in-flight cross-tab check", async () => {
+      let release!: (v: unknown) => void;
+      const config = await setup(new Promise((resolve) => { release = resolve; }));
+
+      mod.setAuthFromPat("ghp_" + "c".repeat(36), ALICE);
+      release({ ok: true, status: 200, json: () => Promise.resolve(ALICE) });
+      await new Promise((r) => setTimeout(r, 50));
+
+      config.updateConfig({ theme: "nord" });
+      config.flushConfigPersistence();
+      expect(JSON.parse(localStorageMock.getItem("github-tracker:config") ?? "{}").theme).toBe("nord");
     });
   });
 
