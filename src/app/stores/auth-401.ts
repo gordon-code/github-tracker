@@ -1,4 +1,5 @@
 import { captureException } from "../lib/sentry-facade";
+import { withManagedChunkImport } from "../lib/chunk-reload";
 import { pushNotification } from "../lib/errors";
 import { discardResponseBody } from "../lib/http-errors";
 import { AUTH_OUTAGE_NOTIFICATION_SOURCE } from "../../shared/types";
@@ -84,7 +85,7 @@ export async function handle401SlowPath(
   if (!deps.isCurrentSession()) return { outcome: "ignored" };
 
   // Slow-path-only dynamic import after a 401 has occurred (never on normal 200 boot)
-  const statusMod = await import("../services/github-status").catch(() => null);
+  const statusMod = await withManagedChunkImport(() => import("../services/github-status")).catch(() => null);
   if (!deps.isCurrentSession()) return { outcome: "ignored" };
 
   if (mode === "runtime" && statusMod?.isGitHubApiOutage()) {
