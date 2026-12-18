@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.3...github-tracker@0.1.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* **api:** prevent secondary rate limits and optimize GraphQL search batching ([#202](https://github.com/gordon-code/github-tracker/issues/202)) ([4d02c5e](https://github.com/gordon-code/github-tracker/commit/4d02c5e110c0c24f07aa8f60b15637e8cedac4fa))
+
 ## [0.1.3](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.2...github-tracker@0.1.3) (2026-12-02)
 
 
