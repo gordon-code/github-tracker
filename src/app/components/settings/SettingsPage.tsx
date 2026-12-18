@@ -544,7 +544,6 @@ export default function SettingsPage() {
       }
       const userData = (await resp.json()) as GitHubUser;
       setAuthFromPat(trimmedToken, userData, nextExpiry);
-      resyncLocalEditors();
       setPatExpiryError(null);
       clearPatExpiryDismissal();
       checkPatExpiryReminder("pat", nextExpiry);
