@@ -45,6 +45,9 @@ export interface GitHubApiData {
  */
 export async function mockGitHubApi(target: RouteTarget, data: GitHubApiData = {}): Promise<void> {
   await target.route("https://api.github.com/**", (route) => route.abort());
+  await target.route("https://www.githubstatus.com/**", (route) =>
+    route.fulfill({ status: 200, json: { components: [], incidents: [], status: { indicator: "none" } } }),
+  );
   await target.route("https://api.github.com/user", (route) =>
     route.fulfill({ status: 200, json: TEST_USER }),
   );
