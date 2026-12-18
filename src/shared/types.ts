@@ -149,6 +149,7 @@ export interface ApiError {
   statusCode: number | null;
   message: string;
   retryable: boolean;
+  secondaryRateLimit?: boolean;
 }
 
 export interface RateLimitInfo {

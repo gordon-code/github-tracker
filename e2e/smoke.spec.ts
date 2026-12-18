@@ -69,8 +69,7 @@ test("OAuth callback flow completes and redirects", async ({ page }) => {
       status: 200,
       json: {
         data: {
-          issues: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          involved: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: "2099-01-01T00:00:00Z" },
         },
@@ -200,7 +199,7 @@ test("tracked items tab appears when enabled", async ({ page }) => {
       status: 200,
       json: {
         data: {
-          issues: {
+          involved: {
             issueCount: 1,
             pageInfo: { hasNextPage: false, endCursor: null },
             nodes: [{
@@ -219,7 +218,6 @@ test("tracked items tab appears when enabled", async ({ page }) => {
               repository: { nameWithOwner: "testorg/testrepo", stargazerCount: 5 },
             }],
           },
-          prInvolves: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
           rateLimit: { limit: 5000, remaining: 4999, resetAt: "2099-01-01T00:00:00Z" },
         },

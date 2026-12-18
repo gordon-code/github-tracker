@@ -4,6 +4,7 @@ import { resetViewState } from "../../src/app/stores/view";
 import type { JSX } from "solid-js";
 
 export { makeIssue, makePullRequest, makeWorkflowRun, makeApiError, makeTrackedItem } from "./factories.js";
+export { makeSecondaryRateLimitError, waitUntilRateLimited } from "./secondary-rate-limit.js";
 
 export function renderWithRouter(
   component: () => JSX.Element,

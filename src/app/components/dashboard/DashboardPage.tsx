@@ -41,13 +41,15 @@ import { JIRA_SETTINGS_ACTION, type JiraIssue } from "../../../shared/jira-types
 import { detectAndLookupJiraKeys } from "../../services/jira-keys";
 import JiraAssignedTab from "./JiraAssignedTab";
 import { updateRelaySnapshot } from "../../lib/mcp-relay";
-import { pushNotification, pushError, dismissNotificationBySource, getNotifications } from "../../lib/errors";
+import { pushNotification, dismissNotificationBySource, getNotifications } from "../../lib/errors";
+import { pushApiErrors } from "../../lib/api-errors";
 import { checkPatExpiryReminder } from "../../lib/pat-expiry";
 import { detectNewItems, dispatchNotifications } from "../../lib/notifications";
 import { getClient, getGraphqlRateLimit, fetchRateLimitDetails } from "../../services/github";
 import { isGitHubApiOutage } from "../../services/github-status";
+import { isSecondaryRateLimited, isSecondaryRateLimitMessage } from "../../lib/secondary-rate-limit";
 import { canApprovePR, canMarkPRReady, formatCount, prSizeCategory, rateLimitCssClass, stripParenthetical } from "../../lib/format";
-import { setsEqual } from "../../lib/collections";
+import { mergeById, setsEqual } from "../../lib/collections";
 import { Tooltip } from "../shared/Tooltip";
 import { isIssueVisible, isPrVisible, isRunVisible, matchesActionsConclusionFilter } from "../../lib/filters";
 import { isUserInvolved } from "../../lib/grouping";
@@ -426,10 +428,31 @@ onAuthCleared(() => {
     if (_eventsCoordinator() === eventsCoord) _setEventsCoordinator(null);
   }
   clearHotSets();
+  _consecutiveInterruptedRefreshes.graphql = 0;
+  _consecutiveInterruptedRefreshes.rest = 0;
 });
 
 let _targetedPushedEnrichmentDegraded = false;
 const KEYED = { key: "id", merge: true } as const;
+
+/**
+ * Refreshes interrupted by a secondary rate limit keep previously loaded items for
+ * at most this many in a row; after that the dashboard shows only fetched data, so
+ * closed items can't linger indefinitely for configs that trip the limit every cycle.
+ */
+const MAX_CONSECUTIVE_INTERRUPTED_MERGES = 3;
+/** Consecutive refreshes interrupted per API (GraphQL: issues + PRs; REST: workflow runs). */
+const _consecutiveInterruptedRefreshes = { graphql: 0, rest: 0 };
+
+/** Fetched runs win; previous runs are kept only for selected repos with no fetched runs. */
+function mergeRunsForSkippedRepos(previous: readonly WorkflowRun[], fetched: readonly WorkflowRun[]): WorkflowRun[] {
+  const selectedRepos = new Set(config.selectedRepos.map((r) => r.fullName));
+  const fetchedRepos = new Set(fetched.map((run) => run.repoFullName));
+  return mergeById(
+    previous.filter((run) => selectedRepos.has(run.repoFullName) && !fetchedRepos.has(run.repoFullName)),
+    fetched,
+  );
+}
 
 async function pollFetch(force = false): Promise<DashboardData> {
   // Only show skeleton on initial load (no data yet).
@@ -446,10 +469,10 @@ async function pollFetch(force = false): Promise<DashboardData> {
     const data = await fetchAllData((lightData) => {
       if (fetchEpoch !== identityEpoch()) return;
       // Phase 1: render light issues + PRs immediately — but only on initial
-      // load (no cached data). On reload with cached data, the cache already
-      // has enriched PRs; replacing them with light PRs would cause a visible
-      // flicker (badges disappear then reappear when phase 2 arrives).
-      if (dashboardData.pullRequests.length === 0) {
+      // load (no cached or previously loaded data). Replacing existing data
+      // with phase-1 results causes PR badge flicker and would overwrite
+      // loaded issues before a rate-limited phase-2 merge can preserve them.
+      if (dashboardData.pullRequests.length === 0 && dashboardData.issues.length === 0) {
         realDataCommitted = true;
         batch(() => {
           setDashboardData(
@@ -473,32 +496,66 @@ async function pollFetch(force = false): Promise<DashboardData> {
     if (fetchEpoch !== identityEpoch()) {
       throw new StaleIdentityError();
     }
-    const hasErrors = data.errors.length > 0;
-    setLastFetchHadErrors(hasErrors);
+    const interrupted = data.rateLimitInterrupted;
+    const wasInterrupted = Boolean(interrupted?.graphql || interrupted?.rest);
+    for (const scope of ["graphql", "rest"] as const) {
+      _consecutiveInterruptedRefreshes[scope] = interrupted?.[scope] ? _consecutiveInterruptedRefreshes[scope] + 1 : 0;
+    }
+    // An interrupted fetch is partial even if it carried no error entries; treat it
+    // as errored so tracked-item auto-removal waits for a clean refresh.
+    const hasErrors = data.errors.length > 0 || wasInterrupted;
+    const hasNonRateLimitError = data.errors.some(
+      (e) => !e.secondaryRateLimit && !isSecondaryRateLimitMessage(e.message),
+    );
 
-    // When the fetch had errors and returned no data, keep stale dashboard
-    // visible rather than wiping it to empty. This prevents the summary strip,
-    // tab counts, and tracked items from vanishing during rate limiting.
-    if (hasErrors && data.issues.length === 0 && data.pullRequests.length === 0 && data.workflowRuns.length === 0) {
+    // When a non-rate-limit failure returns no data, keep the stale dashboard
+    // visible rather than wiping it to empty. Rate-limit-only interrupted refreshes
+    // fall through to the per-scope merge/filter logic below so deselected repos
+    // are dropped and stale items expire after MAX_CONSECUTIVE_INTERRUPTED_MERGES.
+    if ((!wasInterrupted || hasNonRateLimitError) && hasErrors && data.issues.length === 0 && data.pullRequests.length === 0 && data.workflowRuns.length === 0) {
+      setLastFetchHadErrors(hasErrors);
       setDashboardData("loading", false);
       return data;
     }
 
-    setHasFetchedFresh(true);
     const now = new Date();
     const currentLogin = user()?.login ?? "";
-    const pullRequests = fallbackToPreviousEnrichment(
-      unwrap(dashboardData.pullRequests),
-      data.pullRequests,
-    );
+    const previousIssues = unwrap(dashboardData.issues);
+    const previousPullRequests = unwrap(dashboardData.pullRequests);
+    const previousRuns = unwrap(dashboardData.workflowRuns);
+    const freshPullRequests = fallbackToPreviousEnrichment(previousPullRequests, data.pullRequests);
+    // A secondary rate limit skipped part of this fetch: fetched items win by id and
+    // previously loaded items from still-polled repos are kept, for at most
+    // MAX_CONSECUTIVE_INTERRUPTED_MERGES refreshes in a row.
+    const keepPrevious = (scope: "graphql" | "rest"): boolean =>
+      Boolean(interrupted?.[scope]) && _consecutiveInterruptedRefreshes[scope] <= MAX_CONSECUTIVE_INTERRUPTED_MERGES;
+    const polledRepos = new Set([
+      ...config.selectedRepos.map((r) => r.fullName),
+      ...config.upstreamRepos.map((r) => r.fullName),
+    ]);
+    const issues = keepPrevious("graphql")
+      ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName)), data.issues)
+      : data.issues;
+    const pullRequests = keepPrevious("graphql")
+      ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName)), freshPullRequests)
+      : freshPullRequests;
     for (const pr of pullRequests) {
       applyRecentReadyGuard(pr);
       applyRecentApprovalGuard(pr, currentLogin);
     }
-    const filteredRuns = config.enableActions ? data.workflowRuns : [];
-    realDataCommitted = true;
+    // A repo's fetched runs are authoritative; previous runs are kept only for
+    // selected repos that returned none this time.
+    const runs = keepPrevious("rest") ? mergeRunsForSkippedRepos(previousRuns, data.workflowRuns) : data.workflowRuns;
+    const filteredRuns = config.enableActions ? runs : [];
+    const hasMergedData = issues.length > 0 || pullRequests.length > 0 || filteredRuns.length > 0;
+    const hadPreviousData = previousIssues.length > 0 || previousPullRequests.length > 0 || previousRuns.length > 0;
+    if (!wasInterrupted || hasMergedData || hadPreviousData) {
+      realDataCommitted = true;
+    }
     batch(() => {
-      setDashboardData("issues", reconcile(data.issues, KEYED));
+      setLastFetchHadErrors(hasErrors);
+      setHasFetchedFresh(true);
+      setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(filteredRuns, KEYED));
       setDashboardData({ loading: false, lastRefreshedAt: now });
@@ -507,15 +564,16 @@ async function pollFetch(force = false): Promise<DashboardData> {
       seedCachedDashboardBodies();
     }
     const hotPullRequests = pinRecentlyMutatedPRs(pullRequests);
-    rebuildHotSets({ ...data, pullRequests: hotPullRequests, workflowRuns: filteredRuns });
+    rebuildHotSets({ ...data, issues, pullRequests: hotPullRequests, workflowRuns: filteredRuns });
     // Persist for stale-while-revalidate on full page reload.
     // Errors are transient and not persisted.
     const snapshotLogin = user()?.login;
-    if (snapshotLogin) {
+    if (snapshotLogin && (!wasInterrupted || hasMergedData || hadPreviousData)) {
       writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
     }
     _targetedPushedEnrichmentDegraded = false;
-    return { ...data, pullRequests };
+    // Callers (backfill-error escalation, new-item detection) see only freshly fetched PRs.
+    return { ...data, pullRequests: freshPullRequests };
   } catch (err) {
     // A poll started under a previous identity must not touch the current
     // identity's store, token, or error surfaces.
@@ -641,11 +699,7 @@ function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch:
   });
 
   const targetedBackfillErrors = data.errors.filter(isBackfillError);
-  for (const err of data.errors) {
-    if (!isBackfillError(err)) {
-      pushError(err.repo, err.message, err.retryable);
-    }
-  }
+  pushApiErrors(data.errors.filter((err) => !isBackfillError(err)));
   if (
     targetedBackfillErrors.length > 0 &&
     (targetedBackfillErrors.some((e) => !e.retryable) || hasDegradedEnrichment(data.pullRequests))
@@ -997,6 +1051,9 @@ export default function DashboardPage() {
     if (!_coordinator()) {
       _setCoordinator(createPollCoordinator(() => config.refreshInterval, pollFetch, {
         onOutagePaused: () => {
+          if (dashboardData.loading) setDashboardData("loading", false);
+        },
+        onRateLimitPaused: () => {
           if (dashboardData.loading) setDashboardData("loading", false);
         },
       }));
@@ -1564,18 +1621,25 @@ export default function DashboardPage() {
           }
 
           let failedCount = 0;
-          if (toFetch.length > 0) {
-            const { bodies: bodyMap, failedIds, unauthorized } = await fetchDashboardIssueBodies(
+          // During a GraphQL secondary-rate-limit cooldown, skip the network fetch but
+          // still rebuild the maps below from cached bodies. The skipped ids are
+          // unresolved, which keeps the "don't replace valid data" guard below armed.
+          if (toFetch.length > 0 && isSecondaryRateLimited("graphql")) {
+            failedCount = toFetch.length;
+          } else if (toFetch.length > 0) {
+            const { bodies: bodyMap, failedIds, skippedIds, unauthorized } = await fetchDashboardIssueBodies(
               octokit,
               toFetch.map((di) => di.nodeId)
             );
             if (authGen !== identityEpoch() || getClient() !== octokit || unauthorized) return;
-            failedCount = failedIds.size;
+            // Skipped ids are unresolved too, for the "don't replace valid data" guard below.
+            failedCount = failedIds.size + (skippedIds?.size ?? 0);
             let cacheUpdated = false;
             for (const di of toFetch) {
               if (failedIds.has(di.nodeId)) {
                 _dashboardBodyFailureCooldown.set(di.nodeId, now);
-              } else {
+              } else if (!skippedIds?.has(di.nodeId)) {
+                // Rate-limit-skipped ids weren't attempted: leave their failure state as is.
                 _dashboardBodyFailureCooldown.delete(di.nodeId);
               }
               if (bodyMap.has(di.nodeId)) {
@@ -1635,7 +1699,8 @@ export default function DashboardPage() {
     const enrichmentPending = awaitingEnrichment();
     void dashboardData.lastRefreshedAt;
     const apiOutage = isGitHubApiOutage();
-    if (!depsEnabled || apiOutage) return;
+    // Not reactive: re-checked on the next refresh after the cooldown ends.
+    if (!depsEnabled || apiOutage || isSecondaryRateLimited("graphql")) return;
     if (_fetchingDepBodies) {
       console.debug("[dashboard] depBodies effect: skipped — fetch already in flight");
       return;
@@ -1674,16 +1739,17 @@ export default function DashboardPage() {
     void (async () => {
       try {
         const nodeIds = toFetch.map((pr) => pr.nodeId!);
-        const { bodies: bodyMap, failedIds, unauthorized } = await fetchDepPRBodies(octokit, nodeIds);
+        const { bodies: bodyMap, failedIds, skippedIds, unauthorized } = await fetchDepPRBodies(octokit, nodeIds);
         if (authGen !== identityEpoch() || getClient() !== octokit || unauthorized) return;
-        console.debug(`[dashboard] depBodies effect: fetch resolved after ${Date.now() - effectStart}ms`, { requested: toFetch.length, returned: bodyMap.size, failed: failedIds.size });
+        console.debug(`[dashboard] depBodies effect: fetch resolved after ${Date.now() - effectStart}ms`, { requested: toFetch.length, returned: bodyMap.size, failed: failedIds.size, skipped: skippedIds?.size ?? 0 });
 
         // Record/clear per-PR cooldown so a batch that errored or timed out isn't
-        // retried again until DEP_BODY_FAILURE_COOLDOWN_MS has elapsed.
+        // retried again until DEP_BODY_FAILURE_COOLDOWN_MS has elapsed. Ids skipped
+        // by a secondary-rate-limit cooldown weren't attempted, so their state is unchanged.
         for (const pr of toFetch) {
           if (pr.nodeId && failedIds.has(pr.nodeId)) {
             _depBodyFailureCooldown.set(pr.id, now);
-          } else {
+          } else if (!(pr.nodeId && skippedIds?.has(pr.nodeId))) {
             _depBodyFailureCooldown.delete(pr.id);
           }
         }

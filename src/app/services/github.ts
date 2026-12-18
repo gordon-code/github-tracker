@@ -6,8 +6,23 @@ import { paginateRest } from "@octokit/plugin-paginate-rest";
 import { cachedFetch, type CachedFetchOptions, type ConditionalHeaders } from "../stores/cache";
 import { token, handleRuntimeUnauthorized, clearAuthOutageSuspension } from "../stores/auth";
 import { isUnauthorizedError } from "../lib/http-errors";
+import {
+  isSecondaryRateLimitError,
+  isSecondaryRateLimited,
+  extractRetryAfterSeconds,
+  getSecondaryRateLimitRemainingMs,
+  noteRequestSucceeded,
+  recordSecondaryRateLimit,
+  resetSecondaryRateLimit,
+  setSecondaryRateLimitOwner,
+  type SecondaryRateLimitScope,
+} from "../lib/secondary-rate-limit";
 import { pushNotification } from "../lib/errors";
 import { APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE, isReadOnlyGraphqlQuery } from "../../shared/validation";
+
+function scopeForUrl(url: string): SecondaryRateLimitScope {
+  return url === "/graphql" ? "graphql" : "rest";
+}
 
 export { APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE, isReadOnlyGraphqlQuery };
 
@@ -299,12 +314,20 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
         console.warn(
           `[github] Secondary rate limit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
         );
-        pushNotification("rate-limit", `Secondary rate limit — retrying in ${retryAfter}s. Consider reducing tracked repos.`, "warning", true);
-        return (
+        const shouldRetry =
           retryCount < 1 &&
           retryAfter <= MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC &&
-          !options.request?.signal?.aborted
-        );
+          !options.request?.signal?.aborted;
+        if (shouldRetry) {
+          // Pause other requests for the same API while this one waits to retry. An
+          // inline-retryable delay (≤15s) always comes from a real Retry-After header —
+          // the throttle plugin's no-header fallback is 60s. Non-retried hits are
+          // recorded by the request wrap hook, which sees the real headers and applies
+          // backoff when there's no Retry-After.
+          recordSecondaryRateLimit(scopeForUrl(options.url), retryAfter);
+          pushNotification("rate-limit", `Secondary rate limit — retrying in ${retryAfter}s. Consider reducing tracked repos.`, "warning", true);
+        }
+        return shouldRetry;
       },
     },
     retry: {
@@ -328,6 +351,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
   // Track every API request for usage analytics + update rate limit display
   client.hook.wrap("request", async (request, options) => {
     const isGraphql = options.url === "/graphql";
+    const scope = scopeForUrl(options.url);
     const method = (options.method ?? "GET").toUpperCase();
     // GraphQL: apiSource is passed via `request: { apiSource }` because @octokit/graphql
     // treats unknown top-level keys as GraphQL variables. The `request` key is in
@@ -373,6 +397,22 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
           }
         } catch { /* never mask the original error */ }
       }
+      if (status === 304) {
+        // ETag revalidation (conditional REST poll) — a clean, successful round trip.
+        noteRequestSucceeded(scope);
+      } else if (isSecondaryRateLimitError(err)) {
+        const wasCooling = isSecondaryRateLimited(scope);
+        recordSecondaryRateLimit(scope, extractRetryAfterSeconds(err));
+        if (!wasCooling) {
+          const seconds = Math.ceil(getSecondaryRateLimitRemainingMs(scope) / 1000);
+          pushNotification(
+            "rate-limit",
+            `GitHub secondary rate limit — pausing ${isGraphql ? "GraphQL" : "REST"} sync for ${seconds}s. Consider reducing tracked repos.`,
+            "warning",
+            true,
+          );
+        }
+      }
       if (isUnauthorizedError(err)) {
         if (typeof reqMeta?.onUnauthorized === "function") {
           try {
@@ -392,6 +432,11 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
 
     if (status >= 200 && status < 300) {
       clearAuthOutageSuspension();
+      // GraphQL can answer HTTP 200 with a secondary-limit error in the body; only a
+      // clean response ends the backoff streak.
+      if (!(response.data as { errors?: unknown[] } | undefined)?.errors?.length) {
+        noteRequestSucceeded(scope);
+      }
     }
 
     // Success path — fire callbacks (api-usage.ts registers at module scope) and update RL display
@@ -477,6 +522,11 @@ let _clientToken: string | null = null;
 function syncClientWithToken(): void {
   const currentToken = untrack(token);
   if (currentToken === _clientToken) return;
+  // Clear cooldowns when switching tokens or signing out. The first client of a page
+  // load keeps a cooldown restored from sessionStorage for the same token, so a
+  // reload can't bypass it.
+  if (_clientToken !== null || !currentToken) resetSecondaryRateLimit();
+  if (currentToken) setSecondaryRateLimitOwner(currentToken);
   if (currentToken) {
     try {
       _setClient(createGitHubClient(currentToken));

@@ -29,11 +29,10 @@ function makeDepPR(overrides: Record<string, unknown> = {}) {
 function graphqlWithDepPRs(prs: Record<string, unknown>[], issues: Record<string, unknown>[] = []) {
   return {
     data: {
-      issues: { issueCount: issues.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes: issues },
-      prInvolves: {
-        issueCount: prs.length,
+      involved: {
+        issueCount: issues.length + prs.length,
         pageInfo: { hasNextPage: false, endCursor: null },
-        nodes: prs,
+        nodes: [...issues, ...prs],
       },
       prReviewReq: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
       rateLimit: { limit: 5000, remaining: 4999, resetAt: "2099-01-01T00:00:00Z" },

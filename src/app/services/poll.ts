@@ -1,6 +1,16 @@
 import { createSignal, createEffect, createRoot, untrack, onCleanup } from "solid-js";
 import { captureException } from "../lib/sentry-facade";
 import { getClient, fetchRateLimitDetails } from "./github";
+import {
+  isSecondaryRateLimited,
+  isSecondaryRateLimitError,
+  extractRetryAfterSeconds,
+  getSecondaryRateLimitRemainingMs,
+  getSecondaryRateLimitTripCount,
+  onSecondaryRateLimitChange,
+  recordSecondaryRateLimit,
+  resetSecondaryRateLimit,
+} from "../lib/secondary-rate-limit";
 import { fetchGitHubStatus, isGitHubApiOutage, getGitHubStatus } from "./github-status";
 import { config } from "../stores/config";
 import { user, onAuthCleared, identityEpoch, clearAuthOutageSuspension } from "../stores/auth";
@@ -31,8 +41,10 @@ import {
 import { fetchUserEvents, parseRepoEvents, resetEventsState, type RepoEventSummary } from "./events";
 import { PR_ENRICHMENT_NOTIFICATION_SOURCE } from "../../shared/types";
 import { detectNewItems, dispatchNotifications, _resetNotificationState } from "../lib/notifications";
+import { pushApiErrors } from "../lib/api-errors";
 import {
   pushError,
+  pushNotification,
   getNotifications,
   dismissNotificationBySource,
   startCycleTracking,
@@ -47,6 +59,13 @@ export interface DashboardData {
   pullRequests: PullRequest[];
   workflowRuns: WorkflowRun[];
   errors: ApiError[];
+  /**
+   * Set when a secondary-rate-limit cooldown was active at the start of the fetch
+   * or tripped during it, per API. The flagged data is partial: consumers should
+   * merge it with previously loaded items instead of replacing them. GraphQL
+   * covers issues and pull requests; REST covers workflow runs.
+   */
+  rateLimitInterrupted?: { graphql: boolean; rest: boolean };
 }
 
 export interface PollCoordinator {
@@ -163,6 +182,7 @@ export function resetPollState(): void {
   _hotPollGeneration = 0;
   _consecutiveBackfillFailures = 0;
   resetPREnrichmentCache();
+  resetSecondaryRateLimit();
   _resetNotificationState();
   resetEmptyActionRepos();
   resetNotificationState();
@@ -307,6 +327,17 @@ export async function fetchAllData(
         })
     : undefined;
 
+  // Snapshot secondary-rate-limit state so a fetch interrupted by a cooldown can be
+  // flagged as partial (see DashboardData.rateLimitInterrupted).
+  const tripsBefore = {
+    graphql: getSecondaryRateLimitTripCount("graphql"),
+    rest: getSecondaryRateLimitTripCount("rest"),
+  };
+  const coolingAtStart = {
+    graphql: isSecondaryRateLimited("graphql"),
+    rest: isSecondaryRateLimited("rest"),
+  };
+
   const [issuesAndPrsResult, runResult] = await Promise.allSettled([
     fetchIssuesAndPullRequests(octokit, combinedRepos, userLogin, {
       onLightData: forwardLightData,
@@ -334,7 +365,14 @@ export async function fetchAllData(
         ? (err as Record<string, unknown>).status as number
         : null;
       const message = err instanceof Error ? err.message : String(err);
-      topLevelErrors.push({ repo: label, statusCode, message, retryable: statusCode === null || (statusCode !== null && statusCode >= 500) });
+      const isSecondaryRl = isSecondaryRateLimitError(err);
+      topLevelErrors.push({
+        repo: label,
+        statusCode,
+        message,
+        retryable: !isSecondaryRl && (statusCode === null || statusCode >= 500),
+        ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
+      });
     }
   }
 
@@ -349,11 +387,18 @@ export async function fetchAllData(
     ...(runData?.errors ?? []),
   ];
 
+  const rateLimitInterrupted = {
+    graphql: coolingAtStart.graphql || getSecondaryRateLimitTripCount("graphql") !== tripsBefore.graphql,
+    rest: config.enableActions &&
+      (coolingAtStart.rest || getSecondaryRateLimitTripCount("rest") !== tripsBefore.rest),
+  };
+
   return {
     issues: issuesAndPrsData?.issues ?? [],
     pullRequests: issuesAndPrsData?.pullRequests ?? [],
     workflowRuns: runData?.workflowRuns ?? [],
     errors,
+    ...(rateLimitInterrupted.graphql || rateLimitInterrupted.rest ? { rateLimitInterrupted } : {}),
   };
 }
 
@@ -368,6 +413,7 @@ const POLL_MANAGED_SOURCES = new Set([
   "poll",
   "graphql",
   "rate-limit",
+  "workflow-runs",
   "search/issues",
   "search/prs",
   PR_ENRICHMENT_NOTIFICATION_SOURCE,
@@ -393,7 +439,7 @@ function withJitter(intervalMs: number): number {
 export function createPollCoordinator(
   getInterval: () => number,
   fetchAll: (force?: boolean) => Promise<DashboardData>,
-  options?: { onOutagePaused?: () => void },
+  options?: { onOutagePaused?: () => void; onRateLimitPaused?: () => void },
 ): PollCoordinator {
   const [isRefreshing, setIsRefreshing] = createSignal(false);
   const [lastRefreshAt, setLastRefreshAt] = createSignal<Date | null>(null);
@@ -405,9 +451,51 @@ export function createPollCoordinator(
   let hiddenAt: number | null = null;
   let destroyed = false;
   let pendingForce = false;
+  let pendingRateLimitRecovery = false;
   let statusProbeInFlight = false;
   let fetchStartCount = 0;
   let outageProbeTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  let rateLimitRetryTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  function clearRateLimitRetryTimer(): void {
+    if (rateLimitRetryTimeoutId !== null) {
+      clearTimeout(rateLimitRetryTimeoutId);
+      rateLimitRetryTimeoutId = null;
+    }
+  }
+
+  /**
+   * One-shot refresh right after a cooldown ends. When GraphQL is cooling, wait
+   * for GraphQL (a full refresh is blocked until it clears); if REST is still
+   * cooling after that refresh runs, finally re-arms for the REST deadline.
+   */
+  function scheduleRateLimitRetry(): void {
+    clearRateLimitRetryTimer();
+    if (destroyed) return;
+    const graphqlMs = getSecondaryRateLimitRemainingMs("graphql");
+    const restMs = getSecondaryRateLimitRemainingMs("rest");
+    const remainingMs = graphqlMs > 0 ? graphqlMs : restMs;
+    if (remainingMs <= 0) return;
+    pendingRateLimitRecovery = false;
+    rateLimitRetryTimeoutId = setTimeout(() => {
+      rateLimitRetryTimeoutId = null;
+      if (destroyed) return;
+      if (document.visibilityState === "hidden") {
+        // Hidden tabs don't poll; mark the tab so returning to it triggers a catch-up fetch.
+        hiddenAt = Date.now() - REVISIT_THRESHOLD_MS - 1;
+        return;
+      }
+      if (isRefreshing()) {
+        pendingRateLimitRecovery = true;
+        return;
+      }
+      void doFetch();
+    }, remainingMs + 1_000);
+  }
+
+  const unsubscribeRateLimit = onSecondaryRateLimitChange(() => {
+    scheduleRateLimitRetry();
+  });
 
   function clearOutageProbeTimer(): void {
     if (outageProbeTimeoutId !== null) {
@@ -496,6 +584,27 @@ export function createPollCoordinator(
       }
       return;
     }
+    // A full refresh is GraphQL-heavy, so a GraphQL secondary-rate-limit cooldown
+    // pauses it — including manual Refresh, since GitHub asks clients not to retry
+    // before Retry-After elapses. A REST-only cooldown lets the tick run; workflow
+    // run fetches short-circuit themselves.
+    if (isSecondaryRateLimited("graphql")) {
+      // Explain the pause on a manual Refresh, or when nothing has loaded yet this
+      // page (e.g. reloaded during a persisted cooldown), and refresh once it ends —
+      // also when automatic refresh is Off or the interval is long.
+      if (force || lastRefreshAt() === null) {
+        const seconds = Math.ceil(getSecondaryRateLimitRemainingMs("graphql") / 1000);
+        pushNotification(
+          "rate-limit",
+          `GitHub secondary rate limit — refresh available in ${seconds}s`,
+          "warning",
+          true,
+        );
+      }
+      options?.onRateLimitPaused?.();
+      scheduleRateLimitRetry();
+      return;
+    }
     let probedStatusThisTick = false;
     if (!force && isGitHubApiOutage()) {
       if (statusProbeInFlight) return;
@@ -520,6 +629,11 @@ export function createPollCoordinator(
       probedStatusThisTick = true;
     }
     checkAndResetIfExpired();
+    if (isSecondaryRateLimited("rest")) {
+      if (rateLimitRetryTimeoutId === null) scheduleRateLimitRetry();
+    } else {
+      clearRateLimitRetryTimer();
+    }
     fetchStartCount++;
     setIsRefreshing(true);
     // Fire-and-forget: seeds footer signals concurrently with fetchAll. If GET /rate_limit
@@ -536,7 +650,7 @@ export function createPollCoordinator(
     // Snapshot sources of notifications from previous cycle (for reconciliation)
     const previousSources = new Set(
       getNotifications()
-        .filter((n) => POLL_MANAGED_SOURCES.has(n.source) || n.source.includes("/"))
+        .filter((n) => POLL_MANAGED_SOURCES.has(n.source) || n.source.includes("/") || n.source.startsWith("tracked-user:"))
         .map((n) => n.source)
     );
     const cycleToken = startCycleTracking();
@@ -549,10 +663,7 @@ export function createPollCoordinator(
       }
       setLastRefreshAt(new Date());
       // Surface per-repo API errors globally, routing backfill-batch-* through 3-Tier escalation
-      const nonBackfillErrors = processBackfillErrors(data.errors, data.pullRequests);
-      for (const err of nonBackfillErrors) {
-        pushError(err.repo, err.message, err.retryable);
-      }
+      pushApiErrors(processBackfillErrors(data.errors, data.pullRequests));
       // Reconcile: dismiss notifications for sources that didn't push this cycle
       const pushedThisCycle = endCycleTracking(cycleToken);
       for (const source of previousSources) {
@@ -581,7 +692,23 @@ export function createPollCoordinator(
       setIsRefreshing(false);
       if (pendingForce) {
         pendingForce = false;
+        pendingRateLimitRecovery = false;
         void doFetch(true);
+      } else if (pendingRateLimitRecovery) {
+        pendingRateLimitRecovery = false;
+        if (!destroyed) {
+          if (document.visibilityState === "hidden") {
+            hiddenAt = Date.now() - REVISIT_THRESHOLD_MS - 1;
+          } else {
+            void doFetch();
+          }
+        }
+      } else if (
+        !destroyed &&
+        (isSecondaryRateLimited("graphql") || isSecondaryRateLimited("rest")) &&
+        rateLimitRetryTimeoutId === null
+      ) {
+        scheduleRateLimitRetry();
       }
     }
   }
@@ -686,8 +813,11 @@ export function createPollCoordinator(
   function destroy(): void {
     destroyed = true;
     pendingForce = false;
+    pendingRateLimitRecovery = false;
+    unsubscribeRateLimit();
     clearTimer();
     clearOutageProbeTimer();
+    clearRateLimitRetryTimer();
     clearWakeAndOnlineTimers();
     document.removeEventListener("visibilitychange", handleVisibilityChange);
   }
@@ -697,10 +827,13 @@ export function createPollCoordinator(
   function manualRefresh(): void {
     clearWakeAndOnlineTimers();
     hiddenAt = null;
+    // doFetch skips a refresh blocked by the GraphQL cooldown; keep the existing
+    // schedule so the next automatic refresh isn't pushed a full interval out.
+    const blockedByRateLimit = isSecondaryRateLimited("graphql");
     void doFetch(true);
     // Reset interval timer so next auto-poll is a full interval from now
     const currentInterval = getInterval();
-    if (currentInterval > 0) {
+    if (currentInterval > 0 && !blockedByRateLimit) {
       startTimer(currentInterval);
     }
   }
@@ -836,6 +969,8 @@ export async function fetchHotData(priorConsecutiveFailures = 0): Promise<{
   runUpdates: Map<number, HotWorkflowRunUpdate>;
   generation: number;
   hadErrors: boolean;
+  /** True when hadErrors is set only because of secondary-rate-limit skips or trips. */
+  rateLimitOnly: boolean;
 }> {
   const reportToSentry = priorConsecutiveFailures >= HOT_POLL_SENTRY_THRESHOLD;
   // Capture generation BEFORE any async work so callers can detect if a full
@@ -845,45 +980,78 @@ export async function fetchHotData(priorConsecutiveFailures = 0): Promise<{
   const prUpdates = new Map<number, HotPRStatusUpdate>();
   const runUpdates = new Map<number, HotWorkflowRunUpdate>();
   let hadErrors = false;
+  let sawOtherError = false;
 
   const octokit = getClient();
   if (!octokit || (_hotPRs.size === 0 && _hotRuns.size === 0)) {
-    return { prUpdates, runUpdates, generation, hadErrors };
+    return { prUpdates, runUpdates, generation, hadErrors, rateLimitOnly: false };
   }
 
+  // A cooldown already active when the cycle starts skips that API silently (the
+  // pause was surfaced when it tripped); a limit tripped mid-cycle marks hadErrors.
+  const skipPRStatus = isSecondaryRateLimited("graphql");
+  const skipRuns = isSecondaryRateLimited("rest");
+
   // PR status fetch — wrap in try/catch so failures don't crash the hot poll
-  const nodeIds = [..._hotPRs.keys()];
+  const nodeIds = skipPRStatus ? [] : [..._hotPRs.keys()];
   try {
     const prResult = await fetchHotPRStatus(octokit, nodeIds, { reportToSentry });
-    if (prResult.hadErrors) hadErrors = true;
+    if (prResult.hadErrors) {
+      hadErrors = true;
+      if (prResult.hadNonRateLimitErrors) sawOtherError = true;
+    }
     for (const [id, update] of prResult.results) {
       prUpdates.set(id, update);
     }
   } catch (err) {
     if (isUnauthorizedError(err)) throw err;
     hadErrors = true;
+    if (!isSecondaryRateLimitError(err)) sawOtherError = true;
     console.warn("[hot-poll] PR status fetch failed:", err);
-    if (reportToSentry) {
+    if (reportToSentry && !isSecondaryRateLimitError(err)) {
       captureException(err, { tags: { source: "hot-poll-pr-fetch" } });
     }
     // Items stay in _hotPRs for retry next cycle
   }
 
-  // Workflow run fetches — bounded concurrency via pooledAllSettled
-  const runEntries = [..._hotRuns.entries()];
-  const runTasks = runEntries.map(
-    ([runId, descriptor]) => async () => fetchWorkflowRunById(octokit, { id: runId, ...descriptor })
-  );
-  const runResults = await pooledAllSettled(runTasks, HOT_RUNS_CONCURRENCY);
-  for (const result of runResults) {
-    if (result.status === "fulfilled") {
-      runUpdates.set(result.value.id, result.value);
-    } else {
-      if (isUnauthorizedError(result.reason)) throw result.reason;
-      hadErrors = true;
-      console.warn("[hot-poll] Workflow run fetch failed:", result.reason);
-      if (reportToSentry) {
-        captureException(result.reason, { tags: { source: "hot-poll-run-fetch" } });
+  // Workflow run fetches (REST) — bounded concurrency via pooledAllSettled. A REST
+  // cooldown that tripped earlier in this cycle skips them and marks hadErrors.
+  if (!skipRuns && isSecondaryRateLimited("rest")) {
+    if (_hotRuns.size > 0) hadErrors = true;
+  } else if (!skipRuns) {
+    const runEntries = [..._hotRuns.entries()];
+    const runTasks = runEntries.map(([runId, descriptor]) => async () => {
+      if (isSecondaryRateLimited("rest")) return null;
+      try {
+        return await fetchWorkflowRunById(octokit, { id: runId, ...descriptor });
+      } catch (err) {
+        if (isSecondaryRateLimitError(err)) {
+          recordSecondaryRateLimit("rest", extractRetryAfterSeconds(err));
+        }
+        throw err;
+      }
+    });
+    const runResults = await pooledAllSettled(runTasks, HOT_RUNS_CONCURRENCY);
+    for (const result of runResults) {
+      if (result.status === "fulfilled") {
+        if (result.value === null) {
+          hadErrors = true;
+        } else {
+          runUpdates.set(result.value.id, result.value);
+        }
+      } else {
+        if (isUnauthorizedError(result.reason)) throw result.reason;
+        const isSecondaryRl = isSecondaryRateLimitError(result.reason);
+        if (isSecondaryRl) {
+          recordSecondaryRateLimit("rest", extractRetryAfterSeconds(result.reason));
+        } else {
+          sawOtherError = true;
+        }
+        hadErrors = true;
+        console.warn("[hot-poll] Workflow run fetch failed:", result.reason);
+        if (reportToSentry && !isSecondaryRl) {
+          captureException(result.reason, { tags: { source: "hot-poll-run-fetch" } });
+        }
       }
     }
   }
@@ -925,7 +1093,7 @@ export async function fetchHotData(priorConsecutiveFailures = 0): Promise<{
     }
   }
 
-  return { prUpdates, runUpdates, generation, hadErrors };
+  return { prUpdates, runUpdates, generation, hadErrors, rateLimitOnly: hadErrors && !sawOtherError };
 }
 
 /**
@@ -993,7 +1161,7 @@ export function createHotPollCoordinator(
       return;
     }
 
-    if (isGitHubApiOutage()) {
+    if (isGitHubApiOutage() || (isSecondaryRateLimited("graphql") && isSecondaryRateLimited("rest"))) {
       consecutiveFailures = 0;
       schedule(myGeneration);
       return;
@@ -1017,12 +1185,15 @@ export function createHotPollCoordinator(
     startedCycle = true;
     options?.onStart?.(new Set(_hotPRs.values()), new Set(_hotRuns.keys()));
     try {
-      const { prUpdates, runUpdates, generation, hadErrors } = await fetchHotData(consecutiveFailures);
+      const { prUpdates, runUpdates, generation, hadErrors, rateLimitOnly } = await fetchHotData(consecutiveFailures);
       // Chain destroyed or identity changed during fetch
       if (myGeneration !== chainGeneration || cycleEpoch !== identityEpoch()) return;
       if (hadErrors) {
         consecutiveFailures++;
-        pushError("hot-poll", "Some status updates failed — retrying with backoff", true);
+        // A secondary rate limit is already surfaced under "rate-limit".
+        if (!rateLimitOnly) {
+          pushError("hot-poll", "Some status updates failed — retrying with backoff", true);
+        }
       } else {
         consecutiveFailures = 0;
         dismissNotificationBySource("hot-poll");
@@ -1163,11 +1334,13 @@ export async function fetchTargetedRepoData(
     const statusCode = typeof err === "object" && err !== null && typeof (err as Record<string, unknown>).status === "number"
       ? ((err as Record<string, unknown>).status as number)
       : null;
+    const isSecondaryRl = isSecondaryRateLimitError(err);
     errors.push({
       repo: "targeted-issues",
       statusCode,
       message: err instanceof Error ? err.message : String(err),
-      retryable: statusCode === null || statusCode >= 500,
+      retryable: !isSecondaryRl && (statusCode === null || statusCode >= 500),
+      ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
     });
   }
   if (runResult.status === "rejected") {
@@ -1176,11 +1349,13 @@ export async function fetchTargetedRepoData(
     const statusCode = typeof err === "object" && err !== null && typeof (err as Record<string, unknown>).status === "number"
       ? ((err as Record<string, unknown>).status as number)
       : null;
+    const isSecondaryRl = isSecondaryRateLimitError(err);
     errors.push({
       repo: "targeted-runs",
       statusCode,
       message: err instanceof Error ? err.message : String(err),
-      retryable: statusCode === null || statusCode >= 500,
+      retryable: !isSecondaryRl && (statusCode === null || statusCode >= 500),
+      ...(isSecondaryRl ? { secondaryRateLimit: true } : {}),
     });
   }
 
@@ -1245,6 +1420,41 @@ export function seedHotSetsFromTargeted(data: DashboardData): void {
 // more frequently returns stale data and wastes rate-limit quota.
 const EVENTS_POLL_INTERVAL_MS = 60_000;
 
+function mergeRepoEventSummaries(
+  existing: Map<string, RepoEventSummary> | null,
+  incoming: Map<string, RepoEventSummary>,
+  trackedRepoNames: Set<string>,
+): Map<string, RepoEventSummary> {
+  const merged = new Map<string, RepoEventSummary>();
+  if (existing) {
+    for (const [key, summary] of existing) {
+      if (!trackedRepoNames.has(key)) continue;
+      merged.set(key, {
+        ...summary,
+        eventTypes: new Set(summary.eventTypes),
+      });
+    }
+  }
+  for (const [key, summary] of incoming) {
+    const prev = merged.get(key);
+    if (!prev) {
+      merged.set(key, {
+        ...summary,
+        eventTypes: new Set(summary.eventTypes),
+      });
+      continue;
+    }
+    for (const t of summary.eventTypes) prev.eventTypes.add(t);
+    prev.hasIssueActivity = prev.hasIssueActivity || summary.hasIssueActivity;
+    prev.hasPRActivity = prev.hasPRActivity || summary.hasPRActivity;
+    prev.hasWorkflowActivity = prev.hasWorkflowActivity || summary.hasWorkflowActivity;
+    if (summary.latestEventAt > prev.latestEventAt) {
+      prev.latestEventAt = summary.latestEventAt;
+    }
+  }
+  return merged;
+}
+
 export function createEventsPollCoordinator(
   getUsername: () => string,
   getTrackedRepoNames: () => Set<string>,
@@ -1254,11 +1464,15 @@ export function createEventsPollCoordinator(
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   let chainGeneration = 0;
   let consecutiveFailures = 0;
+  let pendingRepoSummaries: Map<string, RepoEventSummary> | null = null;
+  let pendingUsername = "";
   const MAX_BACKOFF_MULTIPLIER = 8;
 
   function destroy(): void {
     chainGeneration++;
     consecutiveFailures = 0;
+    pendingRepoSummaries = null;
+    pendingUsername = "";
     if (timeoutId !== null) {
       clearTimeout(timeoutId);
       timeoutId = null;
@@ -1276,9 +1490,15 @@ export function createEventsPollCoordinator(
 
     const username = getUsername();
     if (!username) {
+      pendingRepoSummaries = null;
+      pendingUsername = "";
       consecutiveFailures = 0;
       schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
       return;
+    }
+    if (username !== pendingUsername) {
+      pendingRepoSummaries = null;
+      pendingUsername = username;
     }
 
     const octokit = getClient();
@@ -1289,12 +1509,16 @@ export function createEventsPollCoordinator(
     }
 
     if (isFullRefreshing()) {
+      pendingRepoSummaries = null;
       consecutiveFailures = 0;
       schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
       return;
     }
 
-    if (isGitHubApiOutage()) {
+    // The events feed is a REST request, but every new event it finds is acted on
+    // by a GraphQL targeted refresh — and fetching advances the feed cursor — so a
+    // cooldown on either API pauses it rather than dropping events.
+    if (isGitHubApiOutage() || isSecondaryRateLimited("rest") || isSecondaryRateLimited("graphql")) {
       consecutiveFailures = 0;
       schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
       return;
@@ -1306,31 +1530,36 @@ export function createEventsPollCoordinator(
       const { events, changed } = await fetchUserEvents(octokit, username);
       if (myGeneration !== chainGeneration || cycleEpoch !== identityEpoch()) return;
 
-      if (!changed || events.length === 0) {
-        consecutiveFailures = 0;
-        schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
-        return;
-      }
-
-      const repoSummaries = parseRepoEvents(events, getTrackedRepoNames());
+      const trackedRepoNames = getTrackedRepoNames();
+      const newSummaries = changed && events.length > 0
+        ? parseRepoEvents(events, trackedRepoNames)
+        : new Map<string, RepoEventSummary>();
+      const repoSummaries = mergeRepoEventSummaries(pendingRepoSummaries, newSummaries, trackedRepoNames);
       if (repoSummaries.size === 0) {
+        pendingRepoSummaries = null;
         consecutiveFailures = 0;
         schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
         return;
       }
 
       if (isFullRefreshing()) {
+        pendingRepoSummaries = null;
         consecutiveFailures = 0;
         schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
         return;
       }
 
-      if (isGitHubApiOutage()) {
+      // The targeted refresh uses GraphQL search plus REST workflow runs.
+      // fetchUserEvents already advanced _lastEventId, so keep these summaries
+      // for retry once the pause ends rather than dropping them.
+      if (isGitHubApiOutage() || isSecondaryRateLimited("graphql") || isSecondaryRateLimited("rest")) {
+        pendingRepoSummaries = repoSummaries;
         consecutiveFailures = 0;
         schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
         return;
       }
 
+      pendingRepoSummaries = null;
       const preGeneration = getHotPollGeneration();
 
       const data = await fetchTargetedRepoData(repoSummaries);
