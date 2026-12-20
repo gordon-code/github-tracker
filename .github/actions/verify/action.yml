@@ -1,5 +1,5 @@
 name: Verify
-description: Setup toolchain and run CSP, typecheck, lint, unit, WAF smoke, and E2E checks
+description: Setup toolchain and run typecheck, lint, unit, bundle report, WAF smoke, and E2E checks
 inputs:
   vite-github-client-id:
     description: VITE_GITHUB_CLIENT_ID for Playwright E2E tests
@@ -13,9 +13,6 @@ runs:
   using: composite
   steps:
     - uses: ./.github/actions/setup
-    - name: Verify CSP inline script hash
-      shell: bash
-      run: bash scripts/verify-csp-hash.sh
     - name: Typecheck
       shell: bash
       run: pnpm run typecheck

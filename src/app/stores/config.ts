@@ -20,6 +20,7 @@ export const CONFIG_STORAGE_KEY = "github-tracker:config";
 // ── Browser-only theme helpers ────────────────────────────────────────────────
 // These use window.matchMedia and must stay in the browser layer.
 export const DARK_THEMES: ReadonlySet<string> = new Set(["dim", "dracula", "dark", "forest"]);
+// Mirrored in index.html inline script — update both
 export const AUTO_LIGHT_THEME = "corporate" as const;
 export const AUTO_DARK_THEME = "dim" as const;
 

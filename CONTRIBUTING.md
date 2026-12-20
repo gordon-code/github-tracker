@@ -2,7 +2,7 @@
 
 ## Development setup
 
-**Prerequisites:** Node.js 24+, pnpm 10+
+**Prerequisites:** Node.js 26+ (see `.nvmrc`), pnpm 12+
 
 ```bash
 git clone https://github.com/gordon-code/github-tracker.git
@@ -46,6 +46,7 @@ pnpm lint              # Type-aware lint check (oxlint — root + mcp/)
 pnpm lint:fix          # Auto-fix safe lint findings (oxlint)
 pnpm run screenshot    # Capture dashboard screenshot (saves to docs/)
 pnpm bundle:report     # Build and print client bundle sizes + top-20 entry modules (deploy-safe)
+pnpm csp:update        # Rebuild without CSP check and update SHA-256 script hashes in public/_headers
 pnpm mcp:serve         # Start the MCP server (requires GITHUB_TOKEN)
 ```
 
@@ -54,6 +55,8 @@ To test MCP tools interactively, use the MCP Inspector:
 ```bash
 npx @modelcontextprotocol/inspector tsx mcp/src/index.ts
 ```
+
+`pnpm build` runs build-time CSP hash verification (`vite-plugins/csp-hashes.ts`): the `'sha256-...'` set in `public/_headers` must exactly match the inline executable `<script>` tags emitted in `dist/client/index.html`, and no other emitted HTML page may contain inline executable scripts (only `type="application/ld+json"` data blocks are skipped). After editing any inline script in `index.html`, run `pnpm csp:update` to update `public/_headers` and commit both files together. Never set `CSP_CHECK=off` in CI.
 
 `pnpm bundle:report` also enforces a boot-size ratchet: the combined initial boot JS (gzip) may not exceed `combinedBootGzipBytes` in `scripts/bundle-baseline.json` by more than `toleranceBytes`. If a change must grow the boot path, raise the baseline in the same PR and justify it in the PR description; when boot shrinks, lower the baseline to lock in the gain.
 

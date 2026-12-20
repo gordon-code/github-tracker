@@ -20,7 +20,24 @@
     <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
     <link rel="icon" type="image/png" href="/assets/logo-192.png" sizes="192x192" />
     <link rel="apple-touch-icon" href="/assets/logo-192.png" />
-    <script>try{let c=JSON.parse(localStorage.getItem('github-tracker:config')||'{}');if(c.theme==='dark'||(c.theme!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.classList.add('dark')}catch(e){}</script>
+    <script>
+      (function () {
+        var THEMES = ["auto", "corporate", "cupcake", "light", "nord", "dim", "dracula", "dark", "forest"];
+        var DENSITIES = ["compact", "comfortable"];
+        try {
+          var c = {};
+          try {
+            var raw = JSON.parse(localStorage.getItem("github-tracker:config") || "{}");
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) c = raw;
+          } catch (e) {}
+          var t = THEMES.indexOf(c.theme) >= 0 ? c.theme : "auto";
+          if (t === "auto") t = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dim" : "corporate";
+          var d = DENSITIES.indexOf(c.viewDensity) >= 0 ? c.viewDensity : "comfortable";
+          document.documentElement.setAttribute("data-theme", t);
+          document.documentElement.dataset.density = d;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
