@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { createSignal } from "solid-js";
 import ItemRow from "../../src/app/components/dashboard/ItemRow";
 import { setConfig } from "../../src/app/stores/config";
+import { hoverTooltip, isTooltipOpen } from "../helpers/tooltip";
 
 const MOCK_NOW = new Date("2026-03-30T12:00:00Z").getTime();
 
@@ -180,7 +181,7 @@ describe("ItemRow", () => {
       )?.closest("span.inline-flex");
       expect(updatedTrigger).not.toBeNull();
       expect(updatedTrigger!.className).toContain("z-10");
-      fireEvent.pointerEnter(updatedTrigger!);
+      const liveTrigger = hoverTooltip(updatedTrigger!);
       vi.advanceTimersByTime(300);
       expect(document.body.textContent).toContain(
         `Updated: ${new Date(defaultProps.updatedAt).toLocaleString()}`
@@ -188,8 +189,10 @@ describe("ItemRow", () => {
       expect(document.body.textContent).toContain(
         `Created: ${new Date(defaultProps.createdAt).toLocaleString()}`
       );
-      fireEvent.pointerLeave(updatedTrigger!);
+      expect(isTooltipOpen()).toBe(true);
+      fireEvent.pointerLeave(liveTrigger);
       vi.advanceTimersByTime(500);
+      expect(isTooltipOpen()).toBe(false);
       unmount();
       vi.useRealTimers();
     });
@@ -265,13 +268,15 @@ describe("ItemRow", () => {
       `time[datetime="${defaultProps.createdAt}"]`
     )?.closest("span.inline-flex");
     expect(createdTrigger).not.toBeNull();
-    fireEvent.pointerEnter(createdTrigger!);
+    const liveTrigger = hoverTooltip(createdTrigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain(
       `Created: ${new Date(defaultProps.createdAt).toLocaleString()}`
     );
-    fireEvent.pointerLeave(createdTrigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     unmount();
     vi.useRealTimers();
   });
@@ -283,13 +288,15 @@ describe("ItemRow", () => {
       `time[datetime="${defaultProps.updatedAt}"]`
     )?.closest("span.inline-flex");
     expect(updatedTrigger).not.toBeNull();
-    fireEvent.pointerEnter(updatedTrigger!);
+    const liveTrigger = hoverTooltip(updatedTrigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain(
       `Updated: ${new Date(defaultProps.updatedAt).toLocaleString()}`
     );
-    fireEvent.pointerLeave(updatedTrigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     unmount();
     vi.useRealTimers();
   });
@@ -391,11 +398,13 @@ describe("ItemRow", () => {
       (el) => el.textContent?.includes("5")
     );
     expect(commentTrigger).not.toBeNull();
-    fireEvent.pointerEnter(commentTrigger!);
+    const liveTrigger = hoverTooltip(commentTrigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain("5 total comments");
-    fireEvent.pointerLeave(commentTrigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     unmount();
     vi.useRealTimers();
   });
@@ -410,12 +419,14 @@ describe("ItemRow", () => {
       (el) => el.textContent?.trim() === "1"
     );
     expect(commentTrigger).not.toBeNull();
-    fireEvent.pointerEnter(commentTrigger!);
+    const liveTrigger = hoverTooltip(commentTrigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain("1 total comment");
     expect(document.body.textContent).not.toContain("1 total comments");
-    fireEvent.pointerLeave(commentTrigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     unmount();
     vi.useRealTimers();
   });

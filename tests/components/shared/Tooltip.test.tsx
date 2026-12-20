@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import { render, screen, fireEvent } from "@solidjs/testing-library";
 import { Tooltip, InfoTooltip } from "../../../src/app/components/shared/Tooltip";
 import { setSimulatedHover } from "../../setup";
+import { hoverTooltip, isTooltipOpen } from "../../helpers/tooltip";
 
 describe("Tooltip", () => {
   beforeEach(() => {
@@ -200,11 +201,12 @@ describe("Tooltip", () => {
       </Tooltip>
     ));
     const triggerFalse = containerFalse.querySelector("span.inline-flex")!;
-    fireEvent.pointerEnter(triggerFalse);
+    const liveTriggerFalse = hoverTooltip(triggerFalse);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain("X");
-    fireEvent.pointerLeave(triggerFalse);
+    fireEvent.pointerLeave(liveTriggerFalse);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
 
     const { container: containerOmitted } = render(() => (
       <Tooltip content="Y">
@@ -212,13 +214,14 @@ describe("Tooltip", () => {
       </Tooltip>
     ));
     const triggerOmitted = containerOmitted.querySelector("span.inline-flex")!;
-    fireEvent.pointerEnter(triggerOmitted);
+    const liveTriggerOmitted = hoverTooltip(triggerOmitted);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain("Y");
     // Clean up: close the tooltip and let Kobalte's global skip-delay warm state
     // reset, so later tests (e.g. InfoTooltip's real openDelay) aren't affected.
-    fireEvent.pointerLeave(triggerOmitted);
+    fireEvent.pointerLeave(liveTriggerOmitted);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
   });
 
   it("resets stale hover state when forceClosed transitions back to false", () => {
@@ -529,6 +532,27 @@ describe("Tooltip", () => {
       vi.advanceTimersByTime(300);
       expect(isOpen()).toBe(true);
       fireEvent.pointerLeave(trigger);
+      vi.advanceTimersByTime(99);
+      expect(isOpen()).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(isOpen()).toBe(false);
+      vi.advanceTimersByTime(500);
+    });
+
+    it("closes 100ms after the pointer moves away without a trigger pointerleave (Kobalte closeDelay)", () => {
+      const { container } = render(() => (
+        <Tooltip content="hover outside">
+          <span>Trigger</span>
+        </Tooltip>
+      ));
+      fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+      vi.advanceTimersByTime(300);
+      expect(isOpen()).toBe(true);
+
+      // A browser that never delivers pointerleave to the new trigger (pointer left before it
+      // existed) is only noticed by Kobalte's document pointermove hover-outside check, which
+      // closes after the root closeDelay.
+      fireEvent.pointerMove(document.body, { clientX: 5000, clientY: 5000 });
       vi.advanceTimersByTime(99);
       expect(isOpen()).toBe(true);
       vi.advanceTimersByTime(1);

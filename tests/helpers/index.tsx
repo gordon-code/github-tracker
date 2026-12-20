@@ -5,6 +5,7 @@ import type { JSX } from "solid-js";
 
 export { makeIssue, makePullRequest, makeWorkflowRun, makeApiError, makeTrackedItem } from "./factories.js";
 export { makeSecondaryRateLimitError, waitUntilRateLimited } from "./secondary-rate-limit.js";
+export { hoverTooltip, isTooltipOpen } from "./tooltip.js";
 
 export function renderWithRouter(
   component: () => JSX.Element,

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@solidjs/testing-library";
 import UserAvatarBadge from "../../../src/app/components/shared/UserAvatarBadge";
+import { hoverTooltip, isTooltipOpen } from "../../helpers/tooltip";
 
 describe("UserAvatarBadge", () => {
   it("renders nothing when users array is empty", () => {
@@ -69,11 +70,13 @@ describe("UserAvatarBadge", () => {
     ));
     const trigger = container.querySelector("span.inline-flex");
     expect(trigger).not.toBeNull();
-    fireEvent.pointerEnter(trigger!);
+    const liveTrigger = hoverTooltip(trigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain("Surfaced by octocat");
-    fireEvent.pointerLeave(trigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     vi.useRealTimers();
   });
 

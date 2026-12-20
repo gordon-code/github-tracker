@@ -6,6 +6,7 @@ import ReviewBadge from "../../src/app/components/shared/ReviewBadge";
 import SizeBadge from "../../src/app/components/shared/SizeBadge";
 import AutoMergeBadge from "../../src/app/components/shared/AutoMergeBadge";
 import DraftBadge from "../../src/app/components/shared/DraftBadge";
+import { hoverTooltip, isTooltipOpen } from "../helpers/tooltip";
 
 describe("RoleBadge", () => {
   it("renders nothing for empty roles", () => {
@@ -118,11 +119,13 @@ describe("SizeBadge", () => {
       ));
       const trigger = container.querySelector("span.inline-flex");
       expect(trigger).not.toBeNull();
-      fireEvent.pointerEnter(trigger!);
+      const liveTrigger = hoverTooltip(trigger!);
       vi.advanceTimersByTime(300);
       expect(document.body.textContent).toContain("XS: <10 lines changed");
-      fireEvent.pointerLeave(trigger!);
+      expect(isTooltipOpen()).toBe(true);
+      fireEvent.pointerLeave(liveTrigger);
       vi.advanceTimersByTime(500);
+      expect(isTooltipOpen()).toBe(false);
     });
 
     it("shows tooltip with S size description on hover", () => {
@@ -131,11 +134,13 @@ describe("SizeBadge", () => {
       ));
       const trigger = container.querySelector("span.inline-flex");
       expect(trigger).not.toBeNull();
-      fireEvent.pointerEnter(trigger!);
+      const liveTrigger = hoverTooltip(trigger!);
       vi.advanceTimersByTime(300);
       expect(document.body.textContent).toContain("S: 10–29 lines changed");
-      fireEvent.pointerLeave(trigger!);
+      expect(isTooltipOpen()).toBe(true);
+      fireEvent.pointerLeave(liveTrigger);
       vi.advanceTimersByTime(500);
+      expect(isTooltipOpen()).toBe(false);
     });
 
     it("shows tooltip with XXL size description on hover", () => {
@@ -144,11 +149,13 @@ describe("SizeBadge", () => {
       ));
       const trigger = container.querySelector("span.inline-flex");
       expect(trigger).not.toBeNull();
-      fireEvent.pointerEnter(trigger!);
+      const liveTrigger = hoverTooltip(trigger!);
       vi.advanceTimersByTime(300);
       expect(document.body.textContent).toContain("XXL: 1000+ lines changed");
-      fireEvent.pointerLeave(trigger!);
+      expect(isTooltipOpen()).toBe(true);
+      fireEvent.pointerLeave(liveTrigger);
       vi.advanceTimersByTime(500);
+      expect(isTooltipOpen()).toBe(false);
     });
   });
 });
@@ -192,11 +199,13 @@ describe("AutoMergeBadge", () => {
     const { container, unmount } = render(() => <AutoMergeBadge method="SQUASH" />);
     const trigger = container.querySelector("span.inline-flex");
     expect(trigger).not.toBeNull();
-    fireEvent.pointerEnter(trigger!);
+    const liveTrigger = hoverTooltip(trigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain("Auto-merge enabled (squash)");
-    fireEvent.pointerLeave(trigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     unmount();
     vi.useRealTimers();
   });
