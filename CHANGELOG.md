@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.4...github-tracker@0.2.0) (2026-12-20)
+
+
+### Features
+
+* **version:** add build metadata, update detection banner, and What's New dialog ([#188](https://github.com/gordon-code/github-tracker/issues/188)) ([e1da086](https://github.com/gordon-code/github-tracker/commit/e1da08675c02b5578b5367f5d16fcb8d569206c3))
+
 ## [0.1.4](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.3...github-tracker@0.1.4) (2026-12-18)
 
 
