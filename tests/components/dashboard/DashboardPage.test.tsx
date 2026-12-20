@@ -524,19 +524,31 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
       startAt: 0,
     });
 
-    const { DashboardPage: FreshDashboard, setLastRefreshAt, triggerAuthCleared } =
+    const { DashboardPage: FreshDashboard, freshConfig, setLastRefreshAt, triggerAuthCleared } =
       await setupJiraDedupeMocks(mockSearchJql);
 
-    const { unmount } = render(() => <FreshDashboard />);
+    let unmount = render(() => <FreshDashboard />).unmount;
     try {
       await vi.advanceTimersByTimeAsync(0);
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
 
-      // Logout/login within 20 s (at +5 s) resets lastJiraFetchStartedAt to 0
+      // Logout within 20 s (at +5 s) resets lastJiraFetchStartedAt to 0 and tears down
+      // coordinators without triggering a spurious Jira fetch during logout.
       await vi.advanceTimersByTimeAsync(5_000);
       triggerAuthCleared();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockSearchJql).toHaveBeenCalledTimes(1);
 
-      // Re-mount for the newly logged-in session or trigger the first post-login poll within 20 s
+      // Re-mount for the newly logged-in session and trigger the first post-login poll
+      // within 20 s (mount with Jira disabled first so the deferred lastRefreshAt effect
+      // itself is what exercises the reset lastJiraFetchStartedAt timestamp).
+      unmount();
+      freshConfig.updateJiraConfig({ enabled: false });
+      unmount = render(() => <FreshDashboard />).unmount;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockSearchJql).toHaveBeenCalledTimes(1);
+
+      freshConfig.updateJiraConfig({ enabled: true });
       setLastRefreshAt(new Date());
       await vi.advanceTimersByTimeAsync(0);
 

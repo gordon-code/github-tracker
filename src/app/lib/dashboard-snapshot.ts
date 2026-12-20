@@ -369,6 +369,7 @@ export function clearSnapshotIfLogin(login: string): Promise<void> {
     try {
       const db = await getDb();
       const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.done.catch(() => {});
       const raw = (await tx.store.get(RECORD_KEY)) as unknown;
       if (
         raw &&

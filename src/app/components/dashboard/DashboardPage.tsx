@@ -1790,7 +1790,8 @@ export default function DashboardPage() {
   // Jira assigned issues poll: fires after each GitHub full refresh cycle
   createEffect(on(
     () => _coordinator()?.lastRefreshAt(),
-    () => {
+    (lastRefresh) => {
+      if (!lastRefresh) return;
       if (!config.jira?.enabled || !isJiraAuthenticated()) return;
       if (Date.now() - lastJiraFetchStartedAt < 20_000) return;
       fetchJiraAssigned().catch(handleJiraError);
