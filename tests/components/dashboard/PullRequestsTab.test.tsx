@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@solidjs/testing-library";
 import userEvent from "@testing-library/user-event";
+import { createSignal } from "solid-js";
 import { makePullRequest, makeTrackedItem } from "../../helpers/index";
 
 // ── localStorage mock ─────────────────────────────────────────────────────────
@@ -1014,5 +1015,27 @@ describe("PullRequestsTab — cv-auto on expanded group bodies", () => {
 
     setAllExpanded("pullRequests", false);
     expect(container.querySelectorAll(".cv-auto")).toHaveLength(0);
+  });
+});
+
+describe("PullRequestsTab — custom tab page reset", () => {
+  it("returns to page 1 when the custom tab id changes on the same instance", async () => {
+    const user = userEvent.setup();
+    updateConfig({ itemsPerPage: 10 });
+    // 15 repos x 1 PR each => 10 per page, 2 pages
+    const prs = Array.from({ length: 15 }, (_, i) =>
+      makePullRequest({ id: i + 1, title: `PR ${i + 1}`, repoFullName: `owner/repo-${String(i).padStart(2, "0")}`, surfacedBy: ["me"] })
+    );
+    const [tabId, setTabId] = createSignal("custom-prs-a");
+    render(() => (
+      <PullRequestsTab pullRequests={prs} userLogin="me" monitoredRepos={[]} customTabId={tabId()} />
+    ));
+
+    screen.getByText(/Page 1 of 2/);
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    screen.getByText(/Page 2 of 2/);
+
+    setTabId("custom-prs-b");
+    screen.getByText(/Page 1 of 2/);
   });
 });

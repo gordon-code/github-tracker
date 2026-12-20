@@ -519,9 +519,26 @@ export async function cachedRequest<T = unknown>(
 const [_client, _setClient] = createSignal<GitHubOctokitInstance | null>(null);
 let _clientToken: string | null = null;
 
+// Rate-limit detail cache state (see fetchRateLimitDetails). Declared before
+// syncClientWithToken() first runs so the identity-change reset can touch it.
+let _lastFetchTime = 0;
+let _lastFetchResult: { core: RateLimitInfo; graphql: RateLimitInfo } | null = null;
+let _inflightFetch: Promise<{ core: RateLimitInfo; graphql: RateLimitInfo } | null> | null = null;
+// Bumped on every client identity change so a request started under the previous
+// token neither clears the new in-flight slot nor publishes its result.
+let _rateLimitGeneration = 0;
+
+function resetRateLimitDetailsCache(): void {
+  _lastFetchTime = 0;
+  _lastFetchResult = null;
+  _inflightFetch = null;
+  _rateLimitGeneration++;
+}
+
 function syncClientWithToken(): void {
   const currentToken = untrack(token);
   if (currentToken === _clientToken) return;
+  resetRateLimitDetailsCache();
   // Clear cooldowns when switching tokens or signing out. The first client of a page
   // load keeps a cooldown restored from sessionStorage for the same token, so a
   // reload can't bypass it.
@@ -562,16 +579,19 @@ export function initClientWatcher(): void {
 
 // ── Rate limit detail fetch ──────────────────────────────────────────────────
 
-let _lastFetchTime = 0;
-let _lastFetchResult: { core: RateLimitInfo; graphql: RateLimitInfo } | null = null;
-
 /**
  * Fetches current rate limit details for both core and GraphQL pools.
- * Caches results for 5 seconds to avoid thrashing on rapid hovers.
+ * Caches results for 5 seconds to avoid thrashing on rapid hovers, and shares
+ * one in-flight request among concurrent callers. The cache and in-flight
+ * request are dropped whenever the token (client identity) changes.
  * GET /rate_limit is free — not counted against rate limits by GitHub.
  * Returns null if client unavailable or request fails.
  */
 export async function fetchRateLimitDetails(clientOverride?: GitHubOctokitInstance): Promise<{ core: RateLimitInfo; graphql: RateLimitInfo } | null> {
+  // Detect a token change first so a cached result or in-flight request from the
+  // previous identity is dropped before it can be served.
+  syncClientWithToken();
+
   // Return cached result within 5-second staleness window
   if (_lastFetchResult !== null && Date.now() - _lastFetchTime < 5000) {
     _setCoreRateLimit(_lastFetchResult.core);
@@ -579,31 +599,52 @@ export async function fetchRateLimitDetails(clientOverride?: GitHubOctokitInstan
     return { ..._lastFetchResult };
   }
 
+  // Share one request among concurrent callers (e.g. the double focusin a first
+  // keyboard focus on a lazily-activated tooltip dispatches).
+  if (_inflightFetch) {
+    const shared = await _inflightFetch;
+    return shared && { ...shared };
+  }
+
   const client = clientOverride ?? getClient();
   if (!client) return null;
 
+  const generation = _rateLimitGeneration;
+  const request = (async () => {
+    try {
+      const response = await client.request("GET /rate_limit");
+      const { core, graphql } = response.data.resources;
+      if (!graphql) return null;
+      const result = {
+        core: {
+          limit: core.limit,
+          remaining: core.remaining,
+          resetAt: new Date(core.reset * 1000),
+        },
+        graphql: {
+          limit: graphql.limit,
+          remaining: graphql.remaining,
+          resetAt: new Date(graphql.reset * 1000),
+        },
+      };
+      // A token change or sign-out while the request was outstanding makes this
+      // result belong to the previous identity: hand it back, but do not publish it.
+      if (generation === _rateLimitGeneration) {
+        _lastFetchTime = Date.now();
+        _lastFetchResult = result;
+        _setCoreRateLimit(result.core);
+        _setGraphqlRateLimit(result.graphql);
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  })();
+  _inflightFetch = request;
   try {
-    const response = await client.request("GET /rate_limit");
-    const { core, graphql } = response.data.resources;
-    if (!graphql) return null;
-    const result = {
-      core: {
-        limit: core.limit,
-        remaining: core.remaining,
-        resetAt: new Date(core.reset * 1000),
-      },
-      graphql: {
-        limit: graphql.limit,
-        remaining: graphql.remaining,
-        resetAt: new Date(graphql.reset * 1000),
-      },
-    };
-    _lastFetchTime = Date.now();
-    _lastFetchResult = result;
-    _setCoreRateLimit(result.core);
-    _setGraphqlRateLimit(result.graphql);
-    return { ...result };
-  } catch {
-    return null;
+    const result = await request;
+    return result && { ...result };
+  } finally {
+    if (_inflightFetch === request) _inflightFetch = null;
   }
 }

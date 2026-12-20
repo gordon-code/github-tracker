@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@solidjs/testing-library";
 import userEvent from "@testing-library/user-event";
+import { createSignal } from "solid-js";
 import { makeIssue, makeTrackedItem } from "../../helpers/index";
 
 // ── localStorage mock ─────────────────────────────────────────────────────────
@@ -985,5 +986,25 @@ describe("IssuesTab — cv-auto on expanded group bodies", () => {
 
     setAllExpanded("issues", false);
     expect(container.querySelectorAll(".cv-auto")).toHaveLength(0);
+  });
+});
+
+describe("IssuesTab — custom tab page reset", () => {
+  it("returns to page 1 when the custom tab id changes on the same instance", async () => {
+    const user = userEvent.setup();
+    updateConfig({ itemsPerPage: 10 });
+    // 15 repos x 1 issue each => 10 per page, 2 pages
+    const issues = Array.from({ length: 15 }, (_, i) =>
+      makeIssue({ id: i + 1, title: `Issue ${i + 1}`, repoFullName: `owner/repo-${String(i).padStart(2, "0")}`, surfacedBy: ["me"] })
+    );
+    const [tabId, setTabId] = createSignal("custom-issues-a");
+    render(() => <IssuesTab issues={issues} userLogin="me" customTabId={tabId()} />);
+
+    screen.getByText(/Page 1 of 2/);
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    screen.getByText(/Page 2 of 2/);
+
+    setTabId("custom-issues-b");
+    screen.getByText(/Page 1 of 2/);
   });
 });

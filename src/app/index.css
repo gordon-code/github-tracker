@@ -58,11 +58,14 @@
 /* content-visibility: auto implies paint containment, so anything overflowing */
 /* the element box is clipped. Apply it only to wrappers whose overflow lives  */
 /* inside their own padding; `auto` in the intrinsic size makes the browser    */
-/* remember the last rendered size, avoiding scrollbar jumps.                  */
+/* remember the last rendered size, avoiding scrollbar jumps. The placeholder  */
+/* height before a group first renders comes from --cv-intrinsic-size. The     */
+/* 360px default and the per-tab overrides (Actions grid 100px, compact        */
+/* Issues/PRs 128px) reflect typical rendered heights of those bodies.         */
 
 @utility cv-auto {
   content-visibility: auto;
-  contain-intrinsic-size: auto 480px;
+  contain-intrinsic-size: auto var(--cv-intrinsic-size, 360px);
 }
 
 @utility repo-header-text {

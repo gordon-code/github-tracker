@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { config, type TrackedUser } from "../../stores/config";
 import { viewState, updateViewState, ignoreItem, unignoreItem, toggleExpandedRepo, setAllExpanded, isRepoExpanded, pruneExpandedRepos, pruneLockedRepos, trackItem, untrackItem, IssueFiltersSchema } from "../../stores/view";
 import { createTabFilterHandlers, mergeActiveFilters } from "../../lib/tabFilters";
@@ -212,6 +212,10 @@ export default function IssuesTab(props: IssuesTabProps) {
     if (page() > max) setPage(max);
   });
 
+  // Switching between two custom tabs of this type reuses this instance, so each
+  // tab starts on its first page.
+  createEffect(on(() => props.customTabId, () => setPage(0), { defer: true }));
+
   const activeRepoNames = createMemo(() =>
     props.configRepoNames ?? [...new Set(props.issues.map((i) => i.repoFullName))]
   );
@@ -378,7 +382,7 @@ export default function IssuesTab(props: IssuesTabProps) {
                         }
                       />
                       <Show when={isExpanded()}>
-                        <div role="list" class="divide-y divide-base-300 cv-auto">
+                        <div role="list" class="divide-y divide-base-300 cv-auto compact:[--cv-intrinsic-size:128px]">
                           <For each={repoGroup().items}>
                             {(issue) => (
                               <div role="listitem" class={

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { createStore } from "solid-js/store";
 import { config } from "../../stores/config";
 import type { WorkflowRun } from "../../services/api";
@@ -213,6 +213,10 @@ export default function ActionsTab(props: ActionsTabProps) {
     if (page() > max) setPage(max);
   });
 
+  // Switching between two custom tabs of this type reuses this instance, so each
+  // tab starts on its first page.
+  createEffect(on(() => props.customTabId, () => setPage(0), { defer: true }));
+
   createEffect(() => {
     const names = activeRepoNames();
     if (names.length === 0) return;
@@ -382,7 +386,7 @@ export default function ActionsTab(props: ActionsTabProps) {
 
                   {/* Workflow cards grid */}
                   <Show when={isExpanded()}>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-3 cv-auto">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-3 cv-auto [--cv-intrinsic-size:100px]">
                       <For each={workflowKeys()}>
                         {(wfId) => {
                           const wfGroup = () =>

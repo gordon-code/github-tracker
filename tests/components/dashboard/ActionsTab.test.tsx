@@ -275,7 +275,14 @@ describe("ActionsTab — customTabId filter preset", () => {
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const repoName = (i: number) => `owner/repo-${pad2(i)}`;
 
-/** Repo 0 has the most recent activity, so groups render in index order. */
+const RUNS_BASE_TIME = Date.UTC(2024, 1, 28, 12, 0, 0);
+const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+
+/**
+ * Each repo's latest run is exactly one hour older than the previous repo's (repo 0 is
+ * the most recent), so groups render in strict index order with no timestamp ties.
+ */
 function makeManyRepoRuns(repoCount: number, workflowsPerRepo: number): WorkflowRun[] {
   const runs: WorkflowRun[] = [];
   for (let r = 0; r < repoCount; r++) {
@@ -285,7 +292,7 @@ function makeManyRepoRuns(repoCount: number, workflowsPerRepo: number): Workflow
           repoFullName: repoName(r),
           workflowId: w + 1,
           name: `Workflow ${w + 1}`,
-          createdAt: `2024-02-${pad2(30 - r > 28 ? 28 : 30 - r)}T${pad2(10 + w)}:00:00Z`,
+          createdAt: new Date(RUNS_BASE_TIME - r * HOUR_MS + w * MINUTE_MS).toISOString(),
         })
       );
     }
@@ -515,6 +522,21 @@ describe("ActionsTab — pagination", () => {
     await goNext(user);
     expect(screen.getAllByText("Workflow 1")).toHaveLength(12);
   });
+
+  it("returns to page 1 when the custom tab id changes on the same instance", async () => {
+    const user = userEvent.setup();
+    const [tabId, setTabId] = createSignal("custom-actions-a");
+    const { container } = render(() => (
+      <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} customTabId={tabId()} />
+    ));
+
+    await goNext(user);
+    screen.getByText(/Page 2 of 3/);
+
+    setTabId("custom-actions-b");
+    screen.getByText(/Page 1 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 12));
+  });
 });
 
 describe("ActionsTab — cv-auto on expanded group bodies", () => {
@@ -530,6 +552,8 @@ describe("ActionsTab — cv-auto on expanded group bodies", () => {
     expect(expanded.querySelector(".cv-auto")).not.toBeNull();
     expect(expanded.classList.contains("cv-auto")).toBe(false);
     expect(expanded.querySelector(".cv-auto")?.classList.contains("grid")).toBe(true);
+    // The workflow grid is much shorter than the Issues/PRs default placeholder height
+    expect(expanded.querySelector(".cv-auto")?.classList.contains("[--cv-intrinsic-size:100px]")).toBe(true);
     expect(collapsed.querySelector(".cv-auto")).toBeNull();
     expect(container.querySelectorAll(".cv-auto")).toHaveLength(1);
   });
