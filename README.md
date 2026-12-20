@@ -174,6 +174,10 @@ pnpm run screenshot # Capture dashboard screenshot
 
 OAuth tokens are stored in `localStorage` under an app-specific key — this is standard for single-user personal dashboards and matches the threat model here. CSP headers block script injection via Cloudflare (`script-src 'self'` with a SHA-256 exception for the dark-mode initialization script only). An Octokit hook blocks all non-GET REST requests and all GraphQL mutations except explicit user-confirmed PR approval (`addPullRequestReview` with `event: APPROVE`) and marking draft PRs ready (`markPullRequestReadyForReview`) — the repo scope is required for private repo access, and all other write operations are rejected client-side. OAuth state is generated with `crypto.getRandomValues` and verified on callback. Token validation runs on every page load via `GET /user`, and `401` responses (at boot or runtime) are verified 3 times and checked against GitHub's API status before expiring the token (`expireToken()` preserves config, view preferences, and same-user Jira credentials).
 
+## Install as an app
+
+GitHub Tracker includes a Web App Manifest (`public/manifest.webmanifest`) with `any` and `maskable` icons and `start_url: "/app"`, so supporting browsers let you install it as a standalone app (for example, Chrome's **Install GitHub Tracker** address-bar action or Safari's **Add to Dock** / **Add to Home Screen**). No service worker is registered — the app always talks directly to GitHub and Cloudflare without offline asset interception.
+
 ## Deployment
 
 See [DEPLOY.md](./DEPLOY.md) for Cloudflare, OAuth App, and CI/CD setup.

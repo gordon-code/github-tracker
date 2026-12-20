@@ -1027,6 +1027,7 @@ export default function DashboardPage() {
   });
 
   onMount(() => {
+    document.title = "Dashboard — GitHub Tracker";
     void loadEmojiMap();
 
     if (

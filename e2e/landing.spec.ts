@@ -45,3 +45,67 @@ test("/landing and /landing.html redirect with 301 to /", async ({ request }) =>
     expect(resp.headers()["location"]).toBe("/");
   }
 });
+
+test("landing page has SEO metadata, canonical URL, no noindex, and valid JSON-LD", async ({ page }) => {
+  await page.goto("/");
+
+  await expect(page).toHaveTitle("GitHub Tracker — one dashboard for issues, PRs and Actions across all your repos");
+  await expect(page.locator('meta[name="robots"][content*="noindex"]')).toHaveCount(0);
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", "https://gh.gordoncode.dev/");
+  await expect(page.locator('meta[property="og:image:alt"]')).toHaveAttribute("content", /GitHub Tracker/);
+  await expect(page.locator('meta[name="twitter:image:alt"]')).toHaveAttribute("content", /GitHub Tracker/);
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/manifest.webmanifest");
+
+  const ldJsonRaw = await page.locator('script[type="application/ld+json"]').textContent();
+  expect(ldJsonRaw).not.toBeNull();
+  const ldJson = JSON.parse(ldJsonRaw!) as {
+    "@context": string;
+    "@type": string;
+    name: string;
+    url: string;
+    offers: { "@type": string; price: string; priceCurrency: string };
+  };
+  expect(ldJson["@context"]).toBe("https://schema.org");
+  expect(ldJson["@type"]).toBe("SoftwareApplication");
+  expect(ldJson.name).toBe("GitHub Tracker");
+  expect(ldJson.url).toBe("https://gh.gordoncode.dev/");
+  expect(ldJson.offers.price).toBe("0");
+});
+
+test("privacy page has canonical URL and no noindex", async ({ page }) => {
+  await page.goto("/privacy");
+
+  await expect(page).toHaveTitle("Privacy — GitHub Tracker");
+  await expect(page.locator('meta[name="robots"][content*="noindex"]')).toHaveCount(0);
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", "https://gh.gordoncode.dev/privacy");
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/manifest.webmanifest");
+});
+
+test("public metadata files return 200 and valid content", async ({ request }) => {
+  const robotsResp = await request.get("/robots.txt");
+  expect(robotsResp.status()).toBe(200);
+  const robotsText = await robotsResp.text();
+  expect(robotsText).toContain("Sitemap: https://gh.gordoncode.dev/sitemap.xml");
+  expect(robotsText).not.toContain("Disallow: /app");
+  expect(robotsText).not.toContain("Disallow: /login");
+
+  const sitemapResp = await request.get("/sitemap.xml");
+  expect(sitemapResp.status()).toBe(200);
+  const sitemapText = await sitemapResp.text();
+  expect(sitemapText).toContain("<loc>https://gh.gordoncode.dev/</loc>");
+  expect(sitemapText).toContain("<loc>https://gh.gordoncode.dev/privacy</loc>");
+
+  const manifestResp = await request.get("/manifest.webmanifest");
+  expect(manifestResp.status()).toBe(200);
+  const manifest = await manifestResp.json() as {
+    name: string;
+    start_url: string;
+    icons: Array<{ src: string; purpose?: string }>;
+  };
+  expect(manifest.name).toBe("GitHub Tracker");
+  expect(manifest.start_url).toBe("/app");
+  expect(manifest.icons.some((i) => i.purpose === "maskable")).toBe(true);
+
+  const faviconResp = await request.get("/favicon.ico");
+  expect(faviconResp.status()).toBe(200);
+});

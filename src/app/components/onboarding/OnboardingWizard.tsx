@@ -48,6 +48,7 @@ export default function OnboardingWizard() {
   }
 
   onMount(() => {
+    document.title = "Setup — GitHub Tracker";
     if (config.onboardingComplete) {
       window.location.replace("/dashboard");
       return;

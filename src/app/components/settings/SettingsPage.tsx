@@ -173,6 +173,7 @@ export default function SettingsPage() {
 
   const [scrolled, setScrolled] = createSignal(false);
   onMount(() => {
+    document.title = "Settings — GitHub Tracker";
     const onScroll = () => {
       if (document.documentElement.dataset.scrollLock) return;
       const y = window.scrollY;

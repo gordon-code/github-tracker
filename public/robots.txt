@@ -1,0 +1,6 @@
+User-agent: *
+Disallow: /api/
+Disallow: /oauth/
+Disallow: /jira/
+
+Sitemap: https://gh.gordoncode.dev/sitemap.xml

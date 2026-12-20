@@ -148,4 +148,13 @@ describe("public/_headers CSP validation", () => {
     const versionHeaders = headersMap.get("/version.json");
     expect(versionHeaders?.get("Cache-Control")).toBe("no-store");
   });
+
+  it.each(["/robots.txt", "/sitemap.xml", "/manifest.webmanifest"])(
+    "serves %s with short non-immutable cache (max-age=3600)",
+    (path) => {
+      const cacheControl = headersMap.get(path)?.get("Cache-Control");
+      expect(cacheControl).toBe("public, max-age=3600");
+      expect(cacheControl).not.toContain("immutable");
+    },
+  );
 });

@@ -51,6 +51,7 @@ export default function LoginPage() {
   });
 
   onMount(() => {
+    document.title = "Sign in — GitHub Tracker";
     if (token() !== null && !isAuthenticated() && !hasBootValidateAttempted()) {
       void (async () => {
         const ok = await validateToken();
