@@ -488,15 +488,15 @@ Transient single-cycle PR enrichment blips are absorbed silently when cached PR 
 
 ### GitHub Outage Notifications
 
-When a GitHub outage affecting a tracked service starts, a toast appears and an entry is added to the notification drawer. A second notification confirms it once the outage resolves. These always appear via the in-app toast and drawer — they are not part of the **Browser Push Notifications** toggles below and cannot be disabled.
+When a GitHub outage affecting a tracked service starts, a toast appears and an entry is added to the notification drawer. A second notification confirms it once the outage resolves. These always appear via the in-app toast and drawer — they are not part of the **Desktop Notifications** toggles below and cannot be disabled.
 
 If `401` responses occur during an active **API Requests** outage, session expiration is suspended for up to 30 minutes and a warning notification with a **Sign in again** link is shown in case your token was revoked.
 
 For Personal Access Token users who have configured a **Token expiration reminder**, escalating notifications with an **Update PAT in Settings** link appear at 7 days, 3 days, 1 day/today, and after expiration. Dismissing a reminder suppresses that tier while still escalating when the next threshold is reached.
 
-### Browser Push Notifications
+### Desktop Notifications
 
-Browser push notifications are disabled by default. To enable them:
+Desktop notifications are disabled by default. To enable them:
 
 1. Go to **Settings > Notifications**.
 2. Click **Grant permission** and allow notifications in the browser prompt.
@@ -749,7 +749,7 @@ Settings are saved automatically to `localStorage` and persist across sessions. 
 | Show Actions tab | On | Show the Actions tab and track workflow runs. Disable to skip all workflow run API calls and simplify the dashboard. |
 | Max workflows per repo | 5 | Number of active workflows to track per repository. Range: 1–20. Disabled when Actions is off. |
 | Max runs per workflow | 3 | Number of recent runs to show per workflow. Range: 1–10. Disabled when Actions is off. |
-| Notifications enabled | Off | Master toggle for browser push notifications. |
+| Notifications enabled | Off | Master toggle for desktop notifications. |
 | Notify: Issues | On | Notify when new issues open (requires notifications enabled). |
 | Notify: Pull Requests | On | Notify when PRs are opened or updated (requires notifications enabled). |
 | Notify: Workflow Runs | On | Notify when workflow runs complete (requires notifications enabled). Disabled when Actions is off. |

@@ -4,6 +4,7 @@ import {
   detectNewItems,
   dispatchNotifications,
   markSeen,
+  sanitizeNotificationText,
   setNotifierGate,
   SEEN_ID_CAP,
   _resetNotificationState,
@@ -258,6 +259,90 @@ describe("detectNewItems", () => {
   });
 });
 
+// ── sanitizeNotificationText ──────────────────────────────────────────────────
+
+describe("sanitizeNotificationText", () => {
+  it("strips bidi override, mark, and isolate characters", () => {
+    const input = [
+      "a", String.fromCodePoint(0x061c),
+      "b", String.fromCodePoint(0x200e),
+      "c", String.fromCodePoint(0x200f),
+      "d", String.fromCodePoint(0x202a),
+      "e", String.fromCodePoint(0x202b),
+      "f", String.fromCodePoint(0x202c),
+      "g", String.fromCodePoint(0x202d),
+      "h", String.fromCodePoint(0x202e),
+      "i", String.fromCodePoint(0x2066),
+      "j", String.fromCodePoint(0x2067),
+      "k", String.fromCodePoint(0x2068),
+      "l", String.fromCodePoint(0x2069),
+      "m",
+    ].join("");
+    expect(sanitizeNotificationText(input, 80)).toBe("abcdefghijklm");
+  });
+
+  it("strips zero-width and invisible formatting characters while keeping ZWJ", () => {
+    const zwj = String.fromCodePoint(0x200d);
+    const input = [
+      "dev",
+      String.fromCodePoint(0x200b),
+      String.fromCodePoint(0x200c),
+      String.fromCodePoint(0x2060),
+      String.fromCodePoint(0x2061),
+      String.fromCodePoint(0x2062),
+      String.fromCodePoint(0x2063),
+      String.fromCodePoint(0x2064),
+      String.fromCodePoint(0xfeff),
+      ` 👩‍💻 ok`,
+    ].join("");
+    expect(sanitizeNotificationText(input, 80)).toBe("dev 👩‍💻 ok");
+    expect(sanitizeNotificationText(input, 80)).toContain(zwj);
+  });
+
+  it("strips C0, DEL, and C1 control characters and collapses whitespace-like controls", () => {
+    const input =
+      "  hello" +
+      String.fromCodePoint(0x0000, 0x0007, 0x001f) +
+      "\t\n\r" +
+      String.fromCodePoint(0x2028, 0x2029) +
+      "world" +
+      String.fromCodePoint(0x007f, 0x0080, 0x009f) +
+      "!  ";
+    expect(sanitizeNotificationText(input, 80)).toBe("hello world!");
+  });
+
+  it("truncates to exact Unicode code-point limit with ellipsis without splitting astral emoji", () => {
+    expect(sanitizeNotificationText("abc", 0)).toBe("");
+    expect(sanitizeNotificationText("abc", -5)).toBe("");
+    expect(sanitizeNotificationText("a", 1)).toBe("a");
+    expect(sanitizeNotificationText("ab", 1)).toBe("…");
+    expect(sanitizeNotificationText("abcde", 5)).toBe("abcde");
+    expect(sanitizeNotificationText("abcdef", 5)).toBe("abcd…");
+
+    const emojiInput = "😀😁😂🤣";
+    const truncated = sanitizeNotificationText(emojiInput, 3);
+    expect(truncated).toBe("😀😁…");
+    expect(Array.from(truncated)).toHaveLength(3);
+  });
+
+  it("normalizes non-integer and NaN/Infinity max limits", () => {
+    expect(sanitizeNotificationText("abcdef", NaN)).toBe("");
+    expect(sanitizeNotificationText("abcdef", 0.5)).toBe("");
+    expect(sanitizeNotificationText("abcdef", 3.7)).toBe("ab…");
+    expect(sanitizeNotificationText("abcdef", Infinity)).toBe("abcdef");
+  });
+
+  it("strips lone surrogates without fusing them across stripped characters", () => {
+    expect(sanitizeNotificationText("a\ud83db\ude00c", 80)).toBe("abc");
+    expect(sanitizeNotificationText("\ud83d" + String.fromCodePoint(0x200b) + "\ude00", 80)).toBe("");
+    expect(sanitizeNotificationText("ok 😀 end", 80)).toBe("ok 😀 end");
+  });
+
+  it("trims trailing ZWJ before ellipsis on truncation boundary", () => {
+    expect(sanitizeNotificationText("👩‍💻x", 3)).toBe("👩…");
+  });
+});
+
 // ── dispatchNotifications ─────────────────────────────────────────────────────
 
 describe("dispatchNotifications", () => {
@@ -293,14 +378,16 @@ describe("dispatchNotifications", () => {
   it("fires individual notification for a single new issue", () => {
     dispatchNotifications(makeNewItems({ issues: [makeIssue(1)] }), makeConfig());
     expect(NotificationMock).toHaveBeenCalledTimes(1);
-    expect(NotificationMock.mock.calls[0][0]).toContain("Issue 1");
+    expect(NotificationMock.mock.calls[0][0]).toBe("[owner/repo] Issue 1");
+    expect(NotificationMock.mock.calls[0][1].body).toBe("New issue · owner/repo");
   });
 
   it("fires batch notification when issues exceed threshold (>5)", () => {
     const issues = [1, 2, 3, 4, 5, 6].map(makeIssue);
     dispatchNotifications(makeNewItems({ issues }), makeConfig());
     expect(NotificationMock).toHaveBeenCalledTimes(1);
-    expect(NotificationMock.mock.calls[0][0]).toMatch(/6 new issues/);
+    expect(NotificationMock.mock.calls[0][0]).toBe("6 new issues");
+    expect(NotificationMock.mock.calls[0][1].body).toBe("Issue 1, Issue 2, Issue 3…");
   });
 
   it("does not fire issue notifications when issues toggle is off", () => {
@@ -314,27 +401,135 @@ describe("dispatchNotifications", () => {
   it("fires individual notification for a single new PR", () => {
     dispatchNotifications(makeNewItems({ pullRequests: [makePr(1)] }), makeConfig());
     expect(NotificationMock).toHaveBeenCalledTimes(1);
-    expect(NotificationMock.mock.calls[0][0]).toContain("PR 1");
+    expect(NotificationMock.mock.calls[0][0]).toBe("[owner/repo] PR 1");
+    expect(NotificationMock.mock.calls[0][1].body).toBe("New PR · owner/repo");
   });
 
   it("fires batch notification when PRs exceed threshold (>5)", () => {
     const prs = [1, 2, 3, 4, 5, 6].map(makePr);
     dispatchNotifications(makeNewItems({ pullRequests: prs }), makeConfig());
     expect(NotificationMock).toHaveBeenCalledTimes(1);
-    expect(NotificationMock.mock.calls[0][0]).toMatch(/6 new pull requests/);
+    expect(NotificationMock.mock.calls[0][0]).toBe("6 new pull requests");
+    expect(NotificationMock.mock.calls[0][1].body).toBe("PR 1, PR 2, PR 3…");
   });
 
   it("fires individual notification for a single new workflow run", () => {
     dispatchNotifications(makeNewItems({ workflowRuns: [makeRun(1)] }), makeConfig());
     expect(NotificationMock).toHaveBeenCalledTimes(1);
-    expect(NotificationMock.mock.calls[0][0]).toContain("Workflow 1");
+    expect(NotificationMock.mock.calls[0][0]).toBe("[owner/repo] Workflow 1");
+    expect(NotificationMock.mock.calls[0][1].body).toBe("Workflow run (completed) · owner/repo");
   });
 
   it("fires batch notification when runs exceed threshold (>5)", () => {
     const runs = [1, 2, 3, 4, 5, 6].map(makeRun);
     dispatchNotifications(makeNewItems({ workflowRuns: runs }), makeConfig());
     expect(NotificationMock).toHaveBeenCalledTimes(1);
-    expect(NotificationMock.mock.calls[0][0]).toMatch(/6 new workflow runs/);
+    expect(NotificationMock.mock.calls[0][0]).toBe("6 new workflow runs");
+    expect(NotificationMock.mock.calls[0][1].body).toBe("Workflow 1, Workflow 2, Workflow 3…");
+  });
+
+  it("caps long repo prefix at 40 code points and total title at 80 code points", () => {
+    const longRepo = "o".repeat(50) + "/" + "r".repeat(49);
+    expect(longRepo).toHaveLength(100);
+    const issue = {
+      ...makeIssue(1),
+      repoFullName: longRepo,
+      title: "T".repeat(120),
+    };
+
+    dispatchNotifications(makeNewItems({ issues: [issue] }), makeConfig());
+
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+    const title = NotificationMock.mock.calls[0][0] as string;
+    const body = NotificationMock.mock.calls[0][1].body as string;
+    const match = /^\[([^\]]+)\] (.*)$/.exec(title);
+    expect(match).not.toBeNull();
+    expect(Array.from(match![1])).toHaveLength(40);
+    expect(match![1].endsWith("…")).toBe(true);
+    expect(Array.from(title)).toHaveLength(80);
+    expect(title.endsWith("…")).toBe(true);
+    expect(body).toBe(`New issue · ${longRepo}`);
+  });
+
+  it("trims trailing space from single-item title when sanitized item text is empty", () => {
+    const issue = {
+      ...makeIssue(1),
+      title: String.fromCodePoint(0x202e, 0x200b, 0x0000) + "\n\t",
+    };
+
+    dispatchNotifications(makeNewItems({ issues: [issue] }), makeConfig());
+
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+    expect(NotificationMock.mock.calls[0][0]).toBe("[owner/repo]");
+  });
+
+  it("sanitizes each hostile batch title and caps each so all three are represented without ellipsis artifacts", () => {
+    const hostileTitles = [
+      `one${String.fromCodePoint(0x202e, 0x0007)}\n${"a".repeat(170)}`,
+      `two${String.fromCodePoint(0x2066, 0x200b, 0x2028)}${"b".repeat(170)}`,
+      `three${String.fromCodePoint(0xfeff, 0x009f)}\r${"c".repeat(170)}`,
+      "four",
+      "five",
+      "six",
+    ];
+    const issues = hostileTitles.map((title, idx) => {
+      const issue = makeIssue(idx + 1);
+      issue.title = title;
+      return issue;
+    });
+
+    dispatchNotifications(makeNewItems({ issues }), makeConfig());
+
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+    expect(NotificationMock.mock.calls[0][0]).toBe("6 new issues");
+    const body = NotificationMock.mock.calls[0][1].body as string;
+    const forbidden = [
+      String.fromCodePoint(0x0007),
+      String.fromCodePoint(0x009f),
+      String.fromCodePoint(0x200b),
+      String.fromCodePoint(0x2028),
+      String.fromCodePoint(0x202e),
+      String.fromCodePoint(0x2066),
+      String.fromCodePoint(0xfeff),
+    ];
+    for (const ch of forbidden) {
+      expect(body).not.toContain(ch);
+    }
+    expect(Array.from(body).length).toBeLessThanOrEqual(160);
+    expect(body).toContain("one ");
+    expect(body).toContain(", two ");
+    expect(body).toContain(", three ");
+    expect(body).not.toContain("……");
+    expect(body).not.toContain(",…");
+    expect(body.endsWith("…")).toBe(true);
+  });
+
+  it("skips leading empty sanitized titles so later valid items fill the batch body slots", () => {
+    const empty = String.fromCodePoint(0x202e, 0x200b, 0x0000);
+    const titles = [empty, empty, empty, "alpha", "beta", "gamma", "delta"];
+    const issues = titles.map((title, idx) => {
+      const issue = makeIssue(idx + 1);
+      issue.title = title;
+      return issue;
+    });
+
+    dispatchNotifications(makeNewItems({ issues }), makeConfig());
+
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+    expect(NotificationMock.mock.calls[0][1].body).toBe("alpha, beta, gamma…");
+  });
+
+  it("returns empty batch body when all sampled titles sanitize to empty", () => {
+    const issues = [1, 2, 3, 4, 5, 6].map((id) => {
+      const issue = makeIssue(id);
+      issue.title = String.fromCodePoint(0x202e, 0x200b, 0x0000);
+      return issue;
+    });
+
+    dispatchNotifications(makeNewItems({ issues }), makeConfig());
+
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+    expect(NotificationMock.mock.calls[0][1].body).toBe("");
   });
 
   it("does not fire run notifications when workflowRuns toggle is off", () => {
@@ -345,15 +540,17 @@ describe("dispatchNotifications", () => {
     expect(NotificationMock).not.toHaveBeenCalled();
   });
 
-  it("onclick handler opens github.com URL", () => {
+  it("onclick handler prevents default, focuses window, opens safe github.com URL, and closes notification", () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
     const focusSpy = vi.spyOn(window, "focus").mockImplementation(() => undefined);
+    const closeSpy = vi.fn();
 
-    let capturedOnClick: (() => void) | undefined;
-    NotificationMock.mockImplementation(function (this: { onclick: unknown }) {
+    let capturedOnClick: ((e: Event) => void) | undefined;
+    NotificationMock.mockImplementation(function (this: { onclick: unknown; close: () => void }) {
+      this.close = closeSpy;
       Object.defineProperty(this, "onclick", {
         get: () => capturedOnClick,
-        set: (fn: () => void) => { capturedOnClick = fn; },
+        set: (fn: (e: Event) => void) => { capturedOnClick = fn; },
         configurable: true,
       });
     });
@@ -361,13 +558,79 @@ describe("dispatchNotifications", () => {
     dispatchNotifications(makeNewItems({ issues: [makeIssue(1)] }), makeConfig());
 
     expect(capturedOnClick).toBeDefined();
-    capturedOnClick!();
-    expect(focusSpy).toHaveBeenCalled();
+    const event = { preventDefault: vi.fn() } as unknown as Event;
+    capturedOnClick!(event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
     expect(openSpy).toHaveBeenCalledWith(
       "https://github.com/owner/repo/issues/1",
       "_blank",
       "noopener,noreferrer"
     );
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    openSpy.mockRestore();
+    focusSpy.mockRestore();
+  });
+
+  it.each(["javascript:alert(1)", "https://evil.example/foo"])(
+    "onclick handler focuses and closes without opening unsafe URL %s",
+    (unsafeUrl) => {
+      const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+      const focusSpy = vi.spyOn(window, "focus").mockImplementation(() => undefined);
+      const closeSpy = vi.fn();
+
+      let capturedOnClick: ((e: Event) => void) | undefined;
+      NotificationMock.mockImplementation(function (this: { onclick: unknown; close: () => void }) {
+        this.close = closeSpy;
+        Object.defineProperty(this, "onclick", {
+          get: () => capturedOnClick,
+          set: (fn: (e: Event) => void) => { capturedOnClick = fn; },
+          configurable: true,
+        });
+      });
+
+      const issue = { ...makeIssue(1), htmlUrl: unsafeUrl };
+      dispatchNotifications(makeNewItems({ issues: [issue] }), makeConfig());
+
+      expect(capturedOnClick).toBeDefined();
+      const event = { preventDefault: vi.fn() } as unknown as Event;
+      capturedOnClick!(event);
+      expect(event.preventDefault).toHaveBeenCalledTimes(1);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      openSpy.mockRestore();
+      focusSpy.mockRestore();
+    }
+  );
+
+  it("sets onclick handler on batch notifications to focus and close without opening a URL", () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const focusSpy = vi.spyOn(window, "focus").mockImplementation(() => undefined);
+    const closeSpy = vi.fn();
+
+    let capturedOnClick: ((e: Event) => void) | undefined;
+    NotificationMock.mockImplementation(function (this: { onclick: unknown; close: () => void }) {
+      this.close = closeSpy;
+      Object.defineProperty(this, "onclick", {
+        get: () => capturedOnClick,
+        set: (fn: (e: Event) => void) => { capturedOnClick = fn; },
+        configurable: true,
+      });
+    });
+
+    const issues = [1, 2, 3, 4, 5, 6].map(makeIssue);
+    dispatchNotifications(makeNewItems({ issues }), makeConfig());
+
+    expect(capturedOnClick).toBeDefined();
+    const event = { preventDefault: vi.fn() } as unknown as Event;
+    capturedOnClick!(event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
 
     openSpy.mockRestore();
     focusSpy.mockRestore();
