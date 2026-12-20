@@ -58,13 +58,17 @@ function skipHtmlComment(html: string, lt: number): number {
   if (html.startsWith("<!-->", lt)) return lt + 5;
   if (html.startsWith("<!--->", lt)) return lt + 6;
 
-  const standardEnd = html.indexOf("-->", lt + 4);
-  const bangEnd = html.indexOf("--!>", lt + 4);
-
-  if (standardEnd === -1 && bangEnd === -1) return html.length;
-  if (standardEnd === -1) return bangEnd + 4;
-  if (bangEnd === -1) return standardEnd + 3;
-  return standardEnd <= bangEnd ? standardEnd + 3 : bangEnd + 4;
+  const len = html.length;
+  let pos = lt + 4;
+  while (pos < len) {
+    const dashPos = html.indexOf("--", pos);
+    if (dashPos === -1) return len;
+    const next = html[dashPos + 2];
+    if (next === ">") return dashPos + 3;
+    if (next === "!" && html[dashPos + 3] === ">") return dashPos + 4;
+    pos = dashPos + 1;
+  }
+  return len;
 }
 
 /**
@@ -82,6 +86,7 @@ function parseTagAttributes(
   attributes: Map<string, string | null>;
   duplicateAttributes: Set<string>;
   endIndex: number;
+  selfClosing: boolean;
 } {
   const attributes = new Map<string, string | null>();
   const duplicateAttributes = new Set<string>();
@@ -93,10 +98,10 @@ function parseTagAttributes(
     if (i >= len) break;
 
     if (html[i] === ">") {
-      return { attributes, duplicateAttributes, endIndex: i + 1 };
+      return { attributes, duplicateAttributes, endIndex: i + 1, selfClosing: false };
     }
     if (html[i] === "/" && html[i + 1] === ">") {
-      return { attributes, duplicateAttributes, endIndex: i + 2 };
+      return { attributes, duplicateAttributes, endIndex: i + 2, selfClosing: true };
     }
 
     const nameStart = i;
@@ -225,12 +230,12 @@ export function extractInlineScripts(html: string, filePath = "<html input>"): s
       let nameEnd = lt + 2;
       while (nameEnd < len && !isTagBoundary(html[nameEnd])) nameEnd++;
       const tagName = asciiLower(html.slice(lt + 1, nameEnd));
-      const { attributes, duplicateAttributes, endIndex: afterOpenTag } = parseTagAttributes(
-        html,
-        nameEnd,
-        filePath,
-        tagName,
-      );
+      const {
+        attributes,
+        duplicateAttributes,
+        endIndex: afterOpenTag,
+        selfClosing,
+      } = parseTagAttributes(html, nameEnd, filePath, tagName);
 
       if (tagName === "script") {
         if (duplicateAttributes.has("type")) {
@@ -271,6 +276,10 @@ export function extractInlineScripts(html: string, filePath = "<html input>"): s
       }
 
       if (RAW_TEXT_AND_RCDATA_ELEMENTS.has(tagName)) {
+        if (selfClosing) {
+          i = afterOpenTag;
+          continue;
+        }
         const { endIndex } = findClosingTag(html, afterOpenTag, tagName, filePath, false);
         i = endIndex;
         continue;
@@ -287,10 +296,12 @@ export function extractInlineScripts(html: string, filePath = "<html input>"): s
 }
 
 /**
- * Computes a CSP source token (`'sha256-<base64>'`) over the exact UTF-8 bytes of a script body.
+ * Computes a CSP source token (`'sha256-<base64>'`) over the normalized UTF-8 bytes of a script body
+ * (normalizing `\r\n` and `\r` to `\n` per WHATWG HTML5 §13.2.3.5).
  */
 export function computeScriptHash(scriptBody: string): string {
-  const digest = createHash("sha256").update(scriptBody, "utf8").digest("base64");
+  const normalized = scriptBody.replaceAll(/\r\n?/g, "\n");
+  const digest = createHash("sha256").update(normalized, "utf8").digest("base64");
   return `'sha256-${digest}'`;
 }
 
@@ -354,6 +365,12 @@ function parseGlobalCspScriptSrc(headersContent: string): ParsedCspScriptSrc {
     if (!/^\s/.test(line)) {
       inGlobalRule = trimmed === "/*";
       continue;
+    }
+
+    if (/^!\s*content-security-policy\b/i.test(trimmed)) {
+      throw new Error(
+        `CSP check failed: detaching Content-Security-Policy via "${trimmed}" is not allowed in public/_headers`,
+      );
     }
 
     if (!inGlobalRule) continue;

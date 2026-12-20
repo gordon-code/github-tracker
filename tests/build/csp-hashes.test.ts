@@ -95,6 +95,17 @@ describe("csp-hashes helpers", () => {
       expect(extractInlineScripts("<!-- unclosed <script>alert(1)</script>", "index.html")).toEqual([]);
     });
 
+    it("scans repeated --!> comment endings cleanly in linear time", () => {
+      const repeated = "<!-- --!x ".repeat(2000) + "-->";
+      const html = `${repeated}<script>after()</script>${"<!-- --!>".repeat(500)}`;
+      expect(extractInlineScripts(html, "index.html")).toEqual(["after()"]);
+    });
+
+    it("does not skip script following self-closing raw-text/RCDATA element in foreign content", () => {
+      const html = "<svg><title/><script>alert(1)</script></svg>";
+      expect(extractInlineScripts(html, "index.html")).toEqual(["alert(1)"]);
+    });
+
     it.each([
       ["style with <!--", "<style>/* <!-- */</style><script>alert(1)</script><!-- end -->"],
       ["title with <!--", "<title><!--</title><script>alert(1)</script><!-- end -->"],
@@ -309,6 +320,55 @@ describe("csp-hashes helpers", () => {
           headers,
         ),
       ).toThrow(/speculationrules/);
+    });
+
+    it("normalizes CRLF and CR line endings to LF in computeScriptHash", () => {
+      const lf = "const a = 1;\nconst b = 2;\n";
+      const crlf = "const a = 1;\r\nconst b = 2;\r\n";
+      const cr = "const a = 1;\rconst b = 2;\r";
+      expect(computeScriptHash(crlf)).toBe(computeScriptHash(lf));
+      expect(computeScriptHash(cr)).toBe(computeScriptHash(lf));
+    });
+
+    it.each([
+      [
+        "under /*",
+        [
+          "/*",
+          `  Content-Security-Policy: default-src 'none'; script-src 'self' ${computeScriptHash("ok()")}`,
+          "  ! Content-Security-Policy",
+          "",
+        ].join("\n"),
+      ],
+      [
+        "under /landing",
+        [
+          "/*",
+          `  Content-Security-Policy: default-src 'none'; script-src 'self' ${computeScriptHash("ok()")}`,
+          "",
+          "/landing",
+          "  ! Content-Security-Policy",
+          "",
+        ].join("\n"),
+      ],
+      [
+        "without space after bang",
+        [
+          "/*",
+          `  Content-Security-Policy: default-src 'none'; script-src 'self' ${computeScriptHash("ok()")}`,
+          "",
+          "/landing",
+          "  !content-security-policy",
+          "",
+        ].join("\n"),
+      ],
+    ])("rejects Content-Security-Policy detach line %s", (_label, headers) => {
+      expect(() =>
+        verifyCspHashes(
+          [{ relativePath: "index.html", content: "<script>ok()</script>" }],
+          headers,
+        ),
+      ).toThrow(/detaching Content-Security-Policy/i);
     });
   });
 

@@ -1,6 +1,6 @@
 // Updates public/_headers with exact SHA-256 hashes of inline executable <script> tags
 // in dist/client/index.html while enforcing the same strict validation as the Vite build plugin.
-// Usage: pnpm csp:update (runs `pnpm build:nocsp && node scripts/update-csp-hashes.ts`).
+// Usage: pnpm csp:update (runs `pnpm build:nocsp && node scripts/update-csp-hashes.ts && pnpm build`).
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";

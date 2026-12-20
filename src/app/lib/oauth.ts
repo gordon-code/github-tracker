@@ -23,7 +23,12 @@ export function sanitizeReturnTo(returnTo: string | null): string {
   }
   try {
     const parsed = new URL(returnTo, RETURN_TO_BASE);
-    if (parsed.origin !== RETURN_TO_BASE || parsed.pathname === "/") {
+    if (
+      parsed.origin !== RETURN_TO_BASE ||
+      parsed.pathname === "/" ||
+      !parsed.pathname.startsWith("/") ||
+      parsed.pathname.startsWith("//")
+    ) {
       return "/app";
     }
     return parsed.pathname + parsed.search + parsed.hash;

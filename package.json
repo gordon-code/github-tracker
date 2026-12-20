@@ -11,7 +11,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "build:nocsp": "CSP_CHECK=off vite build",
-    "csp:update": "pnpm build:nocsp && node scripts/update-csp-hashes.ts",
+    "csp:update": "pnpm build:nocsp && node scripts/update-csp-hashes.ts && pnpm build",
     "preview": "vite preview",
     "test": "vitest run --config vitest.workspace.ts",
     "test:watch": "vitest --config vitest.workspace.ts",

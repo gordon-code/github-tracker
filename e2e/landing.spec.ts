@@ -105,7 +105,19 @@ test("public metadata files return 200 and valid content", async ({ request }) =
   expect(manifest.name).toBe("GitHub Tracker");
   expect(manifest.start_url).toBe("/app");
   expect(manifest.icons.some((i) => i.purpose === "maskable")).toBe(true);
+  for (const icon of manifest.icons) {
+    const iconResp = await request.get(icon.src);
+    expect(iconResp.status(), icon.src).toBe(200);
+    expect(iconResp.headers()["content-type"], icon.src).toMatch(/image\/png/i);
+  }
 
   const faviconResp = await request.get("/favicon.ico");
   expect(faviconResp.status()).toBe(200);
+  expect(faviconResp.headers()["content-type"]).toMatch(/image\/(x-icon|vnd\.microsoft\.icon)/i);
+  const faviconBytes = await faviconResp.body();
+  expect(faviconBytes.length).toBeGreaterThanOrEqual(4);
+  expect(faviconBytes[0]).toBe(0);
+  expect(faviconBytes[1]).toBe(0);
+  expect(faviconBytes[2]).toBe(1);
+  expect(faviconBytes[3]).toBe(0);
 });

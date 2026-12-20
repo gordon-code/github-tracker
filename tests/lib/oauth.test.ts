@@ -149,6 +149,11 @@ describe("oauth helpers", () => {
     it("rejects protocol-relative and backslash-prefixed URLs", () => {
       expect(sanitizeReturnTo("//evil.com")).toBe("/app");
       expect(sanitizeReturnTo("/\\evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/.//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/..//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/a/..//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/%2e//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/%2e%2e//evil.com")).toBe("/app");
     });
 
     it("rejects javascript: URIs", () => {

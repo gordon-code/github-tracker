@@ -115,6 +115,12 @@ describe("public/_headers CSP validation", () => {
     expect(connectSrc).toContain("'self'");
   });
 
+  it("manifest-src includes 'self'", () => {
+    expect(csp).not.toBeNull();
+    const manifestSrc = csp!.get("manifest-src") ?? "";
+    expect(manifestSrc).toContain("'self'");
+  });
+
   it("default-src is 'none' (deny-by-default)", () => {
     expect(csp).not.toBeNull();
     const defaultSrc = csp!.get("default-src") ?? "";

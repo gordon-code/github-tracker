@@ -12,12 +12,6 @@ jobs:
         with:
           vite-github-client-id: ${{ vars.VITE_GITHUB_CLIENT_ID }}
           deploy-domain: ${{ vars.DEPLOY_DOMAIN }}
-      - name: Guard against CSP_CHECK bypass
-        run: |
-          if [ -n "${CSP_CHECK:-}" ]; then
-            echo "CSP_CHECK must not be set in CI" >&2
-            exit 1
-          fi
       - run: pnpm build
   # Runs the E2E tests tagged @cross-browser on Firefox and WebKit. Those use Playwright's own
   # browser builds, which the Chromium-only `ci` job never needs to download. CROSS_BROWSER=1

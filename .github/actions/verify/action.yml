@@ -13,6 +13,13 @@ runs:
   using: composite
   steps:
     - uses: ./.github/actions/setup
+    - name: Guard against CSP_CHECK bypass
+      shell: bash
+      run: |
+        if [ -n "${CSP_CHECK:-}" ]; then
+          echo "CSP_CHECK must not be set in CI" >&2
+          exit 1
+        fi
     - name: Typecheck
       shell: bash
       run: pnpm run typecheck
