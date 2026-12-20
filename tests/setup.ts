@@ -1,4 +1,137 @@
-import { afterEach } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
+
+// In-process BroadcastChannel fake so unit tests never touch Node's real
+// BroadcastChannel (which can leak handles across tests and deliver across
+// workers). Re-installed in beforeEach because tests/fetch-guard.ts and other
+// test files call vi.unstubAllGlobals() in afterEach.
+const broadcastChannelRegistry = new Map<string, Set<InMemoryBroadcastChannel>>();
+
+type MessageListenerEntry = {
+  listener: EventListenerOrEventListenerObject;
+  once: boolean;
+};
+
+export class InMemoryBroadcastChannel {
+  readonly name: string;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onmessageerror: ((ev: MessageEvent) => void) | null = null;
+  private closed = false;
+  private listeners = new Map<EventListenerOrEventListenerObject, MessageListenerEntry>();
+
+  constructor(name: string) {
+    this.name = name;
+    let peers = broadcastChannelRegistry.get(this.name);
+    if (!peers) {
+      peers = new Set();
+      broadcastChannelRegistry.set(this.name, peers);
+    }
+    peers.add(this);
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (type !== "message" || !listener || this.closed) return;
+    if (this.listeners.has(listener)) return;
+    const once = typeof options === "object" && options !== null ? Boolean(options.once) : false;
+    this.listeners.set(listener, { listener, once });
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+  ): void {
+    if (type !== "message" || !listener) return;
+    this.listeners.delete(listener);
+  }
+
+  dispatchEvent(event: Event): boolean {
+    if (this.closed || event.type !== "message") return true;
+    this.deliver(event as MessageEvent);
+    return !event.defaultPrevented;
+  }
+
+  postMessage(data: unknown): void {
+    if (this.closed) {
+      throw new DOMException(
+        "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed",
+        "InvalidStateError",
+      );
+    }
+    const cloned = structuredClone(data);
+    const peers = broadcastChannelRegistry.get(this.name);
+    if (!peers) return;
+    const targets = [...peers].filter((peer) => peer !== this && !peer.closed);
+    if (targets.length === 0) return;
+
+    // Native microtask (not queueMicrotask) so fake timers never stall delivery
+    // while still matching BroadcastChannel's async delivery semantics.
+    void (async () => {
+      await Promise.resolve();
+      for (const target of targets) {
+        if (target.closed) continue;
+        target.deliver(new MessageEvent("message", { data: structuredClone(cloned) }));
+      }
+    })();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.listeners.clear();
+    const peers = broadcastChannelRegistry.get(this.name);
+    if (peers) {
+      peers.delete(this);
+      if (peers.size === 0) {
+        broadcastChannelRegistry.delete(this.name);
+      }
+    }
+  }
+
+  private deliver(event: MessageEvent): void {
+    if (this.closed) return;
+    this.onmessage?.(event);
+    for (const entry of Array.from(this.listeners.values())) {
+      if (entry.once) {
+        this.listeners.delete(entry.listener);
+      }
+      if (typeof entry.listener === "function") {
+        entry.listener.call(this, event);
+      } else {
+        entry.listener.handleEvent(event);
+      }
+    }
+  }
+}
+
+export function resetBroadcastChannels(): void {
+  for (const peers of Array.from(broadcastChannelRegistry.values())) {
+    for (const channel of Array.from(peers)) {
+      channel.close();
+    }
+  }
+  broadcastChannelRegistry.clear();
+}
+
+export function getOpenBroadcastChannelCount(name?: string): number {
+  if (name !== undefined) {
+    return broadcastChannelRegistry.get(name)?.size ?? 0;
+  }
+  let total = 0;
+  for (const peers of broadcastChannelRegistry.values()) {
+    total += peers.size;
+  }
+  return total;
+}
+
+vi.stubGlobal("BroadcastChannel", InMemoryBroadcastChannel);
+
+beforeEach(() => {
+  resetBroadcastChannels();
+  vi.stubGlobal("BroadcastChannel", InMemoryBroadcastChannel);
+});
 
 // Global test setup: ensure localStorage is available before module imports.
 // auth.ts reads localStorage at module scope (to initialize the token signal from
@@ -70,4 +203,5 @@ afterEach(() => {
   if (typeof document !== "undefined") {
     document.title = "";
   }
+  resetBroadcastChannels();
 });

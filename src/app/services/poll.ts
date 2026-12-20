@@ -431,6 +431,17 @@ export async function fetchAllData(
 const REJITTER_WINDOW_MS = 30_000; // ±30 seconds jitter
 const REVISIT_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
 const OUTAGE_PROBE_INTERVAL_MS = 60_000; // 60s status probe when refreshInterval === 0 during API outage
+const MIN_POLL_CHECK_MS = 15_000; // Minimum reschedule floor for timer wakes
+const DEFAULT_BACKGROUND_INTERVAL_SEC = 300; // 5 minutes
+
+export interface PollCoordinatorOptions {
+  onOutagePaused?: () => void;
+  onRateLimitPaused?: () => void;
+  getBackgroundInterval?: () => number;
+  isBackgroundEligible?: () => boolean;
+  shouldSkipCatchUp?: () => boolean;
+  onPollComplete?: (data: DashboardData) => void;
+}
 
 // Sources managed by the poll coordinator — used for reconciliation
 const POLL_MANAGED_SOURCES = new Set([
@@ -445,17 +456,19 @@ const POLL_MANAGED_SOURCES = new Set([
 
 function withJitter(intervalMs: number): number {
   const jitter = (Math.random() * 2 - 1) * REJITTER_WINDOW_MS;
-  return Math.max(intervalMs + jitter, 1000);
+  return Math.max(Math.round(intervalMs + jitter), 1000);
 }
 
 /**
  * Creates a poll coordinator that:
- * - Triggers an immediate fetch on init
- * - Polls at getInterval() seconds (reactive — restarts when interval changes)
- * - If getInterval() === 0, disables auto-polling
- * - Skips background polls when hidden (GraphQL POST has no 304 shortcut)
- * - On re-visible after >2 min hidden, fires catch-up fetch after WAKE_GRACE_MS
- *   (safety net for browser tab throttling/freezing — Safari purge, Chrome Energy Saver)
+ * - Triggers an immediate fetch on init when visible
+ * - Polls at getInterval() seconds while visible, or getBackgroundInterval() seconds
+ *   when hidden and isBackgroundEligible() returns true
+ * - Uses a setTimeout chain checking due-ness against lastFetchAt so throttled wakes
+ *   fire at most one fetch instead of bursting
+ * - If getInterval() === 0, disables auto-polling (including background polling)
+ * - On re-visible when Date.now() - lastFetchAt > 2 min (unless shouldSkipCatchUp() is true)
+ *   or after a deferred hidden recovery, fires catch-up fetch after WAKE_GRACE_MS
  * - Applies ±30 second jitter to poll interval
  *
  * Must be called inside a reactive root (e.g., createRoot or component body).
@@ -463,16 +476,22 @@ function withJitter(intervalMs: number): number {
 export function createPollCoordinator(
   getInterval: () => number,
   fetchAll: (force?: boolean) => Promise<DashboardData>,
-  options?: { onOutagePaused?: () => void; onRateLimitPaused?: () => void },
+  options?: PollCoordinatorOptions,
 ): PollCoordinator {
   const [isRefreshing, setIsRefreshing] = createSignal(false);
   const [lastRefreshAt, setLastRefreshAt] = createSignal<Date | null>(null);
 
-  let intervalId: ReturnType<typeof setInterval> | null = null;
+  const getBackgroundInterval = options?.getBackgroundInterval ?? (() => DEFAULT_BACKGROUND_INTERVAL_SEC);
+  const isBackgroundEligible = options?.isBackgroundEligible ?? (() => false);
+  const shouldSkipCatchUp = options?.shouldSkipCatchUp ?? (() => false);
+
+  let timerId: ReturnType<typeof setTimeout> | null = null;
   let wakeTimeoutId: ReturnType<typeof setTimeout> | null = null;
   let onlineTimeoutId: ReturnType<typeof setTimeout> | null = null;
   let onlineListener: (() => void) | null = null;
-  let hiddenAt: number | null = null;
+  let lastFetchAt = 0;
+  let nextDueAt = 0;
+  let catchUpPending = false;
   let destroyed = false;
   let pendingForce = false;
   let pendingRateLimitRecovery = false;
@@ -480,6 +499,19 @@ export function createPollCoordinator(
   let fetchStartCount = 0;
   let outageProbeTimeoutId: ReturnType<typeof setTimeout> | null = null;
   let rateLimitRetryTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  function isHidden(): boolean {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+
+  function getActiveIntervalMs(): number {
+    const fgSec = getInterval();
+    if (fgSec <= 0) return 0;
+    if (!isHidden()) return fgSec * 1000;
+    if (!isBackgroundEligible()) return 0;
+    const bgSec = getBackgroundInterval();
+    return bgSec > 0 ? bgSec * 1000 : 0;
+  }
 
   function clearRateLimitRetryTimer(): void {
     if (rateLimitRetryTimeoutId !== null) {
@@ -504,9 +536,9 @@ export function createPollCoordinator(
     rateLimitRetryTimeoutId = setTimeout(() => {
       rateLimitRetryTimeoutId = null;
       if (destroyed) return;
-      if (document.visibilityState === "hidden") {
-        // Hidden tabs don't poll; mark the tab so returning to it triggers a catch-up fetch.
-        hiddenAt = Date.now() - REVISIT_THRESHOLD_MS - 1;
+      if (isHidden()) {
+        // Hidden tabs don't run recovery fetches; mark so returning to the tab catches up.
+        catchUpPending = true;
         return;
       }
       if (isRefreshing()) {
@@ -593,15 +625,12 @@ export function createPollCoordinator(
               void doFetch();
               return;
             }
-            if (document.visibilityState === "hidden") {
-              hiddenAt = Date.now() - REVISIT_THRESHOLD_MS - 1;
+            if (isHidden()) {
+              catchUpPending = true;
               return;
             }
             void doFetch();
-            const currentInterval = getInterval();
-            if (currentInterval > 0) {
-              startTimer(currentInterval);
-            }
+            scheduleNext({ resetDueAt: true });
           }, ONLINE_RECOVERY_GRACE_MS);
         };
         window.addEventListener("online", onlineListener);
@@ -659,6 +688,8 @@ export function createPollCoordinator(
       clearRateLimitRetryTimer();
     }
     fetchStartCount++;
+    lastFetchAt = Date.now();
+    catchUpPending = false;
     setIsRefreshing(true);
     // Fire-and-forget: seeds footer signals concurrently with fetchAll. If GET /rate_limit
     // resolves after a GraphQL response, the footer briefly shows pre-query remaining (cosmetic).
@@ -698,6 +729,7 @@ export function createPollCoordinator(
       }
       const newItems = detectNewItems(data);
       dispatchNotifications(newItems, config);
+      options?.onPollComplete?.(data);
     } catch (err) {
       if (err instanceof StaleIdentityError || cycleEpoch !== identityEpoch()) {
         return;
@@ -722,8 +754,8 @@ export function createPollCoordinator(
       } else if (pendingRateLimitRecovery) {
         pendingRateLimitRecovery = false;
         if (!destroyed) {
-          if (document.visibilityState === "hidden") {
-            hiddenAt = Date.now() - REVISIT_THRESHOLD_MS - 1;
+          if (isHidden()) {
+            catchUpPending = true;
           } else {
             void doFetch();
           }
@@ -739,74 +771,114 @@ export function createPollCoordinator(
   }
 
   function clearTimer(): void {
-    if (intervalId !== null) {
-      clearInterval(intervalId);
-      intervalId = null;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
     }
   }
 
-  function startTimer(intervalSec: number): void {
+  function scheduleNext(scheduleOptions?: { resetDueAt?: boolean }): void {
     clearTimer();
-    if (intervalSec === 0 || destroyed) return;
-
-    const intervalMs = withJitter(intervalSec * 1000);
-    intervalId = setInterval(() => {
-      // Full refresh (GraphQL POST) has no 304 shortcut — skip background tabs
-      // to avoid burning API budget. The catch-up handler fires on tab return,
-      // and the events poll continues in background tabs (ETag 304 = zero cost).
-      if (document.visibilityState === "hidden") return;
-      void doFetch();
-    }, intervalMs);
+    if (destroyed) return;
+    const baseMs = getActiveIntervalMs();
+    if (baseMs <= 0) {
+      nextDueAt = 0;
+      return;
+    }
+    const now = Date.now();
+    let delayMs: number;
+    if (scheduleOptions?.resetDueAt || lastFetchAt === 0) {
+      delayMs = withJitter(baseMs);
+      nextDueAt = now + delayMs;
+    } else {
+      const minDelay = Math.min(MIN_POLL_CHECK_MS, baseMs);
+      const remainingMs = baseMs - (now - lastFetchAt);
+      delayMs = Math.max(minDelay, remainingMs);
+      nextDueAt = now + delayMs;
+    }
+    timerId = setTimeout(onTimerWake, delayMs);
   }
 
-  // Safety net for browser-level tab throttling/freezing. Background polls are
-  // skipped (no 304 shortcut for GraphQL), but browsers may also freeze hidden
-  // tab timers (Chrome Energy Saver, Safari tab purge, Firefox timer capping).
-  // When the tab becomes visible again after >2 min, fire a catch-up fetch
-  // after WAKE_GRACE_MS so wake-from-sleep network interfaces can settle.
+  function onTimerWake(): void {
+    timerId = null;
+    if (destroyed) return;
+    const baseMs = getActiveIntervalMs();
+    if (baseMs <= 0) {
+      nextDueAt = 0;
+      return;
+    }
+    const now = Date.now();
+    const isDue =
+      now >= nextDueAt || (lastFetchAt > 0 && now - lastFetchAt >= baseMs);
+    if (isDue) {
+      // Advance schedule even if doFetch short-circuits (offline / outage / rate-limit)
+      // so wakes do not spin in a tight loop.
+      scheduleNext({ resetDueAt: true });
+      void doFetch();
+    } else {
+      scheduleNext();
+    }
+  }
+
   function handleVisibilityChange(): void {
-    if (document.visibilityState === "hidden") {
+    if (isHidden()) {
       if (wakeTimeoutId !== null) {
         clearTimeout(wakeTimeoutId);
         wakeTimeoutId = null;
-        hiddenAt = hiddenAt ?? (Date.now() - REVISIT_THRESHOLD_MS - 1);
-      } else {
-        hiddenAt = Date.now();
+        catchUpPending = true;
       }
-    } else {
-      // Became visible
-      checkPatExpiryReminder(config.authMethod, config.patExpiresAt);
-      const wasHiddenFor = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+      scheduleNext();
+      return;
+    }
 
-      if (wasHiddenFor > REVISIT_THRESHOLD_MS) {
-        // Reset the interval timer immediately so an existing interval tick
-        // cannot fire inside the 2s post-wake grace window.
-        const currentInterval = getInterval();
-        if (currentInterval > 0) {
-          startTimer(currentInterval);
-        }
-        if (wakeTimeoutId !== null) {
-          clearTimeout(wakeTimeoutId);
-        }
-        wakeTimeoutId = setTimeout(() => {
-          wakeTimeoutId = null;
-          hiddenAt = null;
-          if (!destroyed && document.visibilityState !== "hidden") {
-            void doFetch();
-          }
-        }, WAKE_GRACE_MS);
-      } else {
-        hiddenAt = null;
+    // Became visible
+    checkPatExpiryReminder(config.authMethod, config.patExpiresAt);
+    const skipCatchUp = shouldSkipCatchUp();
+    const needsCatchUp =
+      !skipCatchUp &&
+      (catchUpPending || Date.now() - lastFetchAt > REVISIT_THRESHOLD_MS);
+
+    if (needsCatchUp) {
+      // Reset the poll timer immediately so a scheduled wake cannot fire
+      // inside the WAKE_GRACE_MS post-wake grace window.
+      scheduleNext({ resetDueAt: true });
+      if (wakeTimeoutId !== null) {
+        clearTimeout(wakeTimeoutId);
       }
+      wakeTimeoutId = setTimeout(() => {
+        wakeTimeoutId = null;
+        catchUpPending = false;
+        if (!destroyed && !isHidden()) {
+          void doFetch();
+        }
+      }, WAKE_GRACE_MS);
+    } else {
+      catchUpPending = false;
+      scheduleNext({ resetDueAt: skipCatchUp });
     }
   }
 
   document.addEventListener("visibilitychange", handleVisibilityChange);
 
-  // Reactive effect: restart timer when getInterval() changes
+  // Reactive effect: reschedule timer chain when foreground interval, background
+  // interval, or background eligibility changes. Skip only when the tuple matches
+  // what init scheduled explicitly (avoiding a post-doFetch overwrite when
+  // createRoot flushes queued effects, while still picking up synchronous flips
+  // between init and the first effect flush such as navigator.locks unavailable).
+  let scheduledFg = 0;
+  let scheduledBg = 0;
+  let scheduledEligible = false;
   createEffect(() => {
-    const intervalSec = getInterval();
-    startTimer(intervalSec);
+    const fg = getInterval();
+    const bg = getBackgroundInterval();
+    const eligible = isBackgroundEligible();
+    if (fg === scheduledFg && bg === scheduledBg && eligible === scheduledEligible) {
+      return;
+    }
+    scheduledFg = fg;
+    scheduledBg = bg;
+    scheduledEligible = eligible;
+    scheduleNext();
   });
 
   // Reactive effect: run 60s status probe in manual mode (interval === 0) during API outage
@@ -832,13 +904,22 @@ export function createPollCoordinator(
     }
   });
 
-  // Immediate fetch on init
-  void doFetch();
+  // Schedule the initial timer synchronously, and only fire an immediate
+  // foreground fetch if visible on mount; a tab mounting while hidden waits
+  // for leader election or visibility before polling.
+  scheduledFg = untrack(getInterval);
+  scheduledBg = untrack(getBackgroundInterval);
+  scheduledEligible = untrack(isBackgroundEligible);
+  scheduleNext({ resetDueAt: true });
+  if (!isHidden()) {
+    void doFetch();
+  }
 
   function destroy(): void {
     destroyed = true;
     pendingForce = false;
     pendingRateLimitRecovery = false;
+    catchUpPending = false;
     unsubscribeRateLimit();
     clearTimer();
     clearOutageProbeTimer();
@@ -851,15 +932,13 @@ export function createPollCoordinator(
 
   function manualRefresh(): void {
     clearWakeAndOnlineTimers();
-    hiddenAt = null;
+    catchUpPending = false;
     // doFetch skips a refresh blocked by the GraphQL cooldown; keep the existing
     // schedule so the next automatic refresh isn't pushed a full interval out.
     const blockedByRateLimit = isSecondaryRateLimited("graphql");
     void doFetch(true);
-    // Reset interval timer so next auto-poll is a full interval from now
-    const currentInterval = getInterval();
-    if (currentInterval > 0 && !blockedByRateLimit) {
-      startTimer(currentInterval);
+    if (!blockedByRateLimit) {
+      scheduleNext({ resetDueAt: true });
     }
   }
 
@@ -1485,6 +1564,7 @@ export function createEventsPollCoordinator(
   getTrackedRepoNames: () => Set<string>,
   isFullRefreshing: () => boolean,
   onTargetedData: (data: DashboardData, affectedRepos: string[], epoch: number) => void,
+  options?: { shouldPauseWhenHidden?: () => boolean },
 ): { destroy: () => void } {
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   let chainGeneration = 0;
@@ -1512,6 +1592,15 @@ export function createEventsPollCoordinator(
 
   async function cycle(myGeneration: number): Promise<void> {
     if (myGeneration !== chainGeneration) return;
+
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden" &&
+      options?.shouldPauseWhenHidden?.()
+    ) {
+      schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
+      return;
+    }
 
     const username = getUsername();
     if (!username) {

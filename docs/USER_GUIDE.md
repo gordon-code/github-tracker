@@ -470,10 +470,11 @@ The events poll uses about **1 REST request per cycle** (~1% of your hourly rate
 When the tab is hidden:
 
 - The **hot poll always pauses** (it provides only visual feedback).
-- The **full refresh pauses** in background tabs — GraphQL requests have no 304 shortcut and every poll consumes real rate-limit budget.
-- The **events poll continues in background** — it is lightweight enough to run even when the tab is hidden, giving you near-real-time change detection without the cost of a full refresh.
+- When **browser notifications are enabled** and **Refresh interval** is not **Off**, **one open dashboard tab** keeps refreshing in the background at your **Background refresh** interval (and continues running the lightweight events poll). If that tab is frozen or becomes unresponsive, another open dashboard tab automatically takes over.
+- All other hidden dashboard tabs pause both the full refresh and the events poll to avoid duplicate API requests.
+- Hidden tabs other than that single active tab never send browser notifications, while a tab you are actively viewing notifies for anything it detects. If you navigate away from the dashboard (for example, to **Settings**), that tab pauses background checks until a dashboard tab is open again.
 
-When you return to a tab that has been hidden for more than 2 minutes, the dashboard waits a brief 2-second grace period (so the OS network connection can stabilize after waking from sleep) before firing a catch-up full refresh regardless of where the timer is in its cycle. Automatic refreshes also pause while the browser is offline and resume automatically once connectivity returns.
+When you return to a tab that has been hidden for more than 2 minutes (and another tab has not already refreshed recently), the dashboard waits a brief 2-second grace period (so the OS network connection can stabilize after waking from sleep) before firing a catch-up full refresh regardless of where the timer is in its cycle. If another tab already refreshed in the background while this tab was hidden, returning applies that saved snapshot right away without an extra network request. Automatic refreshes also pause while the browser is offline and resume automatically once connectivity returns.
 
 ---
 

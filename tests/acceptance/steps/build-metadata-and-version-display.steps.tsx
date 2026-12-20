@@ -117,6 +117,8 @@ vi.mock("../../../src/app/services/poll", () => ({
 vi.mock("../../../src/app/lib/notifications", () => ({
   detectNewItems: vi.fn(() => []),
   dispatchNotifications: vi.fn(),
+  setNotifierGate: vi.fn(),
+  markSeen: vi.fn(),
   _resetNotificationState: vi.fn(),
 }));
 

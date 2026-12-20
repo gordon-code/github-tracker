@@ -34,7 +34,15 @@ import {
 } from "../../services/poll";
 import { user, onAuthCleared, identityEpoch, DEP_META_STORAGE_KEY, jiraAuth, setJiraAuth, isJiraAuthenticated, clearJiraAuth } from "../../stores/auth";
 import { isUnauthorizedError } from "../../lib/http-errors";
-import { loadSnapshot, writeSnapshot, type DashboardSnapshotState } from "../../lib/dashboard-snapshot";
+import { loadSnapshot, writeSnapshot, clearSnapshot, type DashboardSnapshotState } from "../../lib/dashboard-snapshot";
+import {
+  isLeader,
+  startLeaderElection,
+  broadcast,
+  onMessage,
+  HEARTBEAT_INTERVAL_MS,
+  MAX_SEEN_IDS,
+} from "../../lib/background-poll";
 import { JiraApiError } from "../../services/jira-client";
 import { createJiraClient, mergeCustomFields, jiraJqlForScope } from "../../lib/jira-utils";
 import { JIRA_SETTINGS_ACTION, type JiraIssue } from "../../../shared/jira-types";
@@ -44,7 +52,7 @@ import { updateRelaySnapshot } from "../../lib/mcp-relay";
 import { pushNotification, dismissNotificationBySource, getNotifications } from "../../lib/errors";
 import { pushApiErrors } from "../../lib/api-errors";
 import { checkPatExpiryReminder } from "../../lib/pat-expiry";
-import { detectNewItems, dispatchNotifications } from "../../lib/notifications";
+import { detectNewItems, dispatchNotifications, setNotifierGate, markSeen } from "../../lib/notifications";
 import { getClient, getGraphqlRateLimit, fetchRateLimitDetails } from "../../services/github";
 import { isGitHubApiOutage } from "../../services/github-status";
 import { isSecondaryRateLimited, isSecondaryRateLimitMessage } from "../../lib/secondary-rate-limit";
@@ -388,8 +396,30 @@ function seedCachedDashboardBodies(): void {
 }
 const _dashboardBodyFailureCooldown = new Map<string, number>();
 
-// Clear dashboard data and stop polling on logout to prevent cross-user data leakage
-onAuthCleared(() => {
+let lastKnownLogin: string | undefined;
+let lastRemoteRefreshAt = 0;
+let lastAppliedRemoteRefreshAt = 0;
+let stopLeader: (() => void) | undefined;
+
+setNotifierGate(
+  () => isLeader() || (typeof document === "undefined" || document.visibilityState === "visible"),
+);
+
+function broadcastSeen(data: DashboardData): void {
+  const login = user()?.login;
+  if (!login) return;
+  const visible = typeof document === "undefined" || document.visibilityState === "visible";
+  if (!isLeader() && !visible) return;
+  const issueIds = data.issues.slice(0, MAX_SEEN_IDS).map((i) => i.id);
+  const prIds = data.pullRequests.slice(0, MAX_SEEN_IDS).map((p) => p.id);
+  const runIds = data.workflowRuns.slice(0, MAX_SEEN_IDS).map((r) => r.id);
+  if (issueIds.length === 0 && prIds.length === 0 && runIds.length === 0) return;
+  broadcast({ type: "seen", login, issueIds, prIds, runIds });
+}
+
+function clearSessionDashboardState(): void {
+  lastRemoteRefreshAt = 0;
+  lastAppliedRemoteRefreshAt = 0;
   _targetedPushedEnrichmentDegraded = false;
   resetDashboardData();
   setHasFetchedFresh(false);
@@ -434,6 +464,41 @@ onAuthCleared(() => {
   clearHotSets();
   _consecutiveInterruptedRefreshes.graphql = 0;
   _consecutiveInterruptedRefreshes.rest = 0;
+}
+
+// Registered at module scope so cross-tab sync survives Dashboard -> Settings -> Dashboard remounts.
+onMessage((msg) => {
+  if (msg.type === "seen") {
+    markSeen({ issueIds: msg.issueIds, prIds: msg.prIds, runIds: msg.runIds });
+  } else if (msg.type === "refreshed") {
+    lastRemoteRefreshAt = msg.at;
+  } else if (msg.type === "cleared") {
+    stopLeader?.();
+    stopLeader = undefined;
+    lastRemoteRefreshAt = 0;
+    lastKnownLogin = undefined;
+    clearSessionDashboardState();
+    void clearSnapshot();
+  }
+});
+
+// Clear dashboard data and stop polling on logout to prevent cross-user data leakage
+onAuthCleared(() => {
+  const prevLogin = lastKnownLogin;
+  lastRemoteRefreshAt = 0;
+  if (prevLogin) {
+    broadcast({ type: "cleared", prevLogin });
+  }
+  stopLeader?.();
+  stopLeader = undefined;
+  clearSessionDashboardState();
+  // Defer clearing lastKnownLogin until after any synchronous/microtask identity checks
+  // complete, while avoiding clobbering a rapid re-login.
+  queueMicrotask(() => {
+    if (!user()?.login) {
+      lastKnownLogin = undefined;
+    }
+  });
 });
 
 let _targetedPushedEnrichmentDegraded = false;
@@ -573,7 +638,20 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // Errors are transient and not persisted.
     const snapshotLogin = user()?.login;
     if (snapshotLogin && (!wasInterrupted || hasMergedData || hadPreviousData)) {
-      writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
+      const writePromise = writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
+      if (isLeader()) {
+        void (async () => {
+          const written = await writePromise;
+          if (
+            written &&
+            isLeader() &&
+            fetchEpoch === identityEpoch() &&
+            user()?.login?.toLowerCase() === snapshotLogin.toLowerCase()
+          ) {
+            broadcast({ type: "refreshed", login: snapshotLogin, at: Date.now() });
+          }
+        })();
+      }
     }
     _targetedPushedEnrichmentDegraded = false;
     // Callers (backfill-error escalation, new-item detection) see only freshly fetched PRs.
@@ -605,7 +683,7 @@ function currentSnapshotState(): DashboardSnapshotState {
 function persistDashboardSnapshot(): void {
   const login = user()?.login;
   if (!login) return;
-  writeSnapshot(currentSnapshotState(), login, "debounced");
+  void writeSnapshot(currentSnapshotState(), login, "debounced");
 }
 
 // Mutates data.issues[].surfacedBy and data.pullRequests[].surfacedBy in-place before merging.
@@ -721,6 +799,7 @@ function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch:
 
   const newItems = detectNewItems(data);
   dispatchNotifications(newItems, config);
+  broadcastSeen(data);
 
   const hotTargetedPullRequests = pinRecentlyMutatedPRs(data.pullRequests);
   seedHotSetsFromTargeted({ ...data, pullRequests: hotTargetedPullRequests, workflowRuns: targetedRuns });
@@ -742,6 +821,55 @@ export default function DashboardPage() {
   const [hotPollingPRIds, setHotPollingPRIds] = createSignal<ReadonlySet<number>>(new Set());
   const [hotPollingRunIds, setHotPollingRunIds] = createSignal<ReadonlySet<number>>(new Set());
   const [rlDetail, setRlDetail] = createSignal<string>("Loading...");
+
+  // Keep lastKnownLogin populated without ever clearing it when user() becomes null
+  // so onAuthCleared can still broadcast `cleared` with the previous login.
+  createEffect(() => {
+    const login = user()?.login;
+    if (login) lastKnownLogin = login;
+  });
+
+  async function applyFollowerSnapshot(): Promise<void> {
+    if (isLeader()) return;
+    const login = user()?.login;
+    if (!login) return;
+    const epoch = identityEpoch();
+    const targetAt = lastRemoteRefreshAt;
+    const snap = await loadSnapshot(login);
+    if (
+      !snap ||
+      epoch !== identityEpoch() ||
+      user()?.login?.toLowerCase() !== login.toLowerCase()
+    ) {
+      return;
+    }
+    const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
+    const snapTime = snap.savedAt || snap.lastRefreshedAt?.getTime() || 0;
+    if (currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs) {
+      return;
+    }
+    const workflowRuns = config.enableActions ? snap.workflowRuns : [];
+    realDataCommitted = true;
+    batch(() => {
+      setDashboardData("issues", reconcile(snap.issues, KEYED));
+      setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
+      setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
+      setDashboardData({ loading: false, lastRefreshedAt: snap.lastRefreshedAt });
+    });
+    markSeen({
+      issueIds: snap.issues.map((i) => i.id),
+      prIds: snap.pullRequests.map((p) => p.id),
+      runIds: workflowRuns.map((r) => r.id),
+    });
+    rebuildHotSets({
+      issues: snap.issues,
+      pullRequests: snap.pullRequests,
+      workflowRuns,
+      errors: [],
+    });
+    seedCachedDashboardBodies();
+    lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
+  }
 
   // Narrow reactivity: extract authMethod so unrelated jira config changes don't recreate the client
   const jiraAuthMethod = createMemo(() => config.jira?.authMethod);
@@ -1030,6 +1158,9 @@ export default function DashboardPage() {
     document.title = "Dashboard — GitHub Tracker";
     void loadEmojiMap();
 
+    const initialLogin = user()?.login;
+    if (initialLogin) lastKnownLogin = initialLogin;
+
     if (
       !realDataCommitted &&
       dashboardData.issues.length === 0 &&
@@ -1053,6 +1184,10 @@ export default function DashboardPage() {
       }
     }
 
+    const bgIntervalSec = (): number => config.backgroundRefreshInterval ?? 300;
+    const isBackgroundSyncEligible = (): boolean =>
+      config.notifications.enabled && config.refreshInterval !== 0;
+
     if (!_coordinator()) {
       _setCoordinator(createPollCoordinator(() => config.refreshInterval, pollFetch, {
         onOutagePaused: () => {
@@ -1061,6 +1196,12 @@ export default function DashboardPage() {
         onRateLimitPaused: () => {
           if (dashboardData.loading) setDashboardData("loading", false);
         },
+        getBackgroundInterval: bgIntervalSec,
+        isBackgroundEligible: () => isLeader() && isBackgroundSyncEligible(),
+        shouldSkipCatchUp: () =>
+          lastRemoteRefreshAt > 0 &&
+          Date.now() - lastRemoteRefreshAt <= 2 * bgIntervalSec() * 1000,
+        onPollComplete: broadcastSeen,
       }));
     }
 
@@ -1076,6 +1217,9 @@ export default function DashboardPage() {
         },
         () => _coordinator()?.isRefreshing() ?? false,
         handleTargetedData,
+        {
+          shouldPauseWhenHidden: () => !isLeader() || !isBackgroundSyncEligible(),
+        },
       ));
     }
 
@@ -1174,10 +1318,38 @@ export default function DashboardPage() {
       fetchJiraAssigned().catch(handleJiraError);
     }
 
+    // Start leader election after coordinators are created so the reactive poll
+    // effect observes leadership transitions immediately.
+    stopLeader?.();
+    stopLeader = startLeaderElection({
+      getHeartbeatTimeoutMs: () =>
+        Math.max(3 * HEARTBEAT_INTERVAL_MS, Math.round((3 * bgIntervalSec() * 1000) / 5)),
+      getLogin: () => user()?.login,
+      getLastKnownLogin: () => lastKnownLogin,
+      isWatchdogEligible: isBackgroundSyncEligible,
+    });
+
+    const handleFollowerVisibility = (): void => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
+        if (
+          !isLeader() &&
+          lastRemoteRefreshAt > lastAppliedRemoteRefreshAt &&
+          lastRemoteRefreshAt >= currentRefreshedMs
+        ) {
+          void applyFollowerSnapshot();
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", handleFollowerVisibility);
+
     // Wall-clock tick keeps relative time displays fresh between full poll cycles.
     const clockInterval = setInterval(() => setClockTick((t) => t + 1), 60_000);
 
     onCleanup(() => {
+      document.removeEventListener("visibilitychange", handleFollowerVisibility);
+      stopLeader?.();
+      stopLeader = undefined;
       const coord = _coordinator();
       const hotCoord = _hotCoordinator();
       const eventsCoord = _eventsCoordinator();

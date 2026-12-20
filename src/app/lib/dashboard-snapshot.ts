@@ -53,6 +53,7 @@ let _pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let _pendingMode: "immediate" | "debounced" | null = null;
 let _pendingPayload: DashboardSnapshot | null = null;
 let _pendingToken = 0;
+let _pendingResolve: ((committed: boolean) => void) | null = null;
 let _inFlightMutation: Promise<void> | null = null;
 
 function getDb(): Promise<IDBPDatabase<SnapshotDB>> {
@@ -163,12 +164,13 @@ export async function loadSnapshot(login: string): Promise<DashboardSnapshot | n
   }
 }
 
-async function performWrite(payload: DashboardSnapshot, token: number): Promise<void> {
-  if (token !== _writeToken) return;
+async function performWrite(payload: DashboardSnapshot, token: number): Promise<boolean> {
+  if (token !== _writeToken) return false;
   try {
     const db = await getDb();
-    if (token !== _writeToken) return;
+    if (token !== _writeToken) return false;
     await db.put(STORE_NAME, payload, RECORD_KEY);
+    return token === _writeToken;
   } catch (err) {
     console.warn("[dashboard-snapshot] Failed to write dashboard snapshot:", err);
     pushNotification(
@@ -176,6 +178,7 @@ async function performWrite(payload: DashboardSnapshot, token: number): Promise<
       "Dashboard snapshot write failed — storage may be full",
       "warning",
     );
+    return false;
   }
 }
 
@@ -207,6 +210,12 @@ function enqueueMutation(task: () => Promise<void>): Promise<void> {
   return mutationPromise;
 }
 
+function resolvePendingFalse(): void {
+  const resolve = _pendingResolve;
+  _pendingResolve = null;
+  resolve?.(false);
+}
+
 function cancelPendingWrite(): void {
   if (_pendingTimer !== null) {
     clearTimeout(_pendingTimer);
@@ -214,6 +223,7 @@ function cancelPendingWrite(): void {
   }
   _pendingMode = null;
   _pendingPayload = null;
+  resolvePendingFalse();
 }
 
 function flushPending(): Promise<void> {
@@ -224,20 +234,30 @@ function flushPending(): Promise<void> {
   _pendingMode = null;
   const payload = _pendingPayload;
   const token = _pendingToken;
+  const resolve = _pendingResolve;
   _pendingPayload = null;
+  _pendingResolve = null;
   if (!payload || token !== _writeToken) {
+    resolve?.(false);
     return _inFlightMutation ?? Promise.resolve();
   }
-  return enqueueMutation(() => performWrite(payload, token));
+  return enqueueMutation(async () => {
+    let committed = false;
+    try {
+      committed = await performWrite(payload, token);
+    } finally {
+      resolve?.(committed);
+    }
+  });
 }
 
 export function writeSnapshot(
   state: DashboardSnapshotState,
   login: string,
   mode: "immediate" | "debounced",
-): void {
+): Promise<boolean> {
   if (typeof indexedDB === "undefined" || !login) {
-    return;
+    return Promise.resolve(false);
   }
   const totalItems =
     state.issues.length + state.pullRequests.length + state.workflowRuns.length;
@@ -256,11 +276,15 @@ export function writeSnapshot(
       const deleteToken = _writeToken;
       void enqueueMutation(() => performDelete(deleteToken));
     }
-    return;
+    return Promise.resolve(false);
   }
 
   _discardQueued = false;
+  resolvePendingFalse();
   const capturedToken = _writeToken;
+  const commitPromise = new Promise<boolean>((resolve) => {
+    _pendingResolve = resolve;
+  });
   _pendingPayload = {
     _v: SNAPSHOT_VERSION,
     login,
@@ -284,7 +308,7 @@ export function writeSnapshot(
     }, 0);
   } else {
     if (_pendingMode === "immediate" && _pendingTimer !== null) {
-      return;
+      return commitPromise;
     }
     if (_pendingTimer !== null) {
       clearTimeout(_pendingTimer);
@@ -296,6 +320,8 @@ export function writeSnapshot(
       void flushPending();
     }, DEBOUNCE_MS);
   }
+
+  return commitPromise;
 }
 
 export function flushSnapshot(): Promise<void> {

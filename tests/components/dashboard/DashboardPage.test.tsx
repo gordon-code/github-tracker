@@ -251,6 +251,8 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     vi.doMock("../../../src/app/lib/notifications", () => ({
       detectNewItems: vi.fn(() => ({ issues: [], pullRequests: [], workflowRuns: [] })),
       dispatchNotifications: vi.fn(),
+      setNotifierGate: vi.fn(),
+      markSeen: vi.fn(),
       _resetNotificationState: vi.fn(),
     }));
 

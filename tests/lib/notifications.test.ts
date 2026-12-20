@@ -1,8 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   canNotify,
   detectNewItems,
   dispatchNotifications,
+  markSeen,
+  setNotifierGate,
   SEEN_ID_CAP,
   _resetNotificationState,
   _getSeenSizes,
@@ -400,5 +402,89 @@ describe("dispatchNotifications", () => {
     expect(NotificationMock).toHaveBeenCalledTimes(2);
     expect(NotificationMock.mock.calls[0][0]).toContain("Issue 1");
     expect(NotificationMock.mock.calls[1][0]).toContain("PR 2");
+  });
+});
+
+// ── setNotifierGate & markSeen ────────────────────────────────────────────────
+
+describe("setNotifierGate and markSeen", () => {
+  let NotificationMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    _resetNotificationState();
+    setNotifierGate(null);
+    NotificationMock = vi.fn();
+    NotificationMock.prototype = { onclick: null };
+    Object.defineProperty(window, "Notification", {
+      value: Object.assign(NotificationMock, { permission: "granted" }),
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    setNotifierGate(null);
+  });
+
+  it("suppresses dispatchNotifications when gate returns false and allows when true or null", () => {
+    const newItems: NewItems = { issues: [makeIssue(1)], pullRequests: [], workflowRuns: [] };
+
+    setNotifierGate(() => false);
+    dispatchNotifications(newItems, makeConfig());
+    expect(NotificationMock).not.toHaveBeenCalled();
+
+    setNotifierGate(() => true);
+    dispatchNotifications(newItems, makeConfig());
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+
+    setNotifierGate(null);
+    dispatchNotifications(newItems, makeConfig());
+    expect(NotificationMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps recording seen IDs in detectNewItems when notifier gate is false and preserves gate across _resetNotificationState", () => {
+    setNotifierGate(() => false);
+    detectNewItems(makeData([makeIssue(1)]));
+    const detected = detectNewItems(makeData([makeIssue(1), makeIssue(2)]));
+    expect(detected.issues.map((i) => i.id)).toEqual([2]);
+
+    dispatchNotifications(detected, makeConfig());
+    expect(NotificationMock).not.toHaveBeenCalled();
+
+    // Subsequent poll does not re-report issue 2
+    expect(detectNewItems(makeData([makeIssue(1), makeIssue(2)])).issues).toHaveLength(0);
+
+    // _resetNotificationState must not clear notifierGate
+    _resetNotificationState();
+    dispatchNotifications(detected, makeConfig());
+    expect(NotificationMock).not.toHaveBeenCalled();
+  });
+
+  it("marks IDs seen without flipping initialized and refreshes LRU recency", () => {
+    // Calling markSeen before the first detectNewItems does not flip initialized to true
+    markSeen({ issueIds: [1], prIds: [10], runIds: [100] });
+    const first = detectNewItems(makeData([makeIssue(2)], [makePr(20)], [makeRun(200)]));
+    expect(first.issues).toHaveLength(0);
+    expect(first.pullRequests).toHaveLength(0);
+    expect(first.workflowRuns).toHaveLength(0);
+
+    // After initialization, IDs added via markSeen are skipped as already seen
+    markSeen({ issueIds: [3], prIds: [30], runIds: [300] });
+    const second = detectNewItems(
+      makeData([makeIssue(3), makeIssue(4)], [makePr(30), makePr(40)], [makeRun(300), makeRun(400)]),
+    );
+    expect(second.issues.map((i) => i.id)).toEqual([4]);
+    expect(second.pullRequests.map((p) => p.id)).toEqual([40]);
+    expect(second.workflowRuns.map((r) => r.id)).toEqual([400]);
+
+    // LRU recency refresh: fill to SEEN_ID_CAP, refresh oldest via markSeen, add one more
+    _resetNotificationState();
+    const initial = Array.from({ length: SEEN_ID_CAP }, (_, i) => makeIssue(i + 1));
+    detectNewItems(makeData(initial));
+    markSeen({ issueIds: [1] });
+    detectNewItems(makeData([makeIssue(SEEN_ID_CAP + 1)]));
+
+    const probe = detectNewItems(makeData([makeIssue(1), makeIssue(2)]));
+    expect(probe.issues.map((i) => i.id)).toEqual([2]);
   });
 });

@@ -86,7 +86,7 @@ describe("dashboard-snapshot", () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     const state = makeSampleState();
 
-    writeSnapshot(state, "Alice", "immediate");
+    void writeSnapshot(state, "Alice", "immediate");
     await vi.waitFor(async () => {
       expect(await loadSnapshot("alice")).not.toBeNull();
     });
@@ -103,7 +103,7 @@ describe("dashboard-snapshot", () => {
 
   it("returns null on login mismatch", async () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
-    writeSnapshot(makeSampleState(), "alice", "immediate");
+    void writeSnapshot(makeSampleState(), "alice", "immediate");
     await vi.waitFor(async () => {
       expect(await loadSnapshot("alice")).not.toBeNull();
     });
@@ -199,7 +199,7 @@ describe("dashboard-snapshot", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
     for (let i = 1; i <= 5; i++) {
-      writeSnapshot(
+      void writeSnapshot(
         makeSampleState({ issues: [makeIssue({ id: i, title: `Issue ${i}` })] }),
         "alice",
         "debounced",
@@ -224,7 +224,7 @@ describe("dashboard-snapshot", () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 42, title: "Immediate" })] }),
       "alice",
       "immediate",
@@ -247,12 +247,12 @@ describe("dashboard-snapshot", () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 1, title: "Immediate" })] }),
       "alice",
       "immediate",
     );
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 2, title: "Debounced" })] }),
       "alice",
       "debounced",
@@ -276,12 +276,12 @@ describe("dashboard-snapshot", () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 1, title: "Debounced" })] }),
       "alice",
       "debounced",
     );
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 2, title: "Immediate" })] }),
       "alice",
       "immediate",
@@ -307,7 +307,7 @@ describe("dashboard-snapshot", () => {
     );
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    writeSnapshot(makeSampleState(), "alice", "debounced");
+    void writeSnapshot(makeSampleState(), "alice", "debounced");
     const clearPromise = clearSnapshot();
     await vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 1_000);
     vi.useRealTimers();
@@ -341,7 +341,7 @@ describe("dashboard-snapshot", () => {
       "../../src/app/lib/dashboard-snapshot"
     );
 
-    writeSnapshot(makeSampleState(), "alice", "debounced");
+    void writeSnapshot(makeSampleState(), "alice", "debounced");
     const flushPromise = flushSnapshot();
 
     // While flushSnapshot is suspended awaiting getDb(), clearSnapshot runs synchronously
@@ -365,8 +365,8 @@ describe("dashboard-snapshot", () => {
       makeIssue({ id: i + 1 }),
     );
 
-    writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
-    writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
+    void writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
+    void writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
 
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("exceeds 5000 items"));
@@ -394,15 +394,15 @@ describe("dashboard-snapshot", () => {
       issues: Array.from({ length: MAX_SNAPSHOT_ITEMS + 1 }, (_, i) => makeIssue({ id: i + 1 })),
     });
 
-    writeSnapshot(oversized, "alice", "immediate");
-    writeSnapshot(oversized, "alice", "immediate");
-    writeSnapshot(oversized, "alice", "debounced");
+    void writeSnapshot(oversized, "alice", "immediate");
+    void writeSnapshot(oversized, "alice", "immediate");
+    void writeSnapshot(oversized, "alice", "debounced");
     await flushSnapshot();
     expect(deleteCount).toBe(1);
 
-    writeSnapshot(makeSampleState(), "alice", "immediate");
+    void writeSnapshot(makeSampleState(), "alice", "immediate");
     await flushSnapshot();
-    writeSnapshot(oversized, "alice", "immediate");
+    void writeSnapshot(oversized, "alice", "immediate");
     await flushSnapshot();
     expect(deleteCount).toBe(2);
   });
@@ -418,14 +418,14 @@ describe("dashboard-snapshot", () => {
       "../../src/app/lib/dashboard-snapshot"
     );
 
-    writeSnapshot(makeSampleState(), "alice", "debounced");
+    void writeSnapshot(makeSampleState(), "alice", "debounced");
     const inFlight = flushSnapshot();
     await vi.waitFor(() => expect(putCount()).toBe(1));
 
     const oversizedIssues = Array.from({ length: MAX_SNAPSHOT_ITEMS + 1 }, (_, i) =>
       makeIssue({ id: i + 1 }),
     );
-    writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
+    void writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
 
     releasePut();
     await inFlight;
@@ -439,7 +439,7 @@ describe("dashboard-snapshot", () => {
     const { writeSnapshot, flushSnapshot, loadSnapshot, MAX_SNAPSHOT_ITEMS, DEBOUNCE_MS } =
       await import("../../src/app/lib/dashboard-snapshot");
 
-    writeSnapshot(makeSampleState(), "alice", "immediate");
+    void writeSnapshot(makeSampleState(), "alice", "immediate");
     await flushSnapshot();
     expect(await loadSnapshot("alice")).not.toBeNull();
 
@@ -448,12 +448,12 @@ describe("dashboard-snapshot", () => {
     );
 
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 2, title: "Pending" })] }),
       "alice",
       "debounced",
     );
-    writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
+    void writeSnapshot(makeSampleState({ issues: oversizedIssues }), "alice", "immediate");
 
     // The pending debounced timer is cancelled and no new timer is scheduled
     expect(vi.getTimerCount()).toBe(0);
@@ -468,7 +468,7 @@ describe("dashboard-snapshot", () => {
   it("flushes a pending debounced snapshot when document visibilitychange transitions to hidden (and ignores visible)", async () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
 
-    writeSnapshot(
+    void writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 99, title: "Hidden flush" })] }),
       "alice",
       "debounced",
@@ -508,7 +508,7 @@ describe("dashboard-snapshot", () => {
     });
 
     const { writeSnapshot, flushSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
-    writeSnapshot(makeSampleState(), "alice", "immediate");
+    void writeSnapshot(makeSampleState(), "alice", "immediate");
 
     await expect(flushSnapshot()).resolves.toBeUndefined();
     expect(mockPushNotification).toHaveBeenCalledTimes(1);
@@ -517,5 +517,61 @@ describe("dashboard-snapshot", () => {
       expect.stringContaining("storage may be full"),
       "warning",
     );
+  });
+
+  it("returns Promise<boolean> resolving true only after IDB put commits and false when dropped or failed", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { writeSnapshot, clearSnapshot, flushSnapshot, MAX_SNAPSHOT_ITEMS } = await import(
+      "../../src/app/lib/dashboard-snapshot"
+    );
+
+    // Missing login -> false
+    await expect(writeSnapshot(makeSampleState(), "", "immediate")).resolves.toBe(false);
+
+    // Committed immediate write -> true
+    await expect(writeSnapshot(makeSampleState(), "alice", "immediate")).resolves.toBe(true);
+
+    // Over MAX_SNAPSHOT_ITEMS -> false
+    const oversized = makeSampleState({
+      issues: Array.from({ length: MAX_SNAPSHOT_ITEMS + 1 }, (_, i) => makeIssue({ id: i + 1 })),
+    });
+    await expect(writeSnapshot(oversized, "alice", "immediate")).resolves.toBe(false);
+    await flushSnapshot();
+
+    // Coalesced debounced writes -> first resolves false, second resolves true
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const first = writeSnapshot(
+      makeSampleState({ issues: [makeIssue({ id: 1 })] }),
+      "alice",
+      "debounced",
+    );
+    const second = writeSnapshot(
+      makeSampleState({ issues: [makeIssue({ id: 2 })] }),
+      "alice",
+      "debounced",
+    );
+    await expect(first).resolves.toBe(false);
+    vi.useRealTimers();
+    await flushSnapshot();
+    await expect(second).resolves.toBe(true);
+
+    // Cancelled by clearSnapshot -> false
+    const cancelled = writeSnapshot(makeSampleState(), "alice", "debounced");
+    await clearSnapshot();
+    await expect(cancelled).resolves.toBe(false);
+
+    // IDB put error -> false
+    vi.resetModules();
+    const idb = await import("idb");
+    vi.mocked(idb.openDB).mockImplementation(async (...args: Parameters<typeof idbHoisted.realOpenDB>) => {
+      const db = await idbHoisted.realOpenDB(...args);
+      vi.spyOn(db, "put").mockRejectedValue(
+        new DOMException("QuotaExceededError", "QuotaExceededError"),
+      );
+      return db;
+    });
+    const freshMod = await import("../../src/app/lib/dashboard-snapshot");
+    await expect(freshMod.writeSnapshot(makeSampleState(), "alice", "immediate")).resolves.toBe(false);
+    warnSpy.mockRestore();
   });
 });

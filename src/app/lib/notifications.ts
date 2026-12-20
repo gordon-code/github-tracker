@@ -32,6 +32,30 @@ const seenRunIds = new Set<number>();
 // True after the first fetch completes — prevents flood on initial load
 let initialized = false;
 
+// Optional module-level gate (e.g. leader election) controlling OS notification dispatch.
+// Intentionally NOT cleared by _resetNotificationState() so auth/config resets do not drop it.
+let notifierGate: (() => boolean) | null = null;
+
+export function setNotifierGate(fn: (() => boolean) | null): void {
+  notifierGate = fn;
+}
+
+export function markSeen(ids: {
+  issueIds?: readonly number[];
+  prIds?: readonly number[];
+  runIds?: readonly number[];
+}): void {
+  if (ids.issueIds) {
+    for (const id of ids.issueIds) markIdSeen(seenIssueIds, id);
+  }
+  if (ids.prIds) {
+    for (const id of ids.prIds) markIdSeen(seenPrIds, id);
+  }
+  if (ids.runIds) {
+    for (const id of ids.runIds) markIdSeen(seenRunIds, id);
+  }
+}
+
 function markIdSeen(set: Set<number>, id: number): void {
   set.delete(id);
   set.add(id);
@@ -128,6 +152,10 @@ function fireNotification(
 }
 
 export function dispatchNotifications(newItems: NewItems, config: Config): void {
+  if (notifierGate && !notifierGate()) {
+    console.debug("[notifications] dispatch skipped — notifierGate=false");
+    return;
+  }
   if (!canNotify(config)) {
     console.debug("[notifications] dispatch skipped — canNotify=false", {
       notificationApi: "Notification" in window,
