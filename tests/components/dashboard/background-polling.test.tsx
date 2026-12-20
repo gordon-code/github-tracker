@@ -63,6 +63,9 @@ interface SimulatedTab {
   capturedOnTargetedData: (() => ((data: DashboardData, affectedRepos: string[], epoch: number) => void) | undefined);
   getCurrentEpoch: () => number;
   markExternalRefreshSpy: ReturnType<typeof vi.fn>;
+  coordinatorDestroySpy: ReturnType<typeof vi.fn>;
+  eventsDestroySpy: ReturnType<typeof vi.fn>;
+  hotDestroySpy: ReturnType<typeof vi.fn>;
 }
 
 describe("DashboardPage multi-tab background polling integration", () => {
@@ -159,6 +162,9 @@ describe("DashboardPage multi-tab background polling integration", () => {
     let activeShouldPauseWhenHidden: (() => boolean) | undefined;
     let activeOnTargetedData: ((data: DashboardData, affectedRepos: string[], epoch: number) => void) | undefined;
     const markExternalRefreshSpy = vi.fn();
+    const coordinatorDestroySpy = vi.fn();
+    const eventsDestroySpy = vi.fn();
+    const hotDestroySpy = vi.fn();
     const authClearCallbacks: Array<() => void> = [];
 
     const mockConfig = {
@@ -309,7 +315,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
                 void fetchAll(true);
               },
               markExternalRefresh: markExternalRefreshSpy,
-              destroy: vi.fn(),
+              destroy: coordinatorDestroySpy,
             };
           },
         ),
@@ -323,10 +329,10 @@ describe("DashboardPage multi-tab background polling integration", () => {
           ) => {
             activeOnTargetedData = onTargetedData;
             activeShouldPauseWhenHidden = opts?.shouldPauseWhenHidden;
-            return { destroy: vi.fn() };
+            return { destroy: eventsDestroySpy };
           },
         ),
-        createHotPollCoordinator: vi.fn(() => ({ destroy: vi.fn() })),
+        createHotPollCoordinator: vi.fn(() => ({ destroy: hotDestroySpy })),
       };
     });
 
@@ -395,6 +401,9 @@ describe("DashboardPage multi-tab background polling integration", () => {
       capturedOnTargetedData: () => activeOnTargetedData,
       getCurrentEpoch: () => currentEpoch,
       markExternalRefreshSpy,
+      coordinatorDestroySpy,
+      eventsDestroySpy,
+      hotDestroySpy,
     };
 
     tabs.push(tab);
@@ -797,6 +806,27 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(tabA.bgPoll.isLeader()).toBe(false);
     expect(tabB.bgPoll.isLeader()).toBe(false);
     expect(containerB.textContent).not.toContain("Secret Issue");
+  });
+
+  it("ADV-2: cross-tab cleared destroys peer tab active coordinators", async () => {
+    setDocumentVisibility("visible");
+    const tabA = await createTab("alice");
+    const tabB = await createTab("alice");
+
+    tabA.mount();
+    tabB.mount();
+    await flushAsync();
+
+    expect(tabB.coordinatorDestroySpy).not.toHaveBeenCalled();
+    expect(tabB.eventsDestroySpy).not.toHaveBeenCalled();
+    expect(tabB.hotDestroySpy).not.toHaveBeenCalled();
+
+    tabA.triggerClearAuth();
+    await vi.waitFor(() => {
+      expect(tabB.coordinatorDestroySpy).toHaveBeenCalledTimes(1);
+      expect(tabB.eventsDestroySpy).toHaveBeenCalledTimes(1);
+      expect(tabB.hotDestroySpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("8. foreign-login messages (seen, refreshed, cleared) are ignored", async () => {
@@ -1235,7 +1265,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     });
   });
 
-  it("applyFollowerSnapshot preserves local data when snapshot is older than dashboardData.lastRefreshedAt", async () => {
+  it("applyFollowerSnapshot preserves local data when snapshot is older than dashboardData.lastRefreshedAt and advances lastAppliedRemoteRefreshAt", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
     const follower = await createTab("alice");
@@ -1251,8 +1281,10 @@ describe("DashboardPage multi-tab background polling integration", () => {
     });
     await follower.triggerPoll();
 
-    const olderMs = Date.now() - 60_000;
-    vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValue({
+    const baseNow = Date.now();
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    const olderMs = baseNow - 60_000;
+    const loadSpy = vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValue({
       _v: 1,
       login: "alice",
       savedAt: olderMs,
@@ -1262,15 +1294,21 @@ describe("DashboardPage multi-tab background polling integration", () => {
       lastRefreshedAt: new Date(olderMs),
     });
 
-    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    // Fresh local data (< 2 min): advances lastAppliedRemoteRefreshAt (shouldSkipCatchUp -> false) without calling manualRefresh
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: baseNow });
     await vi.waitFor(() => {
       expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
     });
 
+    follower.resetFetchCount();
     dispatchVisibility("visible");
-    await flushAsync();
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+    });
 
     expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+    expect(follower.getFetchCount()).toBe(0);
     const expandBtn = Array.from(followerContainer.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("org/repo"),
     );
@@ -1279,6 +1317,25 @@ describe("DashboardPage multi-tab background polling integration", () => {
       expect(followerContainer.textContent).toContain("Newer Local Issue");
     });
     expect(followerContainer.textContent).not.toContain("Older Snapshot Issue");
+
+    // Stale local data (> 2 min) while visible: advances lastAppliedRemoteRefreshAt and triggers manualRefresh
+    dispatchVisibility("hidden");
+    await flushAsync();
+    const staleAt = baseNow + 2 * 60 * 1000 + 5_000;
+    dateNowSpy.mockReturnValue(staleAt);
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: staleAt - 1_000 });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    follower.resetFetchCount();
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledTimes(2);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+      expect(follower.getFetchCount()).toBe(1);
+    });
+    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
   });
 
   it("applyFollowerSnapshot discards a resolved snapshot if promoted to leader while loadSnapshot is suspended", async () => {

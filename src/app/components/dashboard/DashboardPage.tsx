@@ -494,6 +494,7 @@ onMessage((msg) => {
     stopLeader = undefined;
     _resetNotificationState();
     clearSessionDashboardState();
+    destroyCoordinators();
     if (!user()?.login) {
       lastKnownLogin = undefined;
     }
@@ -881,6 +882,14 @@ export default function DashboardPage() {
     const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
     const snapTime = snap.savedAt || snap.lastRefreshedAt?.getTime() || 0;
     if (currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs) {
+      lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        Date.now() - currentRefreshedMs > REVISIT_THRESHOLD_MS
+      ) {
+        _coordinator()?.manualRefresh();
+      }
       return;
     }
     const workflowRuns = config.enableActions ? snap.workflowRuns : [];

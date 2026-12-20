@@ -368,12 +368,17 @@ export function clearSnapshotIfLogin(login: string): Promise<void> {
   return enqueueMutation(async () => {
     try {
       const db = await getDb();
-      const raw = (await db.get(STORE_NAME, RECORD_KEY)) as unknown;
-      if (!raw || typeof raw !== "object") return;
-      const recordLogin = (raw as Record<string, unknown>).login;
-      if (typeof recordLogin === "string" && recordLogin.toLowerCase() === targetLower) {
-        await db.delete(STORE_NAME, RECORD_KEY);
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const raw = (await tx.store.get(RECORD_KEY)) as unknown;
+      if (
+        raw &&
+        typeof raw === "object" &&
+        typeof (raw as Record<string, unknown>).login === "string" &&
+        ((raw as Record<string, unknown>).login as string).toLowerCase() === targetLower
+      ) {
+        await tx.store.delete(RECORD_KEY);
       }
+      await tx.done;
     } catch (err) {
       console.warn("[dashboard-snapshot] Failed to clear dashboard snapshot:", err);
     }
