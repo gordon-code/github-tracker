@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  collectExpectedCspHashes,
   computeScriptHash,
   cspHashes,
   extractInlineScripts,
+  readHtmlFiles,
   updateHeadersCspHashes,
   verifyCspHashes,
 } from "../../vite-plugins/csp-hashes";
@@ -104,6 +106,47 @@ describe("csp-hashes helpers", () => {
     it("does not skip script following self-closing raw-text/RCDATA element in foreign content", () => {
       const html = "<svg><title/><script>alert(1)</script></svg>";
       expect(extractInlineScripts(html, "index.html")).toEqual(["alert(1)"]);
+    });
+
+    it.each([
+      ["<svg><title><script>", "<svg><title><script>alert(1)</script></title></svg>"],
+      ["<svg><style><script>", "<svg><style><script>alert(1)</script></style></svg>"],
+      ["<math><style><script>", "<math><style><script>alert(1)</script></style></math>"],
+      ["nested <svg><svg><title><script>", "<svg><svg><title><script>alert(1)</script></title></svg></svg>"],
+      ["mixed-case <SVG><TITLE><SCRIPT>", "<SVG><TITLE><SCRIPT>alert(1)</SCRIPT></TITLE></SVG>"],
+      [
+        "premature </svg> inside <foreignObject> integration point",
+        "<svg><foreignObject></svg></foreignObject><style><script>alert(1)</script></style></svg>",
+      ],
+      [
+        "HTML <style> with <!-- inside <svg><foreignObject>",
+        "<svg><foreignObject><style>/* <!-- */</style><script>alert(1)</script><!-- --></foreignObject></svg>",
+      ],
+      [
+        "HTML <title> with <!-- inside <svg><foreignObject>",
+        "<svg><foreignObject><title><!--</title><script>alert(1)</script><!-- --></foreignObject></svg>",
+      ],
+    ])("detects inline script inside foreign content raw-text/RCDATA element (%s)", (_label, html) => {
+      expect(extractInlineScripts(html, "index.html")).toEqual(["alert(1)"]);
+    });
+
+    it("restores HTML raw-text skipping after </svg>, </math>, cross-nested close, stray close, and self-closing <svg/>", () => {
+      expect(
+        extractInlineScripts("<svg></svg><style><script>ignored()</script></style>", "index.html"),
+      ).toEqual([]);
+      expect(
+        extractInlineScripts("<math></math><title><script>ignored()</script></title>", "index.html"),
+      ).toEqual([]);
+      expect(
+        extractInlineScripts("<svg/><style><script>ignored()</script></style>", "index.html"),
+      ).toEqual([]);
+      expect(
+        extractInlineScripts("<svg><math></svg><style><script>ignored()</script></style>", "index.html"),
+      ).toEqual([]);
+      expect(
+        extractInlineScripts("</svg><style><script>ignored()</script></style>", "index.html"),
+      ).toEqual([]);
+      expect(extractInlineScripts("<svg></svg", "index.html")).toEqual([]);
     });
 
     it.each([
@@ -241,7 +284,7 @@ describe("csp-hashes helpers", () => {
       ).toThrow(new RegExp(`extra/stale.*${staleHash.replace(/[+]/g, "\\+")}.*pnpm csp:update`, "s"));
     });
 
-    it.each(["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'"])(
+    it.each(["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", "'strict-dynamic'", "'nonce-abc123'"])(
       "fails when script-src contains %s",
       (forbidden) => {
         const boot = "window.a = 1;";
@@ -251,6 +294,23 @@ describe("csp-hashes helpers", () => {
         expect(() =>
           verifyCspHashes([{ relativePath: "index.html", content: `<script>${boot}</script>` }], headers),
         ).toThrow(new RegExp(forbidden));
+      },
+    );
+
+    it.each(["'sha384-abc='", "'sha512-xyz='"])(
+      "treats non-sha256 hash token %s as extra/stale in verifyCspHashes and strips it in updateHeadersCspHashes",
+      (otherHash) => {
+        const boot = "window.a = 1;";
+        const hash = computeScriptHash(boot);
+        const headers = makeHeaders(`script-src 'self' ${hash} ${otherHash} https://challenges.cloudflare.com`);
+
+        expect(() =>
+          verifyCspHashes([{ relativePath: "index.html", content: `<script>${boot}</script>` }], headers),
+        ).toThrow(/extra\/stale/i);
+
+        const updated = updateHeadersCspHashes(headers, [hash]);
+        expect(updated).not.toContain(otherHash);
+        expect(updated).toContain(`script-src 'self' ${hash} https://challenges.cloudflare.com;`);
       },
     );
 
@@ -429,6 +489,97 @@ describe("csp-hashes helpers", () => {
     it("fails when script-src directive is missing", () => {
       const headers = ["/*", "  Content-Security-Policy: default-src 'none'", ""].join("\n");
       expect(() => updateHeadersCspHashes(headers, [computeScriptHash("x")])).toThrow(/no script-src/i);
+    });
+
+    it("inserts hashes after 'self' when script-src has no existing sha256 tokens", () => {
+      const hash = computeScriptHash("boot()");
+      const headers = makeHeaders("script-src 'self' https://challenges.cloudflare.com");
+      const updated = updateHeadersCspHashes(headers, [hash]);
+      expect(updated).toContain(
+        `script-src 'self' ${hash} https://challenges.cloudflare.com;`,
+      );
+    });
+
+    it("appends hashes when script-src has neither existing sha256 tokens nor 'self'", () => {
+      const hash = computeScriptHash("boot()");
+      const headers = makeHeaders("script-src https://challenges.cloudflare.com");
+      const updated = updateHeadersCspHashes(headers, [hash]);
+      expect(updated).toContain(`script-src https://challenges.cloudflare.com ${hash};`);
+    });
+
+    it("removes existing sha256 tokens when expectedHashes is empty and deduplicates duplicates", () => {
+      const oldHash = computeScriptHash("old");
+      const dupHash = computeScriptHash("dup");
+      const headers = makeHeaders(`script-src 'self' ${oldHash} https://challenges.cloudflare.com`);
+
+      const stripped = updateHeadersCspHashes(headers, []);
+      expect(stripped).toContain("script-src 'self' https://challenges.cloudflare.com;");
+      expect(stripped).not.toContain(oldHash);
+
+      const deduped = updateHeadersCspHashes(headers, [dupHash, dupHash]);
+      expect(deduped.split(dupHash)).toHaveLength(2);
+    });
+
+    it("preserves CRLF line endings when updating _headers", () => {
+      const oldHash = computeScriptHash("old");
+      const newHash = computeScriptHash("new");
+      const headers = [
+        "/*",
+        `  Content-Security-Policy: default-src 'none'; script-src 'self' ${oldHash}; style-src-elem 'self'`,
+        "  X-Content-Type-Options: nosniff",
+        "",
+      ].join("\r\n");
+
+      const updated = updateHeadersCspHashes(headers, [newHash]);
+      expect(updated).toBe(
+        [
+          "/*",
+          `  Content-Security-Policy: default-src 'none'; script-src 'self' ${newHash}; style-src-elem 'self'`,
+          "  X-Content-Type-Options: nosniff",
+          "",
+        ].join("\r\n"),
+      );
+    });
+
+    it("rejects multiple Content-Security-Policy headers under /* and multiple script-src directives", () => {
+      const hash = computeScriptHash("ok()");
+      const duplicateCsp = [
+        "/*",
+        `  Content-Security-Policy: default-src 'none'; script-src 'self' ${hash}`,
+        `  Content-Security-Policy: default-src 'none'; script-src 'self' ${hash}`,
+        "",
+      ].join("\n");
+      expect(() =>
+        verifyCspHashes([{ relativePath: "index.html", content: "<script>ok()</script>" }], duplicateCsp),
+      ).toThrow(/multiple Content-Security-Policy headers/i);
+
+      const duplicateScriptSrc = makeHeaders(`script-src 'self' ${hash}; script-src 'self' ${hash}`);
+      expect(() =>
+        verifyCspHashes([{ relativePath: "index.html", content: "<script>ok()</script>" }], duplicateScriptSrc),
+      ).toThrow(/multiple script-src directives/i);
+    });
+
+    it("throws when index.html is absent in collectExpectedCspHashes", () => {
+      expect(() =>
+        collectExpectedCspHashes([{ relativePath: "landing.html", content: "<html></html>" }]),
+      ).toThrow(/index\.html was not found/i);
+    });
+  });
+
+  describe("readHtmlFiles", () => {
+    const tempDirs: string[] = [];
+
+    afterEach(() => {
+      for (const dir of tempDirs.splice(0)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("throws when outDir contains no .html files", () => {
+      const emptyDir = mkdtempSync(resolve(process.cwd(), ".csp-empty-"));
+      tempDirs.push(emptyDir);
+      writeFileSync(resolve(emptyDir, "robots.txt"), "User-agent: *\n", "utf8");
+      expect(() => readHtmlFiles(emptyDir)).toThrow(/no \.html files found/i);
     });
   });
 

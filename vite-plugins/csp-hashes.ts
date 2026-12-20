@@ -15,10 +15,26 @@ export interface CspVerificationResult {
 
 const ALLOWED_DATA_BLOCK_TYPES = new Set(["application/ld+json"]);
 const ALLOWED_EXECUTABLE_TYPES = new Set(["text/javascript", "module"]);
+const ALLOWED_SCRIPT_TYPES_DESC =
+  'Only omitted type, "text/javascript", "module", or data block "application/ld+json" are allowed.';
 const FORBIDDEN_SCRIPT_SRC_TOKENS = new Set([
   "'unsafe-inline'",
   "'unsafe-eval'",
   "'unsafe-hashes'",
+  "'strict-dynamic'",
+]);
+const FORBIDDEN_NONCE_TOKEN_RE = /^'nonce-.*'$/i;
+const FOREIGN_CONTENT_ELEMENTS = new Set(["svg", "math"]);
+const FOREIGN_INTEGRATION_POINTS = new Set([
+  "foreignobject",
+  "desc",
+  "title",
+  "mtext",
+  "mi",
+  "mo",
+  "mn",
+  "ms",
+  "annotation-xml",
 ]);
 const RAW_TEXT_AND_RCDATA_ELEMENTS = new Set([
   "style",
@@ -29,7 +45,7 @@ const RAW_TEXT_AND_RCDATA_ELEMENTS = new Set([
   "noembed",
   "noframes",
 ]);
-const SHA256_TOKEN_PREFIX_RE = /^'sha256-.*'$/i;
+const CSP_HASH_TOKEN_RE = /^'sha(?:256|384|512)-.*'$/i;
 const SCRIPT_SRC_DIRECTIVE_NAME = "script-src";
 const SCRIPT_SRC_ELEM_DIRECTIVE_NAME = "script-src-elem";
 const SCRIPT_SRC_ATTR_DIRECTIVE_NAME = "script-src-attr";
@@ -47,6 +63,20 @@ function isAsciiAlpha(ch: string | undefined): boolean {
 
 function isTagBoundary(ch: string | undefined): boolean {
   return ch === undefined || ch === ">" || ch === "/" || /\s/.test(ch);
+}
+
+function skipWhitespace(html: string, start: number): number {
+  let i = start;
+  const len = html.length;
+  while (i < len && /\s/.test(html[i])) i++;
+  return i;
+}
+
+function readTagName(html: string, start: number): { tagName: string; endIndex: number } {
+  const len = html.length;
+  let endIndex = start + 1;
+  while (endIndex < len && !isTagBoundary(html[endIndex])) endIndex++;
+  return { tagName: asciiLower(html.slice(start, endIndex)), endIndex };
 }
 
 /**
@@ -69,6 +99,34 @@ function skipHtmlComment(html: string, lt: number): number {
     pos = dashPos + 1;
   }
   return len;
+}
+
+function readAttributeValue(
+  html: string,
+  start: number,
+  name: string,
+  tagName: string,
+  filePath: string,
+): { value: string; endIndex: number } {
+  const len = html.length;
+  let i = skipWhitespace(html, start);
+
+  if (html[i] === '"' || html[i] === "'") {
+    const quote = html[i];
+    i++;
+    const valueStart = i;
+    while (i < len && html[i] !== quote) i++;
+    if (i >= len) {
+      throw new Error(
+        `CSP check failed: unterminated quoted attribute "${name}" in <${tagName}> in ${filePath}`,
+      );
+    }
+    return { value: html.slice(valueStart, i), endIndex: i + 1 };
+  }
+
+  const valueStart = i;
+  while (i < len && !/[\s>]/.test(html[i])) i++;
+  return { value: html.slice(valueStart, i), endIndex: i };
 }
 
 /**
@@ -94,7 +152,7 @@ function parseTagAttributes(
   const len = html.length;
 
   while (i < len) {
-    while (i < len && /\s/.test(html[i])) i++;
+    i = skipWhitespace(html, i);
     if (i >= len) break;
 
     if (html[i] === ">") {
@@ -112,28 +170,12 @@ function parseTagAttributes(
     }
     const name = asciiLower(html.slice(nameStart, i));
 
-    while (i < len && /\s/.test(html[i])) i++;
+    i = skipWhitespace(html, i);
     let value: string | null = null;
     if (html[i] === "=") {
-      i++;
-      while (i < len && /\s/.test(html[i])) i++;
-      if (html[i] === '"' || html[i] === "'") {
-        const quote = html[i];
-        i++;
-        const valueStart = i;
-        while (i < len && html[i] !== quote) i++;
-        if (i >= len) {
-          throw new Error(
-            `CSP check failed: unterminated quoted attribute "${name}" in <${tagName}> in ${filePath}`,
-          );
-        }
-        value = html.slice(valueStart, i);
-        i++;
-      } else {
-        const valueStart = i;
-        while (i < len && !/[\s>]/.test(html[i])) i++;
-        value = html.slice(valueStart, i);
-      }
+      const parsed = readAttributeValue(html, i + 1, name, tagName, filePath);
+      value = parsed.value;
+      i = parsed.endIndex;
     }
 
     if (attributes.has(name)) {
@@ -193,6 +235,48 @@ function findClosingTag(
   return { body: html.slice(start), endIndex: len };
 }
 
+function isExecutableInlineScript(
+  attributes: ReadonlyMap<string, string | null>,
+  filePath: string,
+): boolean {
+  if (attributes.has("src")) return false;
+  if (!attributes.has("type")) return true;
+
+  const rawType = attributes.get("type");
+  if (rawType === null || rawType === undefined) {
+    throw new Error(
+      `CSP check failed: <script> without src in ${filePath} has valueless type attribute. ${ALLOWED_SCRIPT_TYPES_DESC}`,
+    );
+  }
+
+  const normalizedType = asciiLower(rawType.trim());
+  if (ALLOWED_DATA_BLOCK_TYPES.has(normalizedType)) return false;
+
+  if (!ALLOWED_EXECUTABLE_TYPES.has(normalizedType)) {
+    throw new Error(
+      `CSP check failed: <script> without src in ${filePath} has unsupported type="${rawType}". ${ALLOWED_SCRIPT_TYPES_DESC}`,
+    );
+  }
+  return true;
+}
+
+function popForeignElement(foreignStack: string[], tagName: string): void {
+  const isIntegrationPoint = FOREIGN_INTEGRATION_POINTS.has(tagName);
+  for (let idx = foreignStack.length - 1; idx >= 0; idx--) {
+    const entry = foreignStack[idx];
+    if (entry === tagName) {
+      foreignStack.length = idx;
+      return;
+    }
+    if (!isIntegrationPoint && FOREIGN_INTEGRATION_POINTS.has(entry)) {
+      return;
+    }
+    if (isIntegrationPoint && FOREIGN_CONTENT_ELEMENTS.has(entry)) {
+      return;
+    }
+  }
+}
+
 /**
  * Extracts inline executable `<script>` bodies from an HTML document.
  *
@@ -201,7 +285,8 @@ function findClosingTag(
  * - Opening tag attributes are skipped respecting single- and double-quoted values so `<!--`
  *   or `<script>` inside attribute values cannot be misinterpreted.
  * - Raw-text/RCDATA elements (`style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`,
- *   `noframes`) are skipped through their matching closing tag.
+ *   `noframes`) are skipped through their matching closing tag only outside HTML5 foreign content
+ *   (`<svg>` / `<math>`), where `<title>` and `<style>` are parsed as markup rather than raw text.
  * - `<template>` and `<noscript>` contents continue to be scanned (fail-closed).
  * - `<script>` elements with a `src` attribute are external and ignored.
  * - `<script>` elements with duplicate `type` attributes throw (fail-closed).
@@ -214,6 +299,7 @@ function findClosingTag(
  */
 export function extractInlineScripts(html: string, filePath = "<html input>"): string[] {
   const scripts: string[] = [];
+  const foreignStack: string[] = [];
   let i = 0;
   const len = html.length;
 
@@ -226,70 +312,64 @@ export function extractInlineScripts(html: string, filePath = "<html input>"): s
       continue;
     }
 
-    if (isAsciiAlpha(html[lt + 1])) {
-      let nameEnd = lt + 2;
-      while (nameEnd < len && !isTagBoundary(html[nameEnd])) nameEnd++;
-      const tagName = asciiLower(html.slice(lt + 1, nameEnd));
-      const {
-        attributes,
-        duplicateAttributes,
-        endIndex: afterOpenTag,
-        selfClosing,
-      } = parseTagAttributes(html, nameEnd, filePath, tagName);
+    if (html[lt + 1] === "/" && isAsciiAlpha(html[lt + 2])) {
+      const { tagName, endIndex } = readTagName(html, lt + 2);
+      if (FOREIGN_CONTENT_ELEMENTS.has(tagName) || FOREIGN_INTEGRATION_POINTS.has(tagName)) {
+        popForeignElement(foreignStack, tagName);
+      }
+      const closeGt = html.indexOf(">", endIndex);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
 
-      if (tagName === "script") {
-        if (duplicateAttributes.has("type")) {
-          throw new Error(
-            `CSP check failed: <script> in ${filePath} has duplicate type attributes.`,
-          );
-        }
+    if (!isAsciiAlpha(html[lt + 1])) {
+      i = lt + 1;
+      continue;
+    }
 
-        const { body, endIndex } = findClosingTag(html, afterOpenTag, "script", filePath, true);
-        i = endIndex;
+    const { tagName, endIndex: nameEnd } = readTagName(html, lt + 1);
+    const {
+      attributes,
+      duplicateAttributes,
+      endIndex: afterOpenTag,
+      selfClosing,
+    } = parseTagAttributes(html, nameEnd, filePath, tagName);
 
-        if (attributes.has("src")) {
-          continue;
-        }
-
-        if (attributes.has("type")) {
-          const rawType = attributes.get("type");
-          if (rawType === null || rawType === undefined) {
-            throw new Error(
-              `CSP check failed: <script> without src in ${filePath} has valueless type attribute. ` +
-                `Only omitted type, "text/javascript", "module", or data block "application/ld+json" are allowed.`,
-            );
-          }
-          const normalizedType = asciiLower(rawType.trim());
-          if (ALLOWED_DATA_BLOCK_TYPES.has(normalizedType)) {
-            continue;
-          }
-          if (!ALLOWED_EXECUTABLE_TYPES.has(normalizedType)) {
-            throw new Error(
-              `CSP check failed: <script> without src in ${filePath} has unsupported type="${rawType}". ` +
-                `Only omitted type, "text/javascript", "module", or data block "application/ld+json" are allowed.`,
-            );
-          }
-        }
-
+    if (tagName === "script") {
+      if (duplicateAttributes.has("type")) {
+        throw new Error(
+          `CSP check failed: <script> in ${filePath} has duplicate type attributes.`,
+        );
+      }
+      const { body, endIndex } = findClosingTag(html, afterOpenTag, "script", filePath, true);
+      i = endIndex;
+      if (isExecutableInlineScript(attributes, filePath)) {
         scripts.push(body);
-        continue;
       }
+      continue;
+    }
 
-      if (RAW_TEXT_AND_RCDATA_ELEMENTS.has(tagName)) {
-        if (selfClosing) {
-          i = afterOpenTag;
-          continue;
-        }
-        const { endIndex } = findClosingTag(html, afterOpenTag, tagName, filePath, false);
-        i = endIndex;
-        continue;
+    const inForeignContent =
+      foreignStack.length > 0 && FOREIGN_CONTENT_ELEMENTS.has(foreignStack[foreignStack.length - 1]);
+
+    if (
+      FOREIGN_CONTENT_ELEMENTS.has(tagName) ||
+      (inForeignContent && FOREIGN_INTEGRATION_POINTS.has(tagName))
+    ) {
+      if (!selfClosing) {
+        foreignStack.push(tagName);
       }
-
       i = afterOpenTag;
       continue;
     }
 
-    i = lt + 1;
+    if (!inForeignContent && RAW_TEXT_AND_RCDATA_ELEMENTS.has(tagName) && !selfClosing) {
+      const { endIndex } = findClosingTag(html, afterOpenTag, tagName, filePath, false);
+      i = endIndex;
+      continue;
+    }
+
+    i = afterOpenTag;
   }
 
   return scripts;
@@ -335,19 +415,25 @@ export function readHtmlFiles(outDir: string): HtmlFileEntry[] {
   return entries;
 }
 
-interface ParsedCspScriptSrc {
+interface GlobalCspHeaderMatch {
   eol: string;
   lines: string[];
   headerLineIndex: number;
   headerIndent: string;
   headerName: string;
+  headerValue: string;
+}
+
+interface ScriptSrcDirectiveMatch {
   directives: string[];
   scriptSrcIndex: number;
   scriptSrcName: string;
   tokens: string[];
 }
 
-function parseGlobalCspScriptSrc(headersContent: string): ParsedCspScriptSrc {
+type ParsedCspScriptSrc = Omit<GlobalCspHeaderMatch, "headerValue"> & ScriptSrcDirectiveMatch;
+
+function findGlobalCspHeader(headersContent: string): GlobalCspHeaderMatch {
   const eol = headersContent.includes("\r\n") ? "\r\n" : "\n";
   const lines = headersContent.split(/\r?\n/);
 
@@ -378,21 +464,25 @@ function parseGlobalCspScriptSrc(headersContent: string): ParsedCspScriptSrc {
     const colonIndex = line.indexOf(":");
     if (colonIndex === -1) continue;
     const rawName = line.slice(0, colonIndex);
-    if (asciiLower(rawName.trim()) === CSP_HEADER_NAME) {
-      if (headerLineIndex !== -1) {
-        throw new Error("CSP check failed: multiple Content-Security-Policy headers found under /* in public/_headers");
-      }
-      headerLineIndex = i;
-      headerIndent = rawName.slice(0, rawName.search(/\S/));
-      headerName = rawName.trim();
-      headerValue = line.slice(colonIndex + 1).trim();
+    if (asciiLower(rawName.trim()) !== CSP_HEADER_NAME) continue;
+
+    if (headerLineIndex !== -1) {
+      throw new Error("CSP check failed: multiple Content-Security-Policy headers found under /* in public/_headers");
     }
+    headerLineIndex = i;
+    headerIndent = rawName.slice(0, rawName.search(/\S/));
+    headerName = rawName.trim();
+    headerValue = line.slice(colonIndex + 1).trim();
   }
 
   if (headerLineIndex === -1) {
     throw new Error("CSP check failed: no Content-Security-Policy header found under /* in public/_headers");
   }
 
+  return { eol, lines, headerLineIndex, headerIndent, headerName, headerValue };
+}
+
+function findScriptSrcDirective(headerValue: string): ScriptSrcDirectiveMatch {
   const directives = headerValue.split(";").map((d) => d.trim()).filter((d) => d.length > 0);
   let scriptSrcIndex = -1;
   let scriptSrcName = "";
@@ -412,37 +502,32 @@ function parseGlobalCspScriptSrc(headersContent: string): ParsedCspScriptSrc {
       assertNoForbiddenTokens(parts.slice(1), parts[0]);
       continue;
     }
-    if (directiveName === SCRIPT_SRC_DIRECTIVE_NAME) {
-      if (scriptSrcIndex !== -1) {
-        throw new Error("CSP check failed: multiple script-src directives found in public/_headers");
-      }
-      scriptSrcIndex = i;
-      scriptSrcName = parts[0];
-      tokens = parts.slice(1);
+    if (directiveName !== SCRIPT_SRC_DIRECTIVE_NAME) continue;
+
+    if (scriptSrcIndex !== -1) {
+      throw new Error("CSP check failed: multiple script-src directives found in public/_headers");
     }
+    scriptSrcIndex = i;
+    scriptSrcName = parts[0];
+    tokens = parts.slice(1);
   }
 
   if (scriptSrcIndex === -1) {
     throw new Error("CSP check failed: no script-src directive found in /* Content-Security-Policy header");
   }
 
-  return {
-    eol,
-    lines,
-    headerLineIndex,
-    headerIndent,
-    headerName,
-    directives,
-    scriptSrcIndex,
-    scriptSrcName,
-    tokens,
-  };
+  return { directives, scriptSrcIndex, scriptSrcName, tokens };
+}
+
+function parseGlobalCspScriptSrc(headersContent: string): ParsedCspScriptSrc {
+  const { headerValue, ...header } = findGlobalCspHeader(headersContent);
+  return { ...header, ...findScriptSrcDirective(headerValue) };
 }
 
 function assertNoForbiddenTokens(tokens: readonly string[], directiveName = "script-src"): void {
   for (const token of tokens) {
     const lower = asciiLower(token);
-    if (FORBIDDEN_SCRIPT_SRC_TOKENS.has(lower)) {
+    if (FORBIDDEN_SCRIPT_SRC_TOKENS.has(lower) || FORBIDDEN_NONCE_TOKEN_RE.test(lower)) {
       throw new Error(
         `CSP check failed: ${directiveName} contains forbidden token ${token}. Remove it from public/_headers.`,
       );
@@ -504,7 +589,7 @@ export function verifyCspHashes(
 
   const actualHashSet = new Set<string>();
   for (const token of parsed.tokens) {
-    if (SHA256_TOKEN_PREFIX_RE.test(token)) {
+    if (CSP_HASH_TOKEN_RE.test(token)) {
       actualHashSet.add(token);
     }
   }
@@ -548,7 +633,7 @@ export function updateHeadersCspHashes(
   let inserted = false;
 
   for (const token of parsed.tokens) {
-    if (SHA256_TOKEN_PREFIX_RE.test(token)) {
+    if (CSP_HASH_TOKEN_RE.test(token)) {
       if (!inserted) {
         nextTokens.push(...uniqueHashes);
         inserted = true;

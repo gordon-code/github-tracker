@@ -326,4 +326,13 @@ describe("OnboardingWizard", () => {
       })
     );
   });
+
+  it("sets document.title on mount", async () => {
+    vi.mocked(apiModule.fetchOrgs).mockResolvedValue(mockOrgs);
+    render(() => <OnboardingWizard />);
+
+    await waitFor(() => {
+      expect(document.title).toBe("Setup — GitHub Tracker");
+    });
+  });
 });

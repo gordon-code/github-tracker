@@ -1739,11 +1739,12 @@ export default Sentry.withSentry(
 
       // Forward non-API requests to static assets
       const assetResponse = await env.ASSETS.fetch(request);
-      if (
+      const isStaleChunk =
         url.pathname.startsWith("/_app/") &&
-        assetResponse.status === 200 &&
-        (assetResponse.headers.get("content-type") ?? "").startsWith("text/html")
-      ) {
+        (assetResponse.status === 404 ||
+          (assetResponse.status === 200 &&
+            (assetResponse.headers.get("content-type") ?? "").startsWith("text/html")));
+      if (isStaleChunk) {
         log("warn", "stale_asset_404", { pathname: url.pathname }, request);
         return new Response(request.method === "HEAD" ? null : "Not Found", {
           status: 404,
@@ -1753,6 +1754,12 @@ export default Sentry.withSentry(
             "Content-Type": "text/plain; charset=utf-8",
           },
         });
+      }
+      if (
+        assetResponse.status === 404 &&
+        (request.method === "GET" || request.method === "HEAD")
+      ) {
+        return env.ASSETS.fetch(new Request(new URL("/", url), request));
       }
       return assetResponse;
     },

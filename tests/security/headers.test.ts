@@ -155,7 +155,7 @@ describe("public/_headers CSP validation", () => {
     expect(versionHeaders?.get("Cache-Control")).toBe("no-store");
   });
 
-  it.each(["/robots.txt", "/sitemap.xml", "/manifest.webmanifest"])(
+  it.each(["/robots.txt", "/sitemap.xml", "/manifest.webmanifest", "/assets/*", "/favicon.ico"])(
     "serves %s with short non-immutable cache (max-age=3600)",
     (path) => {
       const cacheControl = headersMap.get(path)?.get("Cache-Control");

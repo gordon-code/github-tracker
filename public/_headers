@@ -21,3 +21,9 @@
 
 /manifest.webmanifest
   Cache-Control: public, max-age=3600
+
+/assets/*
+  Cache-Control: public, max-age=3600
+
+/favicon.ico
+  Cache-Control: public, max-age=3600

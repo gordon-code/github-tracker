@@ -13,8 +13,8 @@ workers_dev = false
 # The `public/` value is needed for wrangler dev and vitest-pool-workers (which parse wrangler.toml directly).
 directory = "public"
 binding = "ASSETS"
-not_found_handling = "single-page-application"
-run_worker_first = ["/", "/landing", "/landing.html"]
+not_found_handling = "none"
+run_worker_first = ["/", "/landing", "/landing.html", "/api/*"]
 
 # DEPLOY: Change the pattern below to your custom domain.
 [[routes]]

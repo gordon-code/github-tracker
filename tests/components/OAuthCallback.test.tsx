@@ -2,6 +2,16 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor } from "@solidjs/testing-library";
 import { MemoryRouter, Route } from "@solidjs/router";
 
+const mockNavigate = vi.fn();
+
+vi.mock("@solidjs/router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@solidjs/router")>();
+  return {
+    ...actual,
+    useNavigate: () => mockNavigate,
+  };
+});
+
 // Mock auth store before importing the component
 vi.mock("../../src/app/stores/auth", () => ({
   completeOAuthLogin: vi.fn(),
@@ -58,7 +68,7 @@ describe("OAuthCallback", () => {
     sessionStorage.setItem(OAUTH_STATE_KEY, "teststate");
   }
 
-  it("shows loading state while exchanging code", async () => {
+  it("shows loading state while exchanging code and sets document.title", async () => {
     setupValidState();
     setWindowSearch({ code: "fakecode", state: "teststate" });
 
@@ -66,6 +76,9 @@ describe("OAuthCallback", () => {
 
     renderCallback();
     screen.getByText(/Completing sign in/i);
+    await waitFor(() => {
+      expect(document.title).toBe("Signing in — GitHub Tracker");
+    });
   });
 
   it("calls Worker OAuth endpoint with code on success", async () => {
@@ -305,8 +318,9 @@ describe("OAuthCallback", () => {
     renderCallback();
 
     await waitFor(() => {
-      expect(authStore.completeOAuthLogin).toHaveBeenCalled();
+      expect(mockNavigate).toHaveBeenCalledWith("/settings", { replace: true });
     });
+    expect(authStore.completeOAuthLogin).toHaveBeenCalled();
     expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBeNull();
   });
 
@@ -383,8 +397,9 @@ describe("OAuthCallback", () => {
     renderCallback();
 
     await waitFor(() => {
-      expect(authStore.completeOAuthLogin).toHaveBeenCalled();
+      expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true });
     });
+    expect(authStore.completeOAuthLogin).toHaveBeenCalled();
     expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBeNull();
   });
 
@@ -394,8 +409,9 @@ describe("OAuthCallback", () => {
     renderCallback();
 
     await waitFor(() => {
-      expect(authStore.completeOAuthLogin).toHaveBeenCalled();
+      expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true });
     });
+    expect(authStore.completeOAuthLogin).toHaveBeenCalled();
     // Key consumed regardless
     expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBeNull();
   });
@@ -406,8 +422,9 @@ describe("OAuthCallback", () => {
     renderCallback();
 
     await waitFor(() => {
-      expect(authStore.completeOAuthLogin).toHaveBeenCalled();
+      expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true });
     });
+    expect(authStore.completeOAuthLogin).toHaveBeenCalled();
     expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBeNull();
   });
 

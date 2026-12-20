@@ -189,4 +189,83 @@ describe("Worker static asset handling for /_app/*", () => {
     expect(resp.headers.get("ETag")).toBe('"abc123"');
     expect(findLog(collectLogs(consoleSpy), "stale_asset_404")).toBeUndefined();
   });
+
+  it("returns 404 with no-store, SECURITY_HEADERS, and logs stale_asset_404 on GET /_app/* when ASSETS returns 404", async () => {
+    const env = makeEnv({
+      ASSETS: {
+        fetch: async () => new Response("Not Found", { status: 404 }),
+      },
+    });
+    const req = new Request("https://gh.gordoncode.dev/_app/missing-abc123.js", {
+      method: "GET",
+    });
+
+    const resp = await worker.fetch(req, env);
+
+    expect(resp.status).toBe(404);
+    expect(await resp.text()).toBe("Not Found");
+    expect(resp.headers.get("Cache-Control")).toBe("no-store");
+    expect(resp.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(resp.headers.get(key)).toBe(value);
+    }
+    expect(findLog(collectLogs(consoleSpy), "stale_asset_404")).toBeDefined();
+  });
+
+  it("returns 404 with empty body on HEAD /_app/* when ASSETS returns 404", async () => {
+    const env = makeEnv({
+      ASSETS: {
+        fetch: async () => new Response(null, { status: 404 }),
+      },
+    });
+    const req = new Request("https://gh.gordoncode.dev/_app/missing-abc123.js", {
+      method: "HEAD",
+    });
+
+    const resp = await worker.fetch(req, env);
+
+    expect(resp.status).toBe(404);
+    expect(resp.body).toBeNull();
+    expect(resp.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("falls back to ASSETS / (index.html) on GET/HEAD 404 for SPA routes like /dashboard", async () => {
+    const spaHtml = "<!doctype html><html><body><div id='root'></div></body></html>";
+    const fetchSpy = vi.fn(async (req: Request) => {
+      if (new URL(req.url).pathname === "/") {
+        return new Response(spaHtml, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+    const env = makeEnv({ ASSETS: { fetch: fetchSpy } });
+
+    const req = new Request("https://gh.gordoncode.dev/dashboard?tab=prs", {
+      method: "GET",
+      headers: { "X-Trace": "1" },
+    });
+    const resp = await worker.fetch(req, env);
+
+    expect(resp.status).toBe(200);
+    expect(await resp.text()).toBe(spaHtml);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const fallbackReq = fetchSpy.mock.calls[1][0];
+    expect(new URL(fallbackReq.url).pathname).toBe("/");
+    expect(fallbackReq.method).toBe("GET");
+    expect(fallbackReq.headers.get("X-Trace")).toBe("1");
+    expect(findLog(collectLogs(consoleSpy), "stale_asset_404")).toBeUndefined();
+  });
+
+  it("does not fall back to index.html for POST 404 on non-API routes", async () => {
+    const fetchSpy = vi.fn(async () => new Response("Not Found", { status: 404 }));
+    const env = makeEnv({ ASSETS: { fetch: fetchSpy } });
+
+    const req = new Request("https://gh.gordoncode.dev/dashboard", { method: "POST" });
+    const resp = await worker.fetch(req, env);
+
+    expect(resp.status).toBe(404);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
 });
