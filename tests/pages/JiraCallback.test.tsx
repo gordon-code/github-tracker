@@ -452,5 +452,6 @@ describe("JiraCallback", () => {
     await waitFor(() => {
       expect(screen.getByText(/Return to Settings/i)).toBeTruthy();
     });
+    expect(document.title).toBe("Connecting Jira — GitHub Tracker");
   });
 });

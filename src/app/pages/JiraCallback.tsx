@@ -75,6 +75,7 @@ export default function JiraCallback() {
   }
 
   onMount(async () => {
+    document.title = "Connecting Jira — GitHub Tracker";
     const params = new URLSearchParams(window.location.search);
     const code = params.get("code");
     const stateFromUrl = params.get("state");

@@ -115,6 +115,12 @@ describe("public/_headers CSP validation", () => {
     expect(connectSrc).toContain("'self'");
   });
 
+  it("manifest-src includes 'self'", () => {
+    expect(csp).not.toBeNull();
+    const manifestSrc = csp!.get("manifest-src") ?? "";
+    expect(manifestSrc).toContain("'self'");
+  });
+
   it("default-src is 'none' (deny-by-default)", () => {
     expect(csp).not.toBeNull();
     const defaultSrc = csp!.get("default-src") ?? "";
@@ -148,4 +154,13 @@ describe("public/_headers CSP validation", () => {
     const versionHeaders = headersMap.get("/version.json");
     expect(versionHeaders?.get("Cache-Control")).toBe("no-store");
   });
+
+  it.each(["/robots.txt", "/sitemap.xml", "/manifest.webmanifest", "/assets/*", "/favicon.ico"])(
+    "serves %s with short non-immutable cache (max-age=3600)",
+    (path) => {
+      const cacheControl = headersMap.get(path)?.get("Cache-Control");
+      expect(cacheControl).toBe("public, max-age=3600");
+      expect(cacheControl).not.toContain("immutable");
+    },
+  );
 });

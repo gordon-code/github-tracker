@@ -1027,6 +1027,7 @@ export default function DashboardPage() {
   });
 
   onMount(() => {
+    document.title = "Dashboard — GitHub Tracker";
     void loadEmojiMap();
 
     if (
@@ -2251,6 +2252,7 @@ export default function DashboardPage() {
               <span aria-hidden="true">&middot;</span>
               <a
                 href="/privacy"
+                rel="external"
                 class="link link-hover"
               >
                 Privacy

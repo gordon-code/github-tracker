@@ -10,13 +10,15 @@ if (!Number.isInteger(count) || count < 1) {
   process.exit(1);
 }
 const servers = [];
-for (let i = 0; i < count; i++) {
-  const server = createServer();
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, resolve);
-  });
-  servers.push(server);
-}
+await Promise.all(
+  Array.from({ length: count }, () => {
+    const server = createServer();
+    servers.push(server);
+    return new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, resolve);
+    });
+  }),
+);
 process.stdout.write(servers.map((s) => s.address().port).join(" "));
 await Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));

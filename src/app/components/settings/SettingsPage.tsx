@@ -173,6 +173,7 @@ export default function SettingsPage() {
 
   const [scrolled, setScrolled] = createSignal(false);
   onMount(() => {
+    document.title = "Settings — GitHub Tracker";
     const onScroll = () => {
       if (document.documentElement.dataset.scrollLock) return;
       const y = window.scrollY;
@@ -2576,6 +2577,7 @@ export default function SettingsPage() {
             <span aria-hidden="true">·</span>
             <a
               href="/privacy"
+              rel="external"
               class="link link-hover"
             >
               Privacy

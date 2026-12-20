@@ -67,4 +67,7 @@ afterEach(() => {
   } catch {
     // sessionStorage unavailable in this environment
   }
+  if (typeof document !== "undefined") {
+    document.title = "";
+  }
 });

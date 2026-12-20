@@ -6,6 +6,7 @@
 import * as z from "zod/mini";
 import { VALID_TRACKED_LOGIN } from "./validation.js";
 
+// Mirrored in index.html inline script — update both
 export const THEME_OPTIONS = ["auto", "corporate", "cupcake", "light", "nord", "dim", "dracula", "dark", "forest"] as const;
 export type ThemeId = (typeof THEME_OPTIONS)[number];
 

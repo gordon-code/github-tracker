@@ -53,9 +53,10 @@ priority = 0
 id = "csp-hash"
 name = "CSP hash verification"
 language = "system"
-entry = "bash scripts/verify-csp-hash.sh"
+entry = "pnpm build"
 pass_filenames = false
-always_run = true
+files = "(index\\.html|landing\\.html|privacy\\.html|public/_headers|vite\\.config\\.ts|vite-plugins/.*)$"
+stages = ["pre-commit"]
 priority = 0
 
 [[repos.hooks]]

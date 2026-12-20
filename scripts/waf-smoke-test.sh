@@ -55,6 +55,9 @@ export -f run_spec
 TESTS=(
   # Rule 1: Path Allowlist — allowed paths
   "200|GET /|${BASE}/"
+  "200|GET /app|${BASE}/app"
+  "200,301|GET /landing|${BASE}/landing"
+  "200,301|GET /landing.html|${BASE}/landing.html"
   "200|GET /login|${BASE}/login"
   "200|GET /oauth/callback|${BASE}/oauth/callback"
   "200|GET /onboarding|${BASE}/onboarding"
@@ -96,7 +99,11 @@ TESTS=(
   "200|GET /version.json|${BASE}/version.json"
   "200|GET /robots.txt|${BASE}/robots.txt"
   "200|GET /sitemap.xml|${BASE}/sitemap.xml"
+  "200|GET /manifest.webmanifest|${BASE}/manifest.webmanifest"
   "200|GET /favicon.ico|${BASE}/favicon.ico"
+  "403|POST /robots.txt|-X|POST|${BASE}/robots.txt"
+  "403|GET /robots.txt/../api/health (--path-as-is)|--path-as-is|${BASE}/robots.txt/../api/health"
+  "307|GET //robots.txt (--path-as-is, normalized redirect)|--path-as-is|${BASE}//robots.txt"
   "403|GET /random/garbage/path|${BASE}/random/garbage/path"
   # Rule 2: Scanner User-Agents — normal UAs
   "200|Normal browser UA|-H|User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36|${BASE}/"

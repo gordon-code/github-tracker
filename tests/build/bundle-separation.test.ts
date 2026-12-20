@@ -94,7 +94,6 @@ describe("bundle module separation & anti-bloat guardrails", () => {
       "src/app/pages/LoginPage.tsx",
       "src/app/pages/JiraCallback.tsx",
       "src/app/pages/OAuthCallback.tsx",
-      "src/app/pages/PrivacyPage.tsx",
       "src/app/lib/sentry.ts",
       "src/app/lib/sentry-facade.ts",
       "src/app/lib/use-credential-import.ts",
@@ -222,5 +221,18 @@ describe("bundle module separation & anti-bloat guardrails", () => {
     const bundleReportScript = readFile("scripts/bundle-report.sh");
     expect(bundleReportScript).toContain("Bundle Budget & Separation Verification");
     expect(bundleReportScript).toContain("process.exit(1)");
+  });
+
+  it("keeps src/app/landing/landing.ts isolated to CSS imports only", () => {
+    const source = readFile("src/app/landing/landing.ts");
+    const nonCssStaticImports = extractStaticValueImports(source).filter(
+      (spec) => !spec.endsWith(".css"),
+    );
+    const stripped = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    const dynamicImports = [...stripped.matchAll(/\bimport\s*\(/g)];
+    expect(nonCssStaticImports).toEqual([]);
+    expect(dynamicImports).toEqual([]);
   });
 });

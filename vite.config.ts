@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { visualizer } from "rollup-plugin-visualizer";
 import { buildMeta } from "./vite-plugins/build-meta.ts";
+import { cspHashes } from "./vite-plugins/csp-hashes.ts";
 
 export default defineConfig({
   plugins: [
@@ -11,6 +12,7 @@ export default defineConfig({
     solid(),
     tailwindcss(),
     cloudflare(),
+    cspHashes(),
     ...(process.env.BUNDLE_REPORT === "1"
       ? [
           {
@@ -30,6 +32,13 @@ export default defineConfig({
     client: {
       build: {
         assetsDir: "_app",
+        rolldownOptions: {
+          input: {
+            index: "index.html",
+            landing: "landing.html",
+            privacy: "privacy.html",
+          },
+        },
       },
     },
   },

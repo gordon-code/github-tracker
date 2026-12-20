@@ -10,10 +10,31 @@ export function generateOAuthState(): string {
     .replace(/=/g, "");
 }
 
+const RETURN_TO_BASE = "https://return-to.invalid";
+
 export function sanitizeReturnTo(returnTo: string | null): string {
-  return returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//")
-    ? returnTo
-    : "/";
+  if (
+    !returnTo ||
+    !returnTo.startsWith("/") ||
+    returnTo.startsWith("//") ||
+    returnTo.startsWith("/\\")
+  ) {
+    return "/app";
+  }
+  try {
+    const parsed = new URL(returnTo, RETURN_TO_BASE);
+    if (
+      parsed.origin !== RETURN_TO_BASE ||
+      parsed.pathname === "/" ||
+      !parsed.pathname.startsWith("/") ||
+      parsed.pathname.startsWith("//")
+    ) {
+      return "/app";
+    }
+    return parsed.pathname + parsed.search + parsed.hash;
+  } catch {
+    return "/app";
+  }
 }
 
 export function buildAuthorizeUrl(options?: { returnTo?: string }): string {

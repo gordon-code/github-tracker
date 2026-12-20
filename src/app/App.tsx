@@ -11,7 +11,6 @@ import UpdateBanner from "./components/shared/UpdateBanner";
 import UpdateNavigator from "./components/shared/UpdateNavigator";
 import OAuthCallback from "./pages/OAuthCallback";
 import JiraCallback from "./pages/JiraCallback";
-import PrivacyPage from "./pages/PrivacyPage";
 
 let authInitStarted = false;
 let authInitGen = 0;
@@ -266,14 +265,14 @@ export default function App() {
       }>
         <Router root={(props) => <><UpdateNavigator />{props.children}</>}>
           <Route path="/" component={RootRedirect} />
+          <Route path="/app" component={RootRedirect} />
           <Route path="/login" component={LoginPage} />
           <Route path="/oauth/callback" component={OAuthCallback} />
           <Route path="/jira/callback" component={JiraCallback} />
           <Route path="/onboarding" component={() => <AuthGuard><OnboardingWizard /></AuthGuard>} />
           <Route path="/dashboard" component={() => <AuthGuard><DashboardPage /></AuthGuard>} />
           <Route path="/settings" component={() => <AuthGuard><SettingsPage /></AuthGuard>} />
-          <Route path="/privacy" component={PrivacyPage} />
-          <Route path="/*" component={() => <Navigate href="/" />} />
+          <Route path="/*" component={() => <Navigate href="/app" />} />
         </Router>
       </Suspense>
     </ErrorBoundary>

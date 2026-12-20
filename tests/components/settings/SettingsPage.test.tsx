@@ -2574,3 +2574,14 @@ describe("SettingsPage — Data: About", () => {
     });
   });
 });
+
+describe("SettingsPage — footer", () => {
+  it("renders the Privacy link with rel='external' so navigation hits the static page", () => {
+    renderSettings();
+
+    const privacyLink = screen.getByRole("link", { name: "Privacy" });
+    expect(privacyLink.getAttribute("href")).toBe("/privacy");
+    expect(privacyLink.getAttribute("rel")).toBe("external");
+    expect(document.title).toBe("Settings — GitHub Tracker");
+  });
+});

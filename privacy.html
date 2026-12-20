@@ -1,19 +1,55 @@
-export default function PrivacyPage() {
-  return (
-    <div class="bg-base-200 min-h-screen">
-      <div class="mx-auto max-w-2xl px-4 py-12">
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy — GitHub Tracker</title>
+    <link rel="canonical" href="https://gh.gordoncode.dev/privacy" />
+    <meta name="description" content="How GitHub Tracker stores data in your browser and protects your privacy." />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#2a303c" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+    <link rel="icon" type="image/png" href="/assets/logo-192.png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/assets/logo-192.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/src/app/landing/static-pages.css" />
+  </head>
+  <body class="bg-base-200 text-base-content min-h-screen flex flex-col">
+    <a href="#main-content" class="skip-link">Skip to content</a>
+
+    <header class="border-b border-base-300 bg-base-100/95 backdrop-blur sticky top-0 z-30">
+      <div class="mx-auto max-w-6xl px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <a href="/" class="flex items-center gap-2 sm:gap-2.5 font-semibold text-base-content hover:opacity-80 transition-opacity shrink-0">
+          <img src="/assets/logo.svg" width="28" height="28" alt="" aria-hidden="true" />
+          <span>GitHub Tracker</span>
+        </a>
+
+        <nav aria-label="Primary" class="flex flex-wrap items-center gap-x-3 gap-y-2 sm:gap-4">
+          <a href="/" class="text-xs sm:text-sm text-base-content/70 hover:text-base-content transition-colors whitespace-nowrap">
+            &larr; Back to Home
+          </a>
+          <a href="/app" class="btn btn-neutral btn-sm whitespace-nowrap">
+            Open app
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-content" class="flex-1">
+      <article class="mx-auto max-w-2xl px-4 py-12">
         <a
           href="/dashboard"
-          class="link link-hover text-sm text-base-content/40"
+          class="link link-hover text-sm text-base-content/70"
         >
           &larr; Back to dashboard
         </a>
 
-        <h1 class="mt-6 text-2xl font-bold text-base-content">
+        <h1 class="mt-6 text-2xl sm:text-3xl font-bold text-base-content">
           Privacy Policy
         </h1>
 
-        <div class="mt-6 space-y-4 text-sm text-base-content/70 leading-relaxed">
+        <div class="mt-6 space-y-4 text-sm text-base-content/80 leading-relaxed">
           <p>
             GitHub Tracker stores your data in your browser. We use a
             privacy-hardened error monitoring service to diagnose issues, as
@@ -70,24 +106,22 @@ export default function PrivacyPage() {
             Bot protection
           </h2>
           <p>
-            We use{" "}
+            We use
             <a
               href="https://www.cloudflare.com/products/turnstile/"
               target="_blank"
               rel="noopener noreferrer"
               class="link link-primary"
-            >
-              Cloudflare Turnstile
-            </a>{" "}
+            >Cloudflare Turnstile</a>
             (Cloudflare, Inc.) to distinguish human users from bots during
             token-sealing operations. When Turnstile is invoked, Cloudflare
             collects the following signals client-side: your IP address, TLS
             fingerprint, user-agent header, and browser characteristics.
           </p>
           <p>
-            Our server also forwards your IP address to Cloudflare's{" "}
+            Our server also forwards your IP address to Cloudflare's
             <code>siteverify</code> API via the <code>remoteip</code> field to
-            improve bot-detection accuracy. Your IP is{" "}
+            improve bot-detection accuracy. Your IP is
             <strong>not stored or logged</strong> by our server — it is only
             forwarded to Cloudflare for this single verification request.
           </p>
@@ -95,15 +129,13 @@ export default function PrivacyPage() {
             Turnstile does <strong>not</strong> use tracking cookies, build user
             profiles, or perform cross-site tracking. Cloudflare acts as a data
             processor for service delivery and as a data controller for improving
-            bot detection. See the{" "}
+            bot detection. See the
             <a
               href="https://www.cloudflare.com/turnstile-privacy-policy/"
               target="_blank"
               rel="noopener noreferrer"
               class="link link-primary"
-            >
-              Cloudflare Turnstile Privacy Addendum
-            </a>{" "}
+            >Cloudflare Turnstile Privacy Addendum</a>
             for details.
           </p>
 
@@ -137,15 +169,13 @@ export default function PrivacyPage() {
             Error monitoring
           </h2>
           <p>
-            We use{" "}
+            We use
             <a
               href="https://sentry.io"
               target="_blank"
               rel="noopener noreferrer"
               class="link link-primary"
-            >
-              Sentry
-            </a>{" "}
+            >Sentry</a>
             (Functional Software, Inc.) to capture JavaScript errors so we can
             fix bugs. When an error occurs, the following is sent:
           </p>
@@ -169,15 +199,13 @@ export default function PrivacyPage() {
           </p>
           <p>
             Error data is stored on Sentry's US-based infrastructure and
-            retained per Sentry's{" "}
+            retained per Sentry's
             <a
               href="https://sentry.io/privacy/"
               target="_blank"
               rel="noopener noreferrer"
               class="link link-primary"
-            >
-              privacy policy
-            </a>. Error monitoring is disabled during local development.
+            >privacy policy</a>. Error monitoring is disabled during local development.
           </p>
 
           <h2 class="text-base font-semibold text-base-content pt-2">
@@ -201,18 +229,31 @@ export default function PrivacyPage() {
             Personal Access Token. It reads your issues, pull requests, and workflow
             runs, and only writes to GitHub when you explicitly click and confirm
             Approve or mark a draft pull request as ready for review. All other write
-            operations are blocked client-side. You can revoke access at any time from{" "}
+            operations are blocked client-side. You can revoke access at any time from
             <a
               href="https://github.com/settings/applications"
               target="_blank"
               rel="noopener noreferrer"
               class="link link-primary"
-            >
-              GitHub Settings &rarr; Applications
-            </a>.
+            >GitHub Settings &rarr; Applications</a>.
           </p>
         </div>
+      </article>
+    </main>
+
+    <footer class="border-t border-base-300 bg-base-200 py-8 text-xs text-base-content/70">
+      <div class="mx-auto max-w-6xl px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div class="flex items-center gap-2">
+          <img src="/assets/logo.svg" width="18" height="18" alt="" aria-hidden="true" />
+          <span>GitHub Tracker &middot; MIT License</span>
+        </div>
+        <nav aria-label="Footer" class="flex flex-wrap items-center justify-center gap-4">
+          <a href="/" class="link link-hover">Home</a>
+          <a href="https://github.com/gordon-code/github-tracker/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener noreferrer" class="link link-hover">User Guide</a>
+          <a href="https://github.com/gordon-code/github-tracker/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="link link-hover">Changelog</a>
+          <a href="https://github.com/gordon-code/github-tracker" target="_blank" rel="noopener noreferrer" class="link link-hover">GitHub</a>
+        </nav>
       </div>
-    </div>
-  );
-}
+    </footer>
+  </body>
+</html>

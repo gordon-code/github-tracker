@@ -124,30 +124,48 @@ describe("oauth helpers", () => {
   });
 
   describe("sanitizeReturnTo", () => {
-    it("accepts internal paths", () => {
+    it("accepts internal non-root paths including query strings and hashes", () => {
       expect(sanitizeReturnTo("/settings")).toBe("/settings");
       expect(sanitizeReturnTo("/dashboard")).toBe("/dashboard");
-      expect(sanitizeReturnTo("/")).toBe("/");
+      expect(sanitizeReturnTo("/app")).toBe("/app");
+      expect(sanitizeReturnTo("/dashboard?tab=prs")).toBe("/dashboard?tab=prs");
+      expect(sanitizeReturnTo("/settings#theme")).toBe("/settings#theme");
+      expect(sanitizeReturnTo("/dashboard?tab=prs#top")).toBe("/dashboard?tab=prs#top");
+    });
+
+    it("maps root path variants and parent traversal to /app", () => {
+      expect(sanitizeReturnTo("/")).toBe("/app");
+      expect(sanitizeReturnTo("/?")).toBe("/app");
+      expect(sanitizeReturnTo("/?foo=bar")).toBe("/app");
+      expect(sanitizeReturnTo("/#")).toBe("/app");
+      expect(sanitizeReturnTo("/#section")).toBe("/app");
+      expect(sanitizeReturnTo("/..")).toBe("/app");
     });
 
     it("rejects absolute URLs", () => {
-      expect(sanitizeReturnTo("https://evil.com")).toBe("/");
+      expect(sanitizeReturnTo("https://evil.com")).toBe("/app");
     });
 
-    it("rejects protocol-relative URLs", () => {
-      expect(sanitizeReturnTo("//evil.com")).toBe("/");
+    it("rejects protocol-relative and backslash-prefixed URLs", () => {
+      expect(sanitizeReturnTo("//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/\\evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/.//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/..//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/a/..//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/%2e//evil.com")).toBe("/app");
+      expect(sanitizeReturnTo("/%2e%2e//evil.com")).toBe("/app");
     });
 
     it("rejects javascript: URIs", () => {
-      expect(sanitizeReturnTo("javascript:alert(1)")).toBe("/");
+      expect(sanitizeReturnTo("javascript:alert(1)")).toBe("/app");
     });
 
-    it("returns / for null", () => {
-      expect(sanitizeReturnTo(null)).toBe("/");
+    it("returns /app for null", () => {
+      expect(sanitizeReturnTo(null)).toBe("/app");
     });
 
-    it("returns / for empty string", () => {
-      expect(sanitizeReturnTo("")).toBe("/");
+    it("returns /app for empty string", () => {
+      expect(sanitizeReturnTo("")).toBe("/app");
     });
   });
 

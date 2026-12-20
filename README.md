@@ -6,7 +6,7 @@
 
 A dashboard for tracking GitHub issues, PRs, and Actions workflow runs across many repos and orgs. Built with SolidJS, deployed on Cloudflare Workers.
 
-**Live demo:** https://gh.gordoncode.dev
+**Live demo:** [https://gh.gordoncode.dev/](https://gh.gordoncode.dev/) (landing page) · [Open app](https://gh.gordoncode.dev/app)
 
 <table>
 <tr>
@@ -136,7 +136,8 @@ src/
     lib/            # 15 modules: format, errors, notifications, oauth, pat, url,
                     # flashDetection, grouping, reorderHighlight, collections,
                     # emoji, label-colors, sentry, mcp-relay, github-emoji-map.json
-    pages/          # LoginPage, OAuthCallback, PrivacyPage
+    landing/        # Static landing page redirect module and shared CSS
+    pages/          # LoginPage, OAuthCallback, JiraCallback
     services/
       api.ts        # GitHub API methods — issues, PRs, workflow runs, user validation,
                     # upstream repo discovery, tracked user search
@@ -172,6 +173,10 @@ pnpm run screenshot # Capture dashboard screenshot
 ## Security
 
 OAuth tokens are stored in `localStorage` under an app-specific key — this is standard for single-user personal dashboards and matches the threat model here. CSP headers block script injection via Cloudflare (`script-src 'self'` with a SHA-256 exception for the dark-mode initialization script only). An Octokit hook blocks all non-GET REST requests and all GraphQL mutations except explicit user-confirmed PR approval (`addPullRequestReview` with `event: APPROVE`) and marking draft PRs ready (`markPullRequestReadyForReview`) — the repo scope is required for private repo access, and all other write operations are rejected client-side. OAuth state is generated with `crypto.getRandomValues` and verified on callback. Token validation runs on every page load via `GET /user`, and `401` responses (at boot or runtime) are verified 3 times and checked against GitHub's API status before expiring the token (`expireToken()` preserves config, view preferences, and same-user Jira credentials).
+
+## Install as an app
+
+GitHub Tracker includes a Web App Manifest (`public/manifest.webmanifest`) with `any` and `maskable` icons and `start_url: "/app"`, so supporting browsers let you install it as a standalone app (for example, Chrome's **Install GitHub Tracker** address-bar action or Safari's **Add to Dock** / **Add to Home Screen**). No service worker is registered — the app always talks directly to GitHub and Cloudflare without offline asset interception.
 
 ## Deployment
 

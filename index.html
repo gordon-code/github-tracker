@@ -4,23 +4,47 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>GitHub Tracker</title>
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#2a303c" media="(prefers-color-scheme: dark)" />
     <meta property="og:title" content="GitHub Tracker" />
     <meta property="og:description" content="Dashboard for tracking GitHub issues, PRs, and Actions across repos" />
     <meta property="og:image" content="https://gh.gordoncode.dev/assets/social-preview.png" />
     <meta property="og:image:width" content="1280" />
     <meta property="og:image:height" content="640" />
-    <meta property="og:url" content="https://gh.gordoncode.dev" />
+    <meta property="og:image:alt" content="GitHub Tracker logo and tagline: Issues, PRs, and Actions across all your repos" />
+    <meta property="og:url" content="https://gh.gordoncode.dev/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="GitHub Tracker" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="GitHub Tracker" />
     <meta name="twitter:description" content="Dashboard for tracking GitHub issues, PRs, and Actions across repos" />
     <meta name="twitter:image" content="https://gh.gordoncode.dev/assets/social-preview.png" />
+    <meta name="twitter:image:alt" content="GitHub Tracker logo and tagline: Issues, PRs, and Actions across all your repos" />
     <meta name="description" content="Dashboard for tracking GitHub issues, PRs, and Actions across repos" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
     <link rel="icon" type="image/png" href="/assets/logo-192.png" sizes="192x192" />
     <link rel="apple-touch-icon" href="/assets/logo-192.png" />
-    <script>try{let c=JSON.parse(localStorage.getItem('github-tracker:config')||'{}');if(c.theme==='dark'||(c.theme!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.classList.add('dark')}catch(e){}</script>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <script>
+      (function () {
+        var THEMES = ["auto", "corporate", "cupcake", "light", "nord", "dim", "dracula", "dark", "forest"];
+        var DENSITIES = ["compact", "comfortable"];
+        try {
+          var c = {};
+          try {
+            var raw = JSON.parse(localStorage.getItem("github-tracker:config") || "{}");
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) c = raw;
+          } catch (e) {}
+          var t = THEMES.indexOf(c.theme) >= 0 ? c.theme : "auto";
+          if (t === "auto") t = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dim" : "corporate";
+          var d = DENSITIES.indexOf(c.viewDensity) >= 0 ? c.viewDensity : "comfortable";
+          document.documentElement.setAttribute("data-theme", t);
+          document.documentElement.dataset.density = d;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

@@ -43,7 +43,7 @@ test("OAuth callback flow completes and redirects", async ({ page }) => {
       },
     })
   );
-  // After validateToken succeeds the callback navigates to '/' which redirects
+  // After validateToken succeeds the callback navigates to '/app' which redirects
   // to /dashboard (onboardingComplete) or /onboarding. We need config set.
   await page.addInitScript(() => {
     localStorage.setItem(
@@ -82,7 +82,7 @@ test("OAuth callback flow completes and redirects", async ({ page }) => {
 
   await page.goto(`/oauth/callback?code=fakecode&state=${fakeState}`);
 
-  // After successful auth the callback navigates to '/' which redirects
+  // After successful auth the callback navigates to '/app' which redirects
   // to /dashboard (if onboardingComplete) or /onboarding (first login)
   await expect(page).toHaveURL(/\/(dashboard|onboarding)/);
 });
@@ -93,6 +93,7 @@ test("dashboard loads with tab bar visible", async ({ page }) => {
   await setupAuth(page);
   await page.goto("/dashboard");
 
+  await expect(page).toHaveTitle("Dashboard — GitHub Tracker");
   const tablist = page.getByRole("tablist");
   await expect(tablist).toBeVisible();
 
@@ -169,22 +170,28 @@ test("dashboard shows empty state with no data", async ({ page }) => {
 
 test("OG and Twitter meta tags are present", async ({ page }) => {
   await page.goto("/login");
+  await expect(page).toHaveTitle("Sign in — GitHub Tracker");
+  await expect(page.locator('meta[name="robots"]')).toHaveAttribute("content", "noindex");
+  await expect(page.locator('link[rel="canonical"]')).toHaveCount(0);
   await expect(page.locator('meta[property="og:title"]')).toHaveAttribute("content", "GitHub Tracker");
   await expect(page.locator('meta[property="og:image"]')).toHaveAttribute("content", /social-preview\.png$/);
+  await expect(page.locator('meta[property="og:image:alt"]')).toHaveAttribute("content", /GitHub Tracker/);
   await expect(page.locator('meta[name="twitter:card"]')).toHaveAttribute("content", "summary_large_image");
+  await expect(page.locator('meta[name="twitter:image:alt"]')).toHaveAttribute("content", /GitHub Tracker/);
   await expect(page.locator('meta[name="description"]')).toHaveAttribute("content", /Dashboard for tracking/);
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/manifest.webmanifest");
 });
 
 test("unknown path redirects to login when unauthenticated", async ({ page }) => {
   await page.goto("/this-path-does-not-exist");
-  // catch-all → Navigate "/" → RootRedirect → validateToken() fails → Navigate "/login"
+  // catch-all → Navigate "/app" → RootRedirect → validateToken() fails → Navigate "/login"
   await expect(page).toHaveURL(/\/login/, { timeout: 10000 });
 });
 
 test("unknown path redirects to dashboard when authenticated", async ({ page }) => {
   await setupAuth(page);
   await page.goto("/this-path-does-not-exist");
-  // catch-all → Navigate "/" → RootRedirect → validateToken() succeeds → Navigate "/dashboard"
+  // catch-all → Navigate "/app" → RootRedirect → validateToken() succeeds → Navigate "/dashboard"
   await expect(page).toHaveURL(/\/dashboard/, { timeout: 10000 });
 });
 
