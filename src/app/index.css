@@ -54,6 +54,17 @@
   animation: reorder-highlight 1.5s ease-out;
 }
 
+/* ── Off-screen rendering skip for expanded repo-group bodies ─────────────── */
+/* content-visibility: auto implies paint containment, so anything overflowing */
+/* the element box is clipped. Apply it only to wrappers whose overflow lives  */
+/* inside their own padding; `auto` in the intrinsic size makes the browser    */
+/* remember the last rendered size, avoiding scrollbar jumps.                  */
+
+@utility cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 480px;
+}
+
 @utility repo-header-text {
   color: light-dark(oklch(0.45 0.15 250), oklch(0.70 0.15 250));
 }

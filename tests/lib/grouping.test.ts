@@ -236,6 +236,123 @@ describe("slicePageGroups", () => {
   });
 });
 
+// ── Generic group shapes (custom countItems) ─────────────────────────────────
+
+interface WorkflowLikeGroup {
+  repoFullName: string;
+  workflows: { workflowId: number }[];
+}
+
+function makeWorkflowGroup(repo: string, workflowCount: number): WorkflowLikeGroup {
+  return {
+    repoFullName: repo,
+    workflows: Array.from({ length: workflowCount }, (_, i) => ({ workflowId: i })),
+  };
+}
+
+const countWorkflows = (g: WorkflowLikeGroup) => g.workflows.length;
+
+describe("computePageLayout — custom countItems", () => {
+  it("returns a single page for empty groups", () => {
+    expect(computePageLayout<WorkflowLikeGroup>([], 10, countWorkflows)).toEqual({
+      boundaries: [0],
+      pageCount: 1,
+    });
+  });
+
+  it("keeps all groups on one page when the custom total fits", () => {
+    const groups = [makeWorkflowGroup("org/a", 3), makeWorkflowGroup("org/b", 4)];
+    expect(computePageLayout(groups, 10, countWorkflows)).toEqual({ boundaries: [0], pageCount: 1 });
+  });
+
+  it("splits on the custom count, not on items.length", () => {
+    const groups = [makeWorkflowGroup("org/a", 6), makeWorkflowGroup("org/b", 6)];
+    expect(computePageLayout(groups, 10, countWorkflows)).toEqual({ boundaries: [0, 1], pageCount: 2 });
+  });
+
+  it("packs groups per page until the next group would exceed the page size", () => {
+    // 2 workflows per group, page size 5 → 2 groups (4) fit, a 3rd (6) does not
+    const groups = Array.from({ length: 5 }, (_, i) => makeWorkflowGroup(`org/r${i}`, 2));
+    expect(computePageLayout(groups, 5, countWorkflows)).toEqual({ boundaries: [0, 2, 4], pageCount: 3 });
+  });
+
+  it("never splits a group larger than the page size", () => {
+    const groups = [makeWorkflowGroup("org/huge", 50), makeWorkflowGroup("org/small", 1)];
+    expect(computePageLayout(groups, 10, countWorkflows)).toEqual({ boundaries: [0, 1], pageCount: 2 });
+  });
+
+  it("lets a custom countItems override items.length on RepoGroup inputs", () => {
+    const groups = [makeGroup("org/a", 6), makeGroup("org/b", 6)];
+    // Counting every group as 1 makes both fit on one page, unlike the default (6 + 6 > 10)
+    expect(computePageLayout(groups, 10, () => 1)).toEqual({ boundaries: [0], pageCount: 1 });
+    expect(computePageLayout(groups, 10)).toEqual({ boundaries: [0, 1], pageCount: 2 });
+  });
+
+  it("calls countItems once per group", () => {
+    const groups = [makeWorkflowGroup("org/a", 1), makeWorkflowGroup("org/b", 1), makeWorkflowGroup("org/c", 1)];
+    const seen: string[] = [];
+    computePageLayout(groups, 10, (g) => {
+      seen.push(g.repoFullName);
+      return g.workflows.length;
+    });
+    expect(seen).toEqual(["org/a", "org/b", "org/c"]);
+  });
+});
+
+describe("computePageLayout — default accessor unchanged for RepoGroup", () => {
+  it("matches the explicit items.length accessor", () => {
+    const groups = [makeGroup("org/a", 7), makeGroup("org/b", 5), makeGroup("org/c", 9), makeGroup("org/d", 2)];
+    expect(computePageLayout(groups, 10)).toEqual(
+      computePageLayout(groups, 10, (g) => g.items.length)
+    );
+  });
+});
+
+describe("slicePageGroups — generic group shapes", () => {
+  const groups = [
+    makeWorkflowGroup("org/a", 2),
+    makeWorkflowGroup("org/b", 2),
+    makeWorkflowGroup("org/c", 2),
+    makeWorkflowGroup("org/d", 2),
+    makeWorkflowGroup("org/e", 2),
+  ];
+  const { boundaries, pageCount } = computePageLayout(groups, 5, countWorkflows);
+
+  it("slices a non-RepoGroup shape by computed boundaries and preserves identity", () => {
+    expect(pageCount).toBe(3);
+    const page0 = slicePageGroups(groups, boundaries, pageCount, 0);
+    const page1 = slicePageGroups(groups, boundaries, pageCount, 1);
+    const page2 = slicePageGroups(groups, boundaries, pageCount, 2);
+    expect(page0.map((g) => g.repoFullName)).toEqual(["org/a", "org/b"]);
+    expect(page1.map((g) => g.repoFullName)).toEqual(["org/c", "org/d"]);
+    expect(page2.map((g) => g.repoFullName)).toEqual(["org/e"]);
+    expect(page0[0]).toBe(groups[0]);
+    // Result keeps the workflows field (type-level: generic overload returns G[])
+    expect(page2[0].workflows).toHaveLength(2);
+  });
+
+  it("clamps out-of-range pages for a generic shape", () => {
+    expect(slicePageGroups(groups, boundaries, pageCount, -3).map((g) => g.repoFullName)).toEqual(["org/a", "org/b"]);
+    expect(slicePageGroups(groups, boundaries, pageCount, 99).map((g) => g.repoFullName)).toEqual(["org/e"]);
+  });
+
+  it("returns every group when there is a single page", () => {
+    expect(slicePageGroups(groups, [0], 1, 0)).toHaveLength(5);
+  });
+});
+
+describe("slicePageGroups — RepoGroup call sites unchanged", () => {
+  it("keeps the RepoGroup result type, including starCount", () => {
+    const groups: RepoGroup<Item>[] = [
+      { ...makeGroup("org/a", 2), starCount: 5 },
+      makeGroup("org/b", 2),
+    ];
+    const result = slicePageGroups(groups, [0, 1], 2, 0);
+    expect(result[0].starCount).toBe(5);
+    expect(result[0].items).toHaveLength(2);
+  });
+});
+
 describe("ensureLockedRepoGroups", () => {
   const emptyFactory = (name: string): RepoGroup<Item> => ({
     repoFullName: name,

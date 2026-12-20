@@ -974,3 +974,45 @@ describe("PullRequestsTab — running, waiting, and pending check states", () =>
     screen.getByText("Pending PR");
   });
 });
+
+describe("PullRequestsTab — cv-auto on expanded group bodies", () => {
+  const prs = [
+    makePullRequest({ id: 1, title: "PR A", repoFullName: "owner/repo-a", surfacedBy: ["me"] }),
+    makePullRequest({ id: 2, title: "PR B", repoFullName: "owner/repo-b", surfacedBy: ["me"] }),
+  ];
+
+  it("applies cv-auto to the expanded list body only, not collapsed groups or the group wrapper", () => {
+    setTabFilter("pullRequests", "scope", "all");
+    setViewState(produce((s) => {
+      s.expandedRepos.pullRequests["owner/repo-a"] = true;
+    }));
+
+    const { container } = render(() => (
+      <PullRequestsTab pullRequests={prs} userLogin="me" monitoredRepos={[]} />
+    ));
+
+    const expanded = container.querySelector('[data-repo-group="owner/repo-a"]')!;
+    const collapsed = container.querySelector('[data-repo-group="owner/repo-b"]')!;
+
+    const body = expanded.querySelector(".cv-auto");
+    expect(body).not.toBeNull();
+    expect(body?.getAttribute("role")).toBe("list");
+    expect(expanded.classList.contains("cv-auto")).toBe(false);
+    expect(collapsed.querySelector(".cv-auto")).toBeNull();
+    expect(container.querySelectorAll(".cv-auto")).toHaveLength(1);
+  });
+
+  it("adds cv-auto to every group on expand-all and removes it on collapse-all", () => {
+    setTabFilter("pullRequests", "scope", "all");
+    setAllExpanded("pullRequests", true);
+
+    const { container } = render(() => (
+      <PullRequestsTab pullRequests={prs} userLogin="me" monitoredRepos={[]} />
+    ));
+    expect(container.querySelectorAll('[role="list"].cv-auto')).toHaveLength(2);
+    expect(container.querySelectorAll('[role="listitem"].cv-auto')).toHaveLength(0);
+
+    setAllExpanded("pullRequests", false);
+    expect(container.querySelectorAll(".cv-auto")).toHaveLength(0);
+  });
+});

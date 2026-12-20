@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@solidjs/testing-library";
 import userEvent from "@testing-library/user-event";
+import { createSignal } from "solid-js";
 import { makeWorkflowRun } from "../../helpers/index";
+import type { WorkflowRun } from "../../../src/app/services/api";
 
 // ── localStorage mock ─────────────────────────────────────────────────────────
 
@@ -32,7 +34,8 @@ vi.mock("../../../src/app/lib/url", () => ({
 
 import { produce } from "solid-js/store";
 import ActionsTab from "../../../src/app/components/dashboard/ActionsTab";
-import { viewState, setViewState, resetViewState, setCustomTabFilter } from "../../../src/app/stores/view";
+import { viewState, setViewState, resetViewState, setCustomTabFilter, setAllExpanded } from "../../../src/app/stores/view";
+import { updateConfig, resetConfig } from "../../../src/app/stores/config";
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -40,6 +43,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorageMock.clear();
   resetViewState();
+  resetConfig();
 });
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -263,5 +267,285 @@ describe("ActionsTab — customTabId filter preset", () => {
     const buttons = screen.getAllByRole("button");
     const headerBtn = buttons.find(b => b.textContent?.includes("org/repo"));
     expect(headerBtn).toBeTruthy();
+  });
+});
+
+// ── Pagination & content-visibility ──────────────────────────────────────────
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const repoName = (i: number) => `owner/repo-${pad2(i)}`;
+
+/** Repo 0 has the most recent activity, so groups render in index order. */
+function makeManyRepoRuns(repoCount: number, workflowsPerRepo: number): WorkflowRun[] {
+  const runs: WorkflowRun[] = [];
+  for (let r = 0; r < repoCount; r++) {
+    for (let w = 0; w < workflowsPerRepo; w++) {
+      runs.push(
+        makeWorkflowRun({
+          repoFullName: repoName(r),
+          workflowId: w + 1,
+          name: `Workflow ${w + 1}`,
+          createdAt: `2024-02-${pad2(30 - r > 28 ? 28 : 30 - r)}T${pad2(10 + w)}:00:00Z`,
+        })
+      );
+    }
+  }
+  return runs;
+}
+
+function renderedRepos(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll("[data-repo-group]")).map(
+    (el) => el.getAttribute("data-repo-group") ?? ""
+  );
+}
+
+function expectedRepos(from: number, toExclusive: number): string[] {
+  return Array.from({ length: toExclusive - from }, (_, i) => repoName(from + i));
+}
+
+async function goNext(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Next page" }));
+}
+
+async function pickFilter(user: ReturnType<typeof userEvent.setup>, groupLabel: string, optionLabel: string) {
+  await user.click(screen.getByRole("button", { name: `Filter by ${groupLabel}` }));
+  await user.click(await screen.findByRole("button", { name: new RegExp(`^${optionLabel}$`) }));
+}
+
+describe("ActionsTab — pagination", () => {
+  // 30 repos x 2 workflows = 60 workflow cards; itemsPerPage 25 => 12 repos per page (24 cards), 3 pages
+
+  it("shows pagination controls and only page-1 groups in the DOM", () => {
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    screen.getByText(/Page 1 of 3/);
+    screen.getByText(/60 workflows/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 12));
+    expect(container.querySelector(`[data-repo-group="${repoName(12)}"]`)).toBeNull();
+    expect(screen.getByRole("button", { name: "Previous page" })).toHaveProperty("disabled", true);
+  });
+
+  it("renders the remaining groups when navigating to later pages", async () => {
+    const user = userEvent.setup();
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    await goNext(user);
+    screen.getByText(/Page 2 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(12, 24));
+
+    await goNext(user);
+    screen.getByText(/Page 3 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(24, 30));
+    expect(screen.getByRole("button", { name: "Next page" })).toHaveProperty("disabled", true);
+
+    await user.click(screen.getByRole("button", { name: "Previous page" }));
+    screen.getByText(/Page 2 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(12, 24));
+  });
+
+  it("does not show pagination controls when everything fits on one page", () => {
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(5, 2)} />);
+
+    expect(screen.queryByText(/Page \d+ of/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 5));
+  });
+
+  it("counts workflow cards, not runs, toward the page size", () => {
+    // 10 repos x 1 workflow x 5 runs = 50 runs but only 10 cards => single page at 25/page
+    const runs: WorkflowRun[] = [];
+    for (let r = 0; r < 10; r++) {
+      for (let n = 0; n < 5; n++) {
+        runs.push(makeWorkflowRun({ repoFullName: repoName(r), workflowId: 1, name: "CI" }));
+      }
+    }
+    const { container } = render(() => <ActionsTab workflowRuns={runs} />);
+
+    expect(screen.queryByText(/Page \d+ of/)).toBeNull();
+    expect(renderedRepos(container)).toHaveLength(10);
+  });
+
+  it("honors the itemsPerPage setting", () => {
+    updateConfig({ itemsPerPage: 50 });
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    // 25 repos (50 cards) per page => 2 pages
+    screen.getByText(/Page 1 of 2/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 25));
+  });
+
+  it("does not render pagination while the first load is in flight", () => {
+    render(() => <ActionsTab workflowRuns={[]} loading={true} />);
+    expect(screen.queryByText(/Page \d+ of/)).toBeNull();
+  });
+
+  it("keeps the page when run data refreshes without changing the group set", async () => {
+    const user = userEvent.setup();
+    const [runs, setRuns] = createSignal(makeManyRepoRuns(30, 2));
+    const { container } = render(() => <ActionsTab workflowRuns={runs()} />);
+
+    await goNext(user);
+    setRuns(makeManyRepoRuns(30, 2));
+
+    screen.getByText(/Page 2 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(12, 24));
+  });
+
+  it("clamps to the last page when groups shrink below the current page", async () => {
+    const user = userEvent.setup();
+    const [runs, setRuns] = createSignal(makeManyRepoRuns(30, 2));
+    const { container } = render(() => <ActionsTab workflowRuns={runs()} />);
+
+    await goNext(user);
+    await goNext(user);
+    screen.getByText(/Page 3 of 3/);
+
+    // 15 repos x 2 = 30 cards => 2 pages; page 3 no longer exists
+    setRuns(makeManyRepoRuns(15, 2));
+    screen.getByText(/Page 2 of 2/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(12, 15));
+
+    // 5 repos => one page, controls disappear, all groups visible
+    setRuns(makeManyRepoRuns(5, 2));
+    expect(screen.queryByText(/Page \d+ of/)).toBeNull();
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 5));
+  });
+
+  it("resets to page 1 when the Result filter changes", async () => {
+    const user = userEvent.setup();
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    await goNext(user);
+    screen.getByText(/Page 2 of 3/);
+
+    await pickFilter(user, "Result", "Success");
+    expect(viewState.tabFilters.actions.conclusion).toBe("success");
+    screen.getByText(/Page 1 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 12));
+  });
+
+  it("resets to page 1 when the Trigger filter changes", async () => {
+    const user = userEvent.setup();
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    await goNext(user);
+    await goNext(user);
+    screen.getByText(/Page 3 of 3/);
+
+    await pickFilter(user, "Trigger", "Push");
+    expect(viewState.tabFilters.actions.event).toBe("push");
+    screen.getByText(/Page 1 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 12));
+  });
+
+  it("resets to page 1 on 'Reset all'", async () => {
+    const user = userEvent.setup();
+    setViewState(produce((s) => {
+      s.tabFilters.actions.conclusion = "success";
+    }));
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    await goNext(user);
+    screen.getByText(/Page 2 of 3/);
+
+    await user.click(screen.getByText("Reset all"));
+    expect(viewState.tabFilters.actions.conclusion).toBe("all");
+    screen.getByText(/Page 1 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 12));
+  });
+
+  it("resets to page 1 when 'Show PR runs' is toggled", async () => {
+    const user = userEvent.setup();
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    await goNext(user);
+    screen.getByText(/Page 2 of 3/);
+
+    await user.click(screen.getByRole("checkbox", { name: /Show PR runs/i }));
+    expect(viewState.showPrRuns).toBe(true);
+    screen.getByText(/Page 1 of 3/);
+    expect(renderedRepos(container)).toEqual(expectedRepos(0, 12));
+
+    // Toggling back also resets
+    await goNext(user);
+    await user.click(screen.getByRole("checkbox", { name: /Show PR runs/i }));
+    expect(viewState.showPrRuns).toBe(false);
+    screen.getByText(/Page 1 of 3/);
+  });
+
+  it("expand-all expands groups on every page", async () => {
+    const user = userEvent.setup();
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    await user.click(screen.getByRole("button", { name: "Expand all repos" }));
+    expect(viewState.expandDefault.actions).toBe(true);
+
+    const expandedOnPage = () =>
+      // First aria-expanded element in each group is the repo header toggle
+      // (workflow cards inside an expanded group carry their own aria-expanded).
+      Array.from(container.querySelectorAll("[data-repo-group]")).map(
+        (group) => group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")
+      );
+
+    expect(expandedOnPage()).toHaveLength(12);
+    expect(expandedOnPage().every((v) => v === "true")).toBe(true);
+
+    await goNext(user);
+    expect(expandedOnPage()).toHaveLength(12);
+    expect(expandedOnPage().every((v) => v === "true")).toBe(true);
+    expect(container.querySelectorAll("[data-repo-group] .cv-auto")).toHaveLength(12);
+
+    await goNext(user);
+    expect(expandedOnPage()).toHaveLength(6);
+    expect(expandedOnPage().every((v) => v === "true")).toBe(true);
+
+    // Collapse-all also spans pages
+    await user.click(screen.getByRole("button", { name: "Collapse all repos" }));
+    expect(expandedOnPage().every((v) => v === "false")).toBe(true);
+    expect(container.querySelectorAll("[data-repo-group] .cv-auto")).toHaveLength(0);
+  });
+
+  it("only mounts workflow cards for the current page", async () => {
+    const user = userEvent.setup();
+    setAllExpanded("actions", true);
+    render(() => <ActionsTab workflowRuns={makeManyRepoRuns(30, 2)} />);
+
+    // 12 expanded repos x 2 workflow cards each
+    expect(screen.getAllByText("Workflow 1")).toHaveLength(12);
+    await goNext(user);
+    expect(screen.getAllByText("Workflow 1")).toHaveLength(12);
+  });
+});
+
+describe("ActionsTab — cv-auto on expanded group bodies", () => {
+  it("applies cv-auto to the expanded workflow grid only, not collapsed groups or the group wrapper", () => {
+    setViewState(produce((s) => {
+      s.expandedRepos.actions[repoName(0)] = true;
+    }));
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(3, 2)} />);
+
+    const expanded = container.querySelector(`[data-repo-group="${repoName(0)}"]`)!;
+    const collapsed = container.querySelector(`[data-repo-group="${repoName(1)}"]`)!;
+
+    expect(expanded.querySelector(".cv-auto")).not.toBeNull();
+    expect(expanded.classList.contains("cv-auto")).toBe(false);
+    expect(expanded.querySelector(".cv-auto")?.classList.contains("grid")).toBe(true);
+    expect(collapsed.querySelector(".cv-auto")).toBeNull();
+    expect(container.querySelectorAll(".cv-auto")).toHaveLength(1);
+  });
+
+  it("adds and removes cv-auto as a group is expanded and collapsed", async () => {
+    const user = userEvent.setup();
+    const { container } = render(() => <ActionsTab workflowRuns={makeManyRepoRuns(1, 2)} />);
+
+    const group = container.querySelector(`[data-repo-group="${repoName(0)}"]`)!;
+    expect(group.querySelector(".cv-auto")).toBeNull();
+
+    const headerBtn = group.querySelector("[aria-expanded]") as HTMLElement;
+    await user.click(headerBtn);
+    expect(group.querySelector(".cv-auto")).not.toBeNull();
+
+    await user.click(headerBtn);
+    expect(group.querySelector(".cv-auto")).toBeNull();
   });
 });

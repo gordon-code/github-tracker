@@ -19,31 +19,63 @@ export function groupByRepo<T extends { repoFullName: string; starCount?: number
   return groups;
 }
 
+/**
+ * Splits groups into pages without ever splitting a group across pages.
+ * `RepoGroup<T>` inputs count `items.length` per group; any other group shape
+ * must supply `countItems` to say how many renderable items a group holds.
+ */
 export function computePageLayout<T>(
   groups: RepoGroup<T>[],
   approxPageSize: number,
+): { boundaries: number[]; pageCount: number };
+export function computePageLayout<G>(
+  groups: G[],
+  approxPageSize: number,
+  countItems: (group: G) => number,
+): { boundaries: number[]; pageCount: number };
+export function computePageLayout<G>(
+  groups: G[],
+  approxPageSize: number,
+  countItems: (group: G) => number = (group) => (group as unknown as RepoGroup<unknown>).items.length,
 ): { boundaries: number[]; pageCount: number } {
   if (groups.length === 0) return { boundaries: [0], pageCount: 1 };
 
   const boundaries: number[] = [0];
   let currentPageItems = 0;
   for (let i = 0; i < groups.length; i++) {
-    if (currentPageItems > 0 && currentPageItems + groups[i].items.length > approxPageSize) {
+    const count = countItems(groups[i]);
+    if (currentPageItems > 0 && currentPageItems + count > approxPageSize) {
       boundaries.push(i);
       currentPageItems = 0;
     }
-    currentPageItems += groups[i].items.length;
+    currentPageItems += count;
   }
 
   return { boundaries, pageCount: Math.max(1, boundaries.length) };
 }
 
+// The RepoGroup overload takes `Pick<...>` so a group literal that omits the
+// optional `starCount` still resolves here (TypeScript's subtype pass would
+// otherwise fall through to the generic overload and lose `starCount` from the
+// result type).
 export function slicePageGroups<T>(
-  groups: RepoGroup<T>[],
+  groups: Pick<RepoGroup<T>, "repoFullName" | "items">[],
   boundaries: number[],
   pageCount: number,
   page: number,
-): RepoGroup<T>[] {
+): RepoGroup<T>[];
+export function slicePageGroups<G>(
+  groups: G[],
+  boundaries: number[],
+  pageCount: number,
+  page: number,
+): G[];
+export function slicePageGroups<G>(
+  groups: G[],
+  boundaries: number[],
+  pageCount: number,
+  page: number,
+): G[] {
   const clampedPage = Math.max(0, Math.min(page, pageCount - 1));
   const start = boundaries[clampedPage];
   const end = clampedPage + 1 < boundaries.length ? boundaries[clampedPage + 1] : groups.length;

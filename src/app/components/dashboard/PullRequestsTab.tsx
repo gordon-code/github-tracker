@@ -527,7 +527,7 @@ export default function PullRequestsTab(props: PullRequestsTabProps) {
                         )}
                       </Show>
                       <Show when={isExpanded()}>
-                        <div role="list" class="divide-y divide-base-300">
+                        <div role="list" class="divide-y divide-base-300 cv-auto">
                           <For each={repoGroup().items}>
                             {(pr) => (
                             <div role="listitem" class={

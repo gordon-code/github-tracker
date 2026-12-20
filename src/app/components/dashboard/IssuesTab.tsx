@@ -378,7 +378,7 @@ export default function IssuesTab(props: IssuesTabProps) {
                         }
                       />
                       <Show when={isExpanded()}>
-                        <div role="list" class="divide-y divide-base-300">
+                        <div role="list" class="divide-y divide-base-300 cv-auto">
                           <For each={repoGroup().items}>
                             {(issue) => (
                               <div role="listitem" class={

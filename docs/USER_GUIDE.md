@@ -302,6 +302,10 @@ The Actions tab is enabled by default. You can disable it in **Settings > GitHub
 
 Workflow runs are grouped first by repository, then by workflow name. Each workflow group shows its most recent runs up to the configured limit (default: 3 runs per workflow, up to 5 workflows per repo). Collapsed repository headers and workflow summary cards display counts and status accents for passing, failing, running, `pending action` (such as deployment or environment approval gates), and `pending condition` (queued, pending, or requested runs), and individual run rows show matching status icons and duration labels (`running...`, `pending action`, `pending condition`).
 
+### Pagination
+
+When your repos hold more workflows than fit on one page, the Actions tab paginates just like Issues and Pull Requests, using the same **Items per page** setting. The page size counts workflows, not individual runs, and a repository is never split across pages. Changing a filter or toggling **Show PR runs** returns you to the first page, and **Expand all** / **Collapse all** apply to every page.
+
 ### Show PR Runs
 
 By default, runs triggered by pull request events are hidden to reduce noise. Toggle **Show PR runs** to include them. This preference is saved across sessions.
