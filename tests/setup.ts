@@ -156,6 +156,74 @@ if (typeof localStorage === "undefined") {
   });
 }
 
+// happy-dom never matches the ":hover" pseudo-class, so Element.matches(":hover") is always
+// false there. Tooltip's mount-time hover-intent timer confirms the pointer is still over the
+// trigger via matches(":hover"), so this shim models pointer state from dispatched pointer
+// events: a document-level capture listener records the element that received
+// pointerenter/pointerover and forgets it on pointerleave/pointerout of that element (or an
+// ancestor of it). Tooltip activation swaps its placeholder span for a new trigger and MOVES
+// the placeholder's children into it, so the detached placeholder's child nodes are
+// remembered too: an element counts as hovered when it contains (or is) the hovered node, or
+// contains any child that was inside the hovered node when it was entered. Every other
+// selector passes through to the original matches(). State resets after each test.
+let hoveredNode: Node | null = null;
+let hoveredChildren: Node[] = [];
+// null = derive from pointer events; boolean = test-forced result for ":hover" on every element.
+let simulatedHoverOverride: boolean | null = null;
+
+/**
+ * Force `Element.matches(":hover")` to a fixed result regardless of dispatched pointer
+ * events, e.g. `setSimulatedHover(false)` to model a pointer that left the element without
+ * the browser sending a pointerleave to it. Pass `null` to return to event-derived state.
+ * Reset automatically after each test.
+ */
+export function setSimulatedHover(value: boolean | null): void {
+  simulatedHoverOverride = value;
+}
+
+function isHoveredElement(el: Node): boolean {
+  if (!hoveredNode) return false;
+  if (el.contains(hoveredNode)) return true;
+  return hoveredChildren.some((child) => el.contains(child));
+}
+
+function resetSimulatedHover(): void {
+  hoveredNode = null;
+  hoveredChildren = [];
+  simulatedHoverOverride = null;
+}
+
+if (typeof Element !== "undefined" && typeof document !== "undefined") {
+  const originalMatches = Element.prototype.matches;
+  Element.prototype.matches = function matches(this: Element, selector: string): boolean {
+    if (typeof selector === "string" && selector.trim() === ":hover") {
+      return simulatedHoverOverride ?? isHoveredElement(this);
+    }
+    return originalMatches.call(this, selector);
+  } as typeof Element.prototype.matches;
+
+  const enter = (event: Event) => {
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    // userEvent.hover() sends pointerover to the deepest target, then pointerenter to the target
+    // and each ancestor. An ancestor's enter must not displace the deeper node already recorded.
+    if (hoveredNode && hoveredNode !== target && target.contains(hoveredNode)) return;
+    hoveredNode = target;
+    hoveredChildren = Array.from(target.childNodes);
+  };
+  const leave = (event: Event) => {
+    const target = event.target;
+    if (target instanceof Node && isHoveredElement(target)) {
+      hoveredNode = null;
+      hoveredChildren = [];
+    }
+  };
+  document.addEventListener("pointerenter", enter, true);
+  document.addEventListener("pointerover", enter, true);
+  document.addEventListener("pointerleave", leave, true);
+  document.addEventListener("pointerout", leave, true);
+}
+
 // Track all timer IDs created during tests so we can clear them on teardown.
 // Kobalte's tooltip/popover primitives set module-level timers via
 // window.setTimeout that can fire after happy-dom tears down, causing
@@ -194,6 +262,7 @@ globalThis.requestAnimationFrame = ((frameCallback: FrameRequestCallback) => {
 });
 
 afterEach(() => {
+  resetSimulatedHover();
   for (const id of pendingTimers) {
     originalClearTimeout(id);
   }

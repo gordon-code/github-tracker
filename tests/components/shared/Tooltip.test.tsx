@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createSignal } from "solid-js";
 import { render, screen, fireEvent } from "@solidjs/testing-library";
 import { Tooltip, InfoTooltip } from "../../../src/app/components/shared/Tooltip";
+import { setSimulatedHover } from "../../setup";
 
 describe("Tooltip", () => {
   beforeEach(() => {
@@ -92,8 +93,9 @@ describe("Tooltip", () => {
         <span>Trigger</span>
       </Tooltip>
     ));
+    // The first pointerenter replaces the wrapper span, so re-query the trigger afterwards.
+    fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
     const trigger = container.querySelector("span.inline-flex")!;
-    fireEvent.pointerEnter(trigger);
     vi.advanceTimersByTime(150);
     fireEvent.pointerLeave(trigger);
     vi.advanceTimersByTime(300);
@@ -106,8 +108,8 @@ describe("Tooltip", () => {
         <span>Trigger</span>
       </Tooltip>
     ));
+    fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
     const trigger = container.querySelector("span.inline-flex")!;
-    fireEvent.pointerEnter(trigger);
     vi.advanceTimersByTime(300);
     expect(trigger.getAttribute("data-expanded")).toBe("");
     fireEvent.pointerLeave(trigger);
@@ -123,8 +125,8 @@ describe("Tooltip", () => {
         <span>Trigger</span>
       </Tooltip>
     ));
+    fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
     const trigger = container.querySelector("span.inline-flex")!;
-    fireEvent.pointerEnter(trigger);
     vi.advanceTimersByTime(300);
     expect(trigger.getAttribute("data-expanded")).toBe("");
     fireEvent.pointerLeave(trigger);
@@ -155,8 +157,8 @@ describe("Tooltip", () => {
         <span>Badge</span>
       </Tooltip>
     ));
+    fireEvent.focusIn(container.querySelector("span.inline-flex")!);
     const trigger = container.querySelector("span.inline-flex")!;
-    fireEvent.focusIn(trigger);
     expect(trigger.getAttribute("data-expanded")).toBe("");
     fireEvent.focusOut(trigger);
     expect(trigger.hasAttribute("data-expanded")).toBe(false);
@@ -168,9 +170,9 @@ describe("Tooltip", () => {
         <span>Badge</span>
       </Tooltip>
     ));
+    // Open via focus (activation replaces the wrapper, so re-query the trigger)
+    fireEvent.focusIn(container.querySelector("span.inline-flex")!);
     const trigger = container.querySelector("span.inline-flex")!;
-    // Open via focus
-    fireEvent.focusIn(trigger);
     expect(trigger.getAttribute("data-expanded")).toBe("");
     // Escape should close via Kobalte's onOpenChange(false)
     fireEvent.keyDown(trigger, { key: "Escape" });
@@ -226,8 +228,8 @@ describe("Tooltip", () => {
         <span>Trigger</span>
       </Tooltip>
     ));
+    fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
     const trigger = container.querySelector("span.inline-flex")!;
-    fireEvent.pointerEnter(trigger);
     vi.advanceTimersByTime(300);
     // Kobalte keeps the tooltip's content node mounted (for exit transitions) even once
     // closed, marking it data-closed rather than removing it — so once opened, textContent
@@ -255,6 +257,284 @@ describe("Tooltip", () => {
     expect(tooltipContent?.hasAttribute("data-expanded")).toBe(true);
     fireEvent.pointerLeave(trigger);
     vi.advanceTimersByTime(500);
+  });
+
+  describe("lazy activation", () => {
+    const isOpen = () => document.querySelector('[role="tooltip"]')?.hasAttribute("data-expanded") === true;
+
+    it("renders a plain wrapper with no Kobalte trigger state or content before any interaction", () => {
+      const { container } = render(() => (
+        <Tooltip content="idle text" focusable>
+          <span>Badge</span>
+        </Tooltip>
+      ));
+      const wrapper = container.querySelector("span.inline-flex")!;
+      expect(wrapper).not.toBeNull();
+      expect(wrapper.getAttribute("tabindex")).toBe("0");
+      for (const attr of ["data-closed", "data-expanded", "aria-describedby", "type"]) {
+        expect(wrapper.hasAttribute(attr)).toBe(false);
+      }
+      expect(document.querySelector('[role="tooltip"]')).toBeNull();
+      expect(document.body.textContent).not.toContain("idle text");
+    });
+
+    it("first interaction swaps the wrapper for a Kobalte trigger carrying tooltip state", () => {
+      const { container } = render(() => (
+        <Tooltip content="swap text">
+          <span>Badge</span>
+        </Tooltip>
+      ));
+      const placeholder = container.querySelector("span.inline-flex")!;
+      fireEvent.pointerEnter(placeholder);
+      const trigger = container.querySelector("span.inline-flex")!;
+      expect(trigger).not.toBe(placeholder);
+      expect(placeholder.isConnected).toBe(false);
+      expect(trigger.hasAttribute("data-closed")).toBe(true);
+      expect(container.querySelectorAll("span.inline-flex").length).toBe(1);
+      fireEvent.pointerLeave(trigger);
+      vi.advanceTimersByTime(500);
+    });
+
+    it("renders children exactly once and keeps their DOM identity across activation", () => {
+      let renders = 0;
+      let clicks = 0;
+      function Probe() {
+        renders += 1;
+        return (
+          <button type="button" data-testid="probe" onClick={() => { clicks += 1; }}>
+            Probe
+          </button>
+        );
+      }
+      const { container } = render(() => (
+        <Tooltip content="identity text">
+          <Probe />
+        </Tooltip>
+      ));
+      const probe = screen.getByTestId("probe");
+      const placeholder = container.querySelector("span.inline-flex")!;
+      expect(probe.parentElement).toBe(placeholder);
+      expect(renders).toBe(1);
+
+      fireEvent.pointerEnter(placeholder);
+      const trigger = container.querySelector("span.inline-flex")!;
+      expect(trigger).not.toBe(placeholder);
+      expect(screen.getByTestId("probe")).toBe(probe);
+      expect(probe.parentElement).toBe(trigger);
+      expect(container.querySelectorAll('[data-testid="probe"]').length).toBe(1);
+      expect(renders).toBe(1);
+
+      // Handlers attached before activation still fire on the moved node.
+      fireEvent.click(probe);
+      expect(clicks).toBe(1);
+
+      // Opening the tooltip afterwards does not re-render the children either.
+      vi.advanceTimersByTime(300);
+      expect(isOpen()).toBe(true);
+      expect(renders).toBe(1);
+      fireEvent.pointerLeave(trigger);
+      vi.advanceTimersByTime(500);
+    });
+
+    it("keeps children created once when focus activates the tooltip", () => {
+      let renders = 0;
+      function Probe() {
+        renders += 1;
+        return <span data-testid="focus-probe">Badge</span>;
+      }
+      const { container } = render(() => (
+        <Tooltip content="focus identity" focusable>
+          <Probe />
+        </Tooltip>
+      ));
+      const probe = screen.getByTestId("focus-probe");
+      fireEvent.focusIn(container.querySelector("span.inline-flex")!);
+      expect(screen.getByTestId("focus-probe")).toBe(probe);
+      expect(probe.parentElement).toBe(container.querySelector("span.inline-flex"));
+      expect(renders).toBe(1);
+    });
+
+    it("a tooltip first activated while forceClosed is true never opens", () => {
+      const [forceClosed, setForceClosed] = createSignal(true);
+      const { container } = render(() => (
+        <Tooltip content="never shown" forceClosed={forceClosed()} focusable>
+          <span>Trigger</span>
+        </Tooltip>
+      ));
+      fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+      vi.advanceTimersByTime(300);
+      expect(isOpen()).toBe(false);
+      fireEvent.focusIn(container.querySelector("span.inline-flex")!);
+      expect(isOpen()).toBe(false);
+
+      // Lifting forceClosed resets the stale hover/focus state rather than revealing it.
+      setForceClosed(false);
+      vi.advanceTimersByTime(500);
+      expect(isOpen()).toBe(false);
+    });
+
+    it("a tooltip first activated by focus while forceClosed is true never opens", () => {
+      const { container } = render(() => (
+        <Tooltip content="never shown" forceClosed={true} focusable>
+          <span>Trigger</span>
+        </Tooltip>
+      ));
+      fireEvent.focusIn(container.querySelector("span.inline-flex")!);
+      vi.advanceTimersByTime(500);
+      expect(isOpen()).toBe(false);
+    });
+
+    it("keeps focus on the trigger when focusing the wrapper activates the tooltip", async () => {
+      const { container } = render(() => (
+        <Tooltip content="focus kept" focusable>
+          <span>Badge</span>
+        </Tooltip>
+      ));
+      const placeholder = container.querySelector<HTMLElement>("span.inline-flex")!;
+      placeholder.focus();
+
+      // The wrapper is replaced synchronously; focus is handed to the new trigger in a microtask.
+      await Promise.resolve();
+      const trigger = container.querySelector<HTMLElement>("span.inline-flex")!;
+      expect(trigger).not.toBe(placeholder);
+      expect(document.activeElement).toBe(trigger);
+      expect(isOpen()).toBe(true);
+    });
+
+    it("keeps focus on a focused child across activation", async () => {
+      const { container } = render(() => (
+        <Tooltip content="child focus kept">
+          <button type="button">Action</button>
+        </Tooltip>
+      ));
+      const button = screen.getByRole("button", { name: "Action" });
+      button.focus();
+
+      await Promise.resolve();
+      expect(container.querySelector("span.inline-flex")!.contains(button)).toBe(true);
+      expect(document.activeElement).toBe(button);
+      expect(isOpen()).toBe(true);
+    });
+
+    it("does not steal focus the user already moved elsewhere during activation", async () => {
+      const { container } = render(() => (
+        <>
+          <Tooltip content="no steal" focusable>
+            <span>Badge</span>
+          </Tooltip>
+          <button type="button">Elsewhere</button>
+        </>
+      ));
+      const placeholder = container.querySelector<HTMLElement>("span.inline-flex")!;
+      placeholder.focus();
+      const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+      elsewhere.focus();
+      await Promise.resolve();
+      expect(document.activeElement).toBe(elsewhere);
+    });
+
+    describe("hover-intent gate after placeholder activation", () => {
+      it("does not open when the pointer left before 300ms without the new trigger seeing a pointerleave", () => {
+        const { container } = render(() => (
+          <Tooltip content="gated text">
+            <span>Trigger</span>
+          </Tooltip>
+        ));
+        fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+        vi.advanceTimersByTime(100);
+        // The pointer left the old wrapper in the same tick it was replaced: browsers never send
+        // the new trigger a pointerleave, so only the :hover check can stop the tooltip.
+        setSimulatedHover(false);
+        vi.advanceTimersByTime(500);
+        expect(isOpen()).toBe(false);
+        expect(document.body.textContent).not.toContain("gated text");
+      });
+
+      it("does not open when the pointer leaves the new trigger before 300ms", () => {
+        const { container } = render(() => (
+          <Tooltip content="gated text">
+            <span>Trigger</span>
+          </Tooltip>
+        ));
+        fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+        const trigger = container.querySelector("span.inline-flex")!;
+        vi.advanceTimersByTime(100);
+        fireEvent.pointerLeave(trigger);
+        vi.advanceTimersByTime(500);
+        expect(isOpen()).toBe(false);
+      });
+
+      it("opens at 300ms, not before, while the pointer is still over the trigger", () => {
+        const { container } = render(() => (
+          <Tooltip content="held text">
+            <span>Trigger</span>
+          </Tooltip>
+        ));
+        fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+        const trigger = container.querySelector("span.inline-flex")!;
+        vi.advanceTimersByTime(299);
+        expect(isOpen()).toBe(false);
+        vi.advanceTimersByTime(1);
+        expect(isOpen()).toBe(true);
+        expect(trigger.getAttribute("data-expanded")).toBe("");
+        fireEvent.pointerLeave(trigger);
+        vi.advanceTimersByTime(500);
+      });
+
+      it("opens when hovering a child of the wrapper while the pointer stays over it", () => {
+        render(() => (
+          <Tooltip content="child hover">
+            <button type="button">Child</button>
+          </Tooltip>
+        ));
+        const child = screen.getByRole("button", { name: "Child" });
+        // Pointer events target the deepest node; the wrapper's own pointerenter follows.
+        fireEvent.pointerOver(child);
+        fireEvent.pointerEnter(child.parentElement!);
+        vi.advanceTimersByTime(300);
+        expect(isOpen()).toBe(true);
+        fireEvent.pointerLeave(child.parentElement!);
+        vi.advanceTimersByTime(500);
+      });
+
+      it("a later pointerenter on the live trigger still opens normally after the gate suppressed the first attempt", () => {
+        const { container } = render(() => (
+          <Tooltip content="retry text">
+            <span>Trigger</span>
+          </Tooltip>
+        ));
+        fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+        setSimulatedHover(false);
+        vi.advanceTimersByTime(500);
+        expect(isOpen()).toBe(false);
+
+        setSimulatedHover(null);
+        const trigger = container.querySelector("span.inline-flex")!;
+        fireEvent.pointerEnter(trigger);
+        vi.advanceTimersByTime(300);
+        expect(isOpen()).toBe(true);
+        fireEvent.pointerLeave(trigger);
+        vi.advanceTimersByTime(500);
+      });
+    });
+
+    it("closes 100ms after pointerleave following activation", () => {
+      const { container } = render(() => (
+        <Tooltip content="close delay">
+          <span>Trigger</span>
+        </Tooltip>
+      ));
+      fireEvent.pointerEnter(container.querySelector("span.inline-flex")!);
+      const trigger = container.querySelector("span.inline-flex")!;
+      vi.advanceTimersByTime(300);
+      expect(isOpen()).toBe(true);
+      fireEvent.pointerLeave(trigger);
+      vi.advanceTimersByTime(99);
+      expect(isOpen()).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(isOpen()).toBe(false);
+      vi.advanceTimersByTime(500);
+    });
   });
 });
 
