@@ -135,6 +135,8 @@ Custom tabs let you create named, filtered views over the Issues, PRs, or Action
 
 **Managing tabs:** In **Settings > Custom Tabs** you can edit, reorder, and delete custom tabs. Up to 10 custom tabs are supported.
 
+**Pagination:** Custom tabs paginate like their base type, and each custom tab opens on its first page when you switch to it.
+
 ### Personal Summary Strip
 
 A summary strip appears directly below the tab bar whenever there is actionable activity. It shows counts for:
