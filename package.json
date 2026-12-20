@@ -27,7 +27,8 @@
     "screenshot": "pnpm exec playwright test --config playwright.config.screenshot.ts",
     "mcp:serve": "pnpm --filter github-tracker-mcp dev",
     "validate:deploy": "bash scripts/validate-deploy.sh",
-    "bundle:report": "bash scripts/bundle-report.sh"
+    "bundle:report": "bash scripts/bundle-report.sh",
+    "solid2:inventory": "bash scripts/solid2-inventory.sh"
   },
   "dependencies": {
     "@kobalte/core": "0.13.14",

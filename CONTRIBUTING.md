@@ -76,6 +76,7 @@ pnpm test -- tests/path/to/test.ts
 - Use `createMemo` for derived state; don't recompute inside JSX
 - Use `<Show>` and `<Switch>`/`<Match>` instead of ternaries or early returns
 - Early returns in components break SolidJS reactivity — use `<Show>` as a wrapper instead
+- Planning a move to Solid 2? See [docs/SOLID2_READINESS.md](docs/SOLID2_READINESS.md) for the API inventory, blockers, and migration order. Re-run `pnpm solid2:inventory` to refresh counts. Prefer not to add new uses of APIs that Solid 2 removes (`createComputed`, `createMutable`, `createResource`, `Context.Provider`).
 
 **UI components:**
 - Tailwind v4 + daisyUI v5 for styling — use semantic classes (`btn`, `card`, `badge`) over raw utilities where possible
