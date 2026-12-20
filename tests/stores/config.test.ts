@@ -52,6 +52,7 @@ describe("ConfigSchema", () => {
     expect(result.selectedOrgs).toEqual([]);
     expect(result.selectedRepos).toEqual([]);
     expect(result.refreshInterval).toBe(300);
+    expect(result.backgroundRefreshInterval).toBe(300);
     expect(result.maxWorkflowsPerRepo).toBe(5);
     expect(result.maxRunsPerWorkflow).toBe(3);
     expect(result.notifications.enabled).toBe(false);
@@ -132,6 +133,38 @@ describe("ConfigSchema", () => {
   it("allows refreshInterval of 0 (disabled)", () => {
     const result = ConfigSchema.parse({ refreshInterval: 0 });
     expect(result.refreshInterval).toBe(0);
+  });
+
+  describe("backgroundRefreshInterval", () => {
+    it("defaults to 300", () => {
+      expect(ConfigSchema.parse({}).backgroundRefreshInterval).toBe(300);
+    });
+
+    it("accepts valid integer values within 300..3600", () => {
+      expect(ConfigSchema.parse({ backgroundRefreshInterval: 300 }).backgroundRefreshInterval).toBe(300);
+      expect(ConfigSchema.parse({ backgroundRefreshInterval: 600 }).backgroundRefreshInterval).toBe(600);
+      expect(ConfigSchema.parse({ backgroundRefreshInterval: 900 }).backgroundRefreshInterval).toBe(900);
+      expect(ConfigSchema.parse({ backgroundRefreshInterval: 1800 }).backgroundRefreshInterval).toBe(1800);
+      expect(ConfigSchema.parse({ backgroundRefreshInterval: 3600 }).backgroundRefreshInterval).toBe(3600);
+    });
+
+    it("rejects 299 (below min)", () => {
+      expect(ConfigSchema.safeParse({ backgroundRefreshInterval: 299 }).success).toBe(false);
+    });
+
+    it("rejects 3601 (above max)", () => {
+      expect(ConfigSchema.safeParse({ backgroundRefreshInterval: 3601 }).success).toBe(false);
+    });
+
+    it("rejects non-integer values", () => {
+      expect(ConfigSchema.safeParse({ backgroundRefreshInterval: 300.5 }).success).toBe(false);
+    });
+
+    it("defaults persisted configs without the key to 300", () => {
+      localStorageMock.setItem(STORAGE_KEY, JSON.stringify({ theme: "dark" }));
+      const loaded = loadConfig();
+      expect(loaded.backgroundRefreshInterval).toBe(300);
+    });
   });
 
   describe("hotPollInterval", () => {
@@ -597,6 +630,7 @@ describe("updateConfig (real export)", () => {
     ["upstreamRepos", { upstreamRepos: [{ owner: "u", name: "v", fullName: "u/v" }] }],
     ["trackedUsers", { trackedUsers: [{ login: "bob", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "user" as const }] }],
     ["refreshInterval", { refreshInterval: 120 }],
+    ["backgroundRefreshInterval", { backgroundRefreshInterval: 900 }],
     ["hotPollInterval", { hotPollInterval: 60 }],
     ["maxWorkflowsPerRepo", { maxWorkflowsPerRepo: 10 }],
     ["maxRunsPerWorkflow", { maxRunsPerWorkflow: 5 }],
@@ -618,6 +652,7 @@ describe("updateConfig (real export)", () => {
         upstreamRepos: [{ owner: "a", name: "b", fullName: "a/b" }],
         trackedUsers: [{ login: "alice", avatarUrl: "https://avatars.githubusercontent.com/u/2", name: "Alice", type: "user" as const }],
         refreshInterval: 600,
+        backgroundRefreshInterval: 1800,
         hotPollInterval: 45,
         maxWorkflowsPerRepo: 8,
         maxRunsPerWorkflow: 2,

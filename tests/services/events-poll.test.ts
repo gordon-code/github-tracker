@@ -1282,6 +1282,106 @@ describe("createEventsPollCoordinator", () => {
       resetSecondaryRateLimit();
     }
   });
+
+  describe("shouldPauseWhenHidden", () => {
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+
+    function setVisibility(state: "visible" | "hidden") {
+      Object.defineProperty(document, "visibilityState", {
+        value: state,
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    afterEach(() => {
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        setVisibility("visible");
+      }
+    });
+
+    it("pauses events requests in hidden follower tabs and resumes when visible or eligible", async () => {
+      setVisibility("hidden");
+      mockFetchUserEvents.mockResolvedValue({ events: [], changed: false });
+      let shouldPause = true;
+
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          vi.fn(),
+          { shouldPauseWhenHidden: () => shouldPause },
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockFetchUserEvents).not.toHaveBeenCalled();
+
+      // Becoming eligible (e.g. promoted to leader) resumes polling on next tick
+      shouldPause = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+
+      coordinator!.destroy();
+    });
+
+    it("continues polling in hidden eligible leader tabs", async () => {
+      setVisibility("hidden");
+      mockFetchUserEvents.mockResolvedValue({ events: [], changed: false });
+
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          vi.fn(),
+          { shouldPauseWhenHidden: () => false },
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(2);
+
+      coordinator!.destroy();
+    });
+
+    it("does not pause visible tabs even when shouldPauseWhenHidden returns true", async () => {
+      setVisibility("visible");
+      mockFetchUserEvents.mockResolvedValue({ events: [], changed: false });
+
+      let coordinator: { destroy: () => void };
+      createRoot((dispose) => {
+        coordinator = createEventsPollCoordinator(
+          () => "testuser",
+          () => new Set(["owner/repo"]),
+          () => false,
+          vi.fn(),
+          { shouldPauseWhenHidden: () => true },
+        );
+        dispose();
+      });
+
+      vi.advanceTimersByTime(0);
+      await flushPromises();
+      expect(mockFetchUserEvents).toHaveBeenCalledTimes(1);
+
+      coordinator!.destroy();
+    });
+  });
 });
 
 // ── Config-change effects ─────────────────────────────────────────────────────

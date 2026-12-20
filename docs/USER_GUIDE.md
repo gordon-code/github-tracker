@@ -470,10 +470,11 @@ The events poll uses about **1 REST request per cycle** (~1% of your hourly rate
 When the tab is hidden:
 
 - The **hot poll always pauses** (it provides only visual feedback).
-- The **full refresh pauses** in background tabs — GraphQL requests have no 304 shortcut and every poll consumes real rate-limit budget.
-- The **events poll continues in background** — it is lightweight enough to run even when the tab is hidden, giving you near-real-time change detection without the cost of a full refresh.
+- When **browser notifications are enabled** and **Refresh interval** is not **Off**, **one open dashboard tab** keeps refreshing in the background at your **Background refresh** interval (and continues running the lightweight events poll). If that tab is frozen or becomes unresponsive, another open dashboard tab automatically takes over.
+- All other hidden dashboard tabs pause both the full refresh and the events poll to avoid duplicate API requests.
+- Hidden tabs other than that single active tab never send browser notifications, while a tab you are actively viewing notifies for anything it detects. If you navigate away from the dashboard (for example, to **Settings**), that tab pauses background checks until a dashboard tab is open again.
 
-When you return to a tab that has been hidden for more than 2 minutes, the dashboard waits a brief 2-second grace period (so the OS network connection can stabilize after waking from sleep) before firing a catch-up full refresh regardless of where the timer is in its cycle. Automatic refreshes also pause while the browser is offline and resume automatically once connectivity returns.
+When you return to a tab that has been hidden for more than 2 minutes (and another tab has not already refreshed recently), the dashboard waits a brief 2-second grace period (so the OS network connection can stabilize after waking from sleep) before firing a catch-up full refresh regardless of where the timer is in its cycle. If another tab already refreshed in the background while this tab was hidden, returning applies that saved snapshot right away without an extra network request. Automatic refreshes also pause while the browser is offline and resume automatically once connectivity returns.
 
 ---
 
@@ -487,15 +488,15 @@ Transient single-cycle PR enrichment blips are absorbed silently when cached PR 
 
 ### GitHub Outage Notifications
 
-When a GitHub outage affecting a tracked service starts, a toast appears and an entry is added to the notification drawer. A second notification confirms it once the outage resolves. These always appear via the in-app toast and drawer — they are not part of the **Browser Push Notifications** toggles below and cannot be disabled.
+When a GitHub outage affecting a tracked service starts, a toast appears and an entry is added to the notification drawer. A second notification confirms it once the outage resolves. These always appear via the in-app toast and drawer — they are not part of the **Desktop Notifications** toggles below and cannot be disabled.
 
 If `401` responses occur during an active **API Requests** outage, session expiration is suspended for up to 30 minutes and a warning notification with a **Sign in again** link is shown in case your token was revoked.
 
 For Personal Access Token users who have configured a **Token expiration reminder**, escalating notifications with an **Update PAT in Settings** link appear at 7 days, 3 days, 1 day/today, and after expiration. Dismissing a reminder suppresses that tier while still escalating when the next threshold is reached.
 
-### Browser Push Notifications
+### Desktop Notifications
 
-Browser push notifications are disabled by default. To enable them:
+Desktop notifications are disabled by default. To enable them:
 
 1. Go to **Settings > Notifications**.
 2. Click **Grant permission** and allow notifications in the browser prompt.
@@ -508,6 +509,8 @@ Per-type toggles (all default to on when notifications are enabled):
 | Issues | New issues are opened in your tracked repos |
 | Pull Requests | New PRs are opened or updated |
 | Workflow Runs | Workflow runs complete |
+
+**Background refresh:** When browser notifications are enabled, you can choose how often a hidden dashboard tab checks for new activity under **Settings > Notifications > Background refresh** (options: **5**, **10**, **15**, **30**, or **60 minutes**; default **5 minutes**). Background checks are best-effort: browsers may delay or pause hidden tabs, so alerts can arrive late, and notifications only work while at least one GitHub Tracker tab is open on the dashboard. When **Refresh interval** is set to **Off**, background checks are turned off too and the **Background refresh** control is disabled.
 
 ---
 
@@ -746,10 +749,11 @@ Settings are saved automatically to `localStorage` and persist across sessions. 
 | Show Actions tab | On | Show the Actions tab and track workflow runs. Disable to skip all workflow run API calls and simplify the dashboard. |
 | Max workflows per repo | 5 | Number of active workflows to track per repository. Range: 1–20. Disabled when Actions is off. |
 | Max runs per workflow | 3 | Number of recent runs to show per workflow. Range: 1–10. Disabled when Actions is off. |
-| Notifications enabled | Off | Master toggle for browser push notifications. |
+| Notifications enabled | Off | Master toggle for desktop notifications. |
 | Notify: Issues | On | Notify when new issues open (requires notifications enabled). |
 | Notify: Pull Requests | On | Notify when PRs are opened or updated (requires notifications enabled). |
 | Notify: Workflow Runs | On | Notify when workflow runs complete (requires notifications enabled). Disabled when Actions is off. |
+| Background refresh | 5 minutes | How often a hidden dashboard tab checks for new items when notifications are enabled. Options: 5, 10, 15, 30, or 60 minutes. Best-effort (browsers may throttle hidden tabs; requires an open dashboard tab). Disabled when notifications are off or Refresh interval is Off. |
 | Theme | Auto | UI color theme. Auto follows system dark/light preference (Corporate for light, Dim for dark). |
 | View density | Comfortable | Spacing between list items. Options: Comfortable, Compact. |
 | Items per page | 25 | Number of items per page in each tab. Options: 10, 25, 50, 100. |

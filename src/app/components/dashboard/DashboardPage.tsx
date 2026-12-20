@@ -29,12 +29,22 @@ import {
   clearHotSets,
   getHotPollGeneration,
   fetchAllData,
+  REVISIT_THRESHOLD_MS,
   StaleIdentityError,
   type DashboardData,
 } from "../../services/poll";
 import { user, onAuthCleared, identityEpoch, DEP_META_STORAGE_KEY, jiraAuth, setJiraAuth, isJiraAuthenticated, clearJiraAuth } from "../../stores/auth";
 import { isUnauthorizedError } from "../../lib/http-errors";
-import { loadSnapshot, writeSnapshot, type DashboardSnapshotState } from "../../lib/dashboard-snapshot";
+import { loadSnapshot, writeSnapshot, clearSnapshotIfLogin, type DashboardSnapshotState } from "../../lib/dashboard-snapshot";
+import {
+  isLeader,
+  startLeaderElection,
+  recheckWatchdog,
+  broadcast,
+  onMessage,
+  HEARTBEAT_INTERVAL_MS,
+  MAX_SEEN_IDS,
+} from "../../lib/background-poll";
 import { JiraApiError } from "../../services/jira-client";
 import { createJiraClient, mergeCustomFields, jiraJqlForScope } from "../../lib/jira-utils";
 import { JIRA_SETTINGS_ACTION, type JiraIssue } from "../../../shared/jira-types";
@@ -44,7 +54,14 @@ import { updateRelaySnapshot } from "../../lib/mcp-relay";
 import { pushNotification, dismissNotificationBySource, getNotifications } from "../../lib/errors";
 import { pushApiErrors } from "../../lib/api-errors";
 import { checkPatExpiryReminder } from "../../lib/pat-expiry";
-import { detectNewItems, dispatchNotifications } from "../../lib/notifications";
+import {
+  detectNewItems,
+  dispatchNotifications,
+  setNotifierGate,
+  markSeen,
+  isNotificationsInitialized,
+  _resetNotificationState,
+} from "../../lib/notifications";
 import { getClient, getGraphqlRateLimit, fetchRateLimitDetails } from "../../services/github";
 import { isGitHubApiOutage } from "../../services/github-status";
 import { isSecondaryRateLimited, isSecondaryRateLimitMessage } from "../../lib/secondary-rate-limit";
@@ -388,8 +405,50 @@ function seedCachedDashboardBodies(): void {
 }
 const _dashboardBodyFailureCooldown = new Map<string, number>();
 
-// Clear dashboard data and stop polling on logout to prevent cross-user data leakage
-onAuthCleared(() => {
+let _dashboardSessionEpoch = 0;
+let lastKnownLogin: string | undefined;
+let lastRemoteRefreshAt = 0;
+let lastAppliedRemoteRefreshAt = 0;
+let stopLeader: (() => void) | undefined;
+
+setNotifierGate(
+  () => isLeader() || (typeof document === "undefined" || document.visibilityState === "visible"),
+);
+
+function broadcastSeen(data: DashboardData): void {
+  const login = user()?.login;
+  if (!login) return;
+  const visible = typeof document === "undefined" || document.visibilityState === "visible";
+  if (!isLeader() && !visible) return;
+  const issueIds = data.issues.slice(0, MAX_SEEN_IDS).map((i) => i.id);
+  const prIds = data.pullRequests.slice(0, MAX_SEEN_IDS).map((p) => p.id);
+  const runIds = data.workflowRuns.slice(0, MAX_SEEN_IDS).map((r) => r.id);
+  if (issueIds.length === 0 && prIds.length === 0 && runIds.length === 0) return;
+  broadcast({ type: "seen", login, issueIds, prIds, runIds });
+}
+
+function destroyCoordinators(): void {
+  const coord = _coordinator();
+  if (coord) {
+    coord.destroy();
+    if (_coordinator() === coord) _setCoordinator(null);
+  }
+  const hotCoord = _hotCoordinator();
+  if (hotCoord) {
+    hotCoord.destroy();
+    if (_hotCoordinator() === hotCoord) _setHotCoordinator(null);
+  }
+  const eventsCoord = _eventsCoordinator();
+  if (eventsCoord) {
+    eventsCoord.destroy();
+    if (_eventsCoordinator() === eventsCoord) _setEventsCoordinator(null);
+  }
+}
+
+function clearSessionDashboardState(): void {
+  _dashboardSessionEpoch++;
+  lastRemoteRefreshAt = 0;
+  lastAppliedRemoteRefreshAt = 0;
   _targetedPushedEnrichmentDegraded = false;
   resetDashboardData();
   setHasFetchedFresh(false);
@@ -416,24 +475,49 @@ onAuthCleared(() => {
   setMarkingReadyPRIds(new Set<number>());
   recentlyMarkedReadyPRs.clear();
   resetAbandonedPatternCache();
-  const coord = _coordinator();
-  if (coord) {
-    coord.destroy();
-    if (_coordinator() === coord) _setCoordinator(null);
-  }
-  const hotCoord = _hotCoordinator();
-  if (hotCoord) {
-    hotCoord.destroy();
-    if (_hotCoordinator() === hotCoord) _setHotCoordinator(null);
-  }
-  const eventsCoord = _eventsCoordinator();
-  if (eventsCoord) {
-    eventsCoord.destroy();
-    if (_eventsCoordinator() === eventsCoord) _setEventsCoordinator(null);
-  }
   clearHotSets();
   _consecutiveInterruptedRefreshes.graphql = 0;
   _consecutiveInterruptedRefreshes.rest = 0;
+}
+
+// Registered at module scope so cross-tab sync survives Dashboard -> Settings -> Dashboard remounts.
+onMessage((msg) => {
+  if (msg.type === "seen") {
+    markSeen({ issueIds: msg.issueIds, prIds: msg.prIds, runIds: msg.runIds });
+  } else if (msg.type === "refreshed") {
+    const clampedAt = Math.min(msg.at, Date.now());
+    if (clampedAt > lastRemoteRefreshAt) {
+      lastRemoteRefreshAt = clampedAt;
+    }
+  } else if (msg.type === "cleared") {
+    stopLeader?.();
+    stopLeader = undefined;
+    _resetNotificationState();
+    clearSessionDashboardState();
+    destroyCoordinators();
+    if (!user()?.login) {
+      lastKnownLogin = undefined;
+    }
+    void clearSnapshotIfLogin(msg.prevLogin);
+  }
+});
+
+// Clear dashboard data and stop polling on logout to prevent cross-user data leakage
+onAuthCleared(() => {
+  const prevLogin = lastKnownLogin;
+  lastRemoteRefreshAt = 0;
+  if (prevLogin) {
+    broadcast({ type: "cleared", prevLogin });
+  }
+  stopLeader?.();
+  stopLeader = undefined;
+  clearSessionDashboardState();
+  destroyCoordinators();
+  // Sync lastKnownLogin with the active user (undefined after logout, or the new
+  // login if identity switched while unmounted).
+  queueMicrotask(() => {
+    lastKnownLogin = user()?.login;
+  });
 });
 
 let _targetedPushedEnrichmentDegraded = false;
@@ -466,12 +550,13 @@ async function pollFetch(force = false): Promise<DashboardData> {
     setDashboardData("loading", true);
   }
   const fetchEpoch = identityEpoch();
+  const sessionEpoch = _dashboardSessionEpoch;
   try {
     // Two-phase rendering: phase 1 callback fires with light issues + PRs
     // so the UI renders immediately. Phase 2 (enrichment + workflow runs)
     // arrives when fetchAllData resolves.
     const data = await fetchAllData((lightData) => {
-      if (fetchEpoch !== identityEpoch()) return;
+      if (fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) return;
       // Phase 1: render light issues + PRs immediately — but only on initial
       // load (no cached or previously loaded data). Replacing existing data
       // with phase-1 results causes PR badge flicker and would overwrite
@@ -497,7 +582,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
         });
       }
     }, force);
-    if (fetchEpoch !== identityEpoch()) {
+    if (fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) {
       throw new StaleIdentityError();
     }
     const interrupted = data.rateLimitInterrupted;
@@ -573,7 +658,21 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // Errors are transient and not persisted.
     const snapshotLogin = user()?.login;
     if (snapshotLogin && (!wasInterrupted || hasMergedData || hadPreviousData)) {
-      writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
+      const writePromise = writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
+      if (isLeader()) {
+        void (async () => {
+          const written = await writePromise;
+          if (
+            written &&
+            isLeader() &&
+            fetchEpoch === identityEpoch() &&
+            sessionEpoch === _dashboardSessionEpoch &&
+            user()?.login?.toLowerCase() === snapshotLogin.toLowerCase()
+          ) {
+            broadcast({ type: "refreshed", login: snapshotLogin, at: Date.now() });
+          }
+        })();
+      }
     }
     _targetedPushedEnrichmentDegraded = false;
     // Callers (backfill-error escalation, new-item detection) see only freshly fetched PRs.
@@ -581,7 +680,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
   } catch (err) {
     // A poll started under a previous identity must not touch the current
     // identity's store, token, or error surfaces.
-    if (fetchEpoch !== identityEpoch()) {
+    if (fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) {
       throw err instanceof StaleIdentityError ? err : new StaleIdentityError();
     }
     setDashboardData("loading", false);
@@ -605,7 +704,7 @@ function currentSnapshotState(): DashboardSnapshotState {
 function persistDashboardSnapshot(): void {
   const login = user()?.login;
   if (!login) return;
-  writeSnapshot(currentSnapshotState(), login, "debounced");
+  void writeSnapshot(currentSnapshotState(), login, "debounced");
 }
 
 // Mutates data.issues[].surfacedBy and data.pullRequests[].surfacedBy in-place before merging.
@@ -719,8 +818,11 @@ function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch:
     dismissNotificationBySource(PR_ENRICHMENT_NOTIFICATION_SOURCE);
   }
 
-  const newItems = detectNewItems(data);
-  dispatchNotifications(newItems, config);
+  if (hasFetchedFresh() || isNotificationsInitialized()) {
+    const newItems = detectNewItems(data);
+    dispatchNotifications(newItems, config);
+    broadcastSeen(data);
+  }
 
   const hotTargetedPullRequests = pinRecentlyMutatedPRs(data.pullRequests);
   seedHotSetsFromTargeted({ ...data, pullRequests: hotTargetedPullRequests, workflowRuns: targetedRuns });
@@ -742,6 +844,82 @@ export default function DashboardPage() {
   const [hotPollingPRIds, setHotPollingPRIds] = createSignal<ReadonlySet<number>>(new Set());
   const [hotPollingRunIds, setHotPollingRunIds] = createSignal<ReadonlySet<number>>(new Set());
   const [rlDetail, setRlDetail] = createSignal<string>("Loading...");
+
+  // Keep lastKnownLogin populated without ever clearing it when user() becomes null
+  // so onAuthCleared can still broadcast `cleared` with the previous login.
+  createEffect(() => {
+    const login = user()?.login;
+    if (login) lastKnownLogin = login;
+  });
+
+  async function applyFollowerSnapshot(): Promise<void> {
+    if (isLeader()) return;
+    const login = user()?.login;
+    if (!login) return;
+    const epoch = identityEpoch();
+    const clearGen = _dashboardSessionEpoch;
+    const targetAt = lastRemoteRefreshAt;
+    const snap = await loadSnapshot(login);
+    if (
+      isLeader() ||
+      epoch !== identityEpoch() ||
+      clearGen !== _dashboardSessionEpoch ||
+      user()?.login?.toLowerCase() !== login.toLowerCase()
+    ) {
+      return;
+    }
+    if (!snap) {
+      lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
+      const isStaleVisible =
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        Date.now() - (dashboardData.lastRefreshedAt?.getTime() ?? 0) > REVISIT_THRESHOLD_MS;
+      if (dashboardData.loading || !hasFetchedFresh() || isStaleVisible) {
+        _coordinator()?.manualRefresh();
+      }
+      return;
+    }
+    const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
+    const snapTime = snap.savedAt || snap.lastRefreshedAt?.getTime() || 0;
+    if (currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs) {
+      lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        Date.now() - currentRefreshedMs > REVISIT_THRESHOLD_MS
+      ) {
+        _coordinator()?.manualRefresh();
+      }
+      return;
+    }
+    const workflowRuns = config.enableActions ? snap.workflowRuns : [];
+    realDataCommitted = true;
+    batch(() => {
+      setDashboardData("issues", reconcile(snap.issues, KEYED));
+      setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
+      setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
+      setDashboardData({ loading: false, lastRefreshedAt: snap.lastRefreshedAt });
+    });
+    markSeen(
+      {
+        issueIds: snap.issues.map((i) => i.id),
+        prIds: snap.pullRequests.map((p) => p.id),
+        runIds: workflowRuns.map((r) => r.id),
+      },
+      { markInitialized: true },
+    );
+    rebuildHotSets({
+      issues: snap.issues,
+      pullRequests: snap.pullRequests,
+      workflowRuns,
+      errors: [],
+    });
+    seedCachedDashboardBodies();
+    if (snap.lastRefreshedAt) {
+      _coordinator()?.markExternalRefresh(snap.lastRefreshedAt);
+    }
+    lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
+  }
 
   // Narrow reactivity: extract authMethod so unrelated jira config changes don't recreate the client
   const jiraAuthMethod = createMemo(() => config.jira?.authMethod);
@@ -1026,9 +1204,23 @@ export default function DashboardPage() {
     if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
   });
 
+  const bgIntervalSec = (): number => config.backgroundRefreshInterval ?? 300;
+  const isBackgroundSyncEligible = (): boolean =>
+    config.notifications.enabled && config.refreshInterval !== 0;
+
+  // Keep the follower watchdog armed/disarmed/rescheduled reactively without polling.
+  createEffect(() => {
+    void isBackgroundSyncEligible();
+    void bgIntervalSec();
+    recheckWatchdog();
+  });
+
   onMount(() => {
     document.title = "Dashboard — GitHub Tracker";
     void loadEmojiMap();
+
+    const initialLogin = user()?.login;
+    if (initialLogin) lastKnownLogin = initialLogin;
 
     if (
       !realDataCommitted &&
@@ -1039,9 +1231,17 @@ export default function DashboardPage() {
       const login = user()?.login;
       if (login) {
         const mountEpoch = identityEpoch();
+        const sessionEpoch = _dashboardSessionEpoch;
         void (async () => {
           const snap = await loadSnapshot(login);
-          if (!snap || mountEpoch !== identityEpoch() || realDataCommitted) return;
+          if (
+            !snap ||
+            mountEpoch !== identityEpoch() ||
+            sessionEpoch !== _dashboardSessionEpoch ||
+            realDataCommitted
+          ) {
+            return;
+          }
           batch(() => {
             setDashboardData("issues", reconcile(snap.issues, KEYED));
             setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
@@ -1053,6 +1253,17 @@ export default function DashboardPage() {
       }
     }
 
+    const hasUnappliedFreshRemoteRefresh = (): boolean => {
+      if (isLeader() || lastRemoteRefreshAt <= lastAppliedRemoteRefreshAt) return false;
+      const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
+      if (lastRemoteRefreshAt < currentRefreshedMs) return false;
+      const elapsed = Date.now() - lastRemoteRefreshAt;
+      const maxWindowMs = isBackgroundSyncEligible()
+        ? 2 * bgIntervalSec() * 1000
+        : REVISIT_THRESHOLD_MS;
+      return elapsed >= 0 && elapsed <= maxWindowMs;
+    };
+
     if (!_coordinator()) {
       _setCoordinator(createPollCoordinator(() => config.refreshInterval, pollFetch, {
         onOutagePaused: () => {
@@ -1061,6 +1272,10 @@ export default function DashboardPage() {
         onRateLimitPaused: () => {
           if (dashboardData.loading) setDashboardData("loading", false);
         },
+        getBackgroundInterval: bgIntervalSec,
+        isBackgroundEligible: () => isLeader() && isBackgroundSyncEligible(),
+        shouldSkipCatchUp: hasUnappliedFreshRemoteRefresh,
+        onPollComplete: broadcastSeen,
       }));
     }
 
@@ -1076,6 +1291,11 @@ export default function DashboardPage() {
         },
         () => _coordinator()?.isRefreshing() ?? false,
         handleTargetedData,
+        {
+          shouldPauseWhenHidden: () =>
+            !isLeader() || !isBackgroundSyncEligible() || !hasFetchedFresh(),
+          getSessionEpoch: () => _dashboardSessionEpoch,
+        },
       ));
     }
 
@@ -1174,19 +1394,39 @@ export default function DashboardPage() {
       fetchJiraAssigned().catch(handleJiraError);
     }
 
+    // Start leader election after coordinators are created so the reactive poll
+    // effect observes leadership transitions immediately.
+    stopLeader?.();
+    stopLeader = startLeaderElection({
+      onBecomeLeader: () => {
+        lastRemoteRefreshAt = 0;
+      },
+      getHeartbeatTimeoutMs: () =>
+        Math.max(3 * HEARTBEAT_INTERVAL_MS, Math.round((3 * bgIntervalSec() * 1000) / 5)),
+      getLogin: () => user()?.login,
+      getLastKnownLogin: () => lastKnownLogin,
+      isWatchdogEligible: isBackgroundSyncEligible,
+    });
+
+    const handleFollowerVisibility = (): void => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        hasUnappliedFreshRemoteRefresh()
+      ) {
+        void applyFollowerSnapshot();
+      }
+    };
+    document.addEventListener("visibilitychange", handleFollowerVisibility);
+
     // Wall-clock tick keeps relative time displays fresh between full poll cycles.
     const clockInterval = setInterval(() => setClockTick((t) => t + 1), 60_000);
 
     onCleanup(() => {
-      const coord = _coordinator();
-      const hotCoord = _hotCoordinator();
-      const eventsCoord = _eventsCoordinator();
-      coord?.destroy();
-      if (_coordinator() === coord) _setCoordinator(null);
-      hotCoord?.destroy();
-      if (_hotCoordinator() === hotCoord) _setHotCoordinator(null);
-      eventsCoord?.destroy();
-      if (_eventsCoordinator() === eventsCoord) _setEventsCoordinator(null);
+      document.removeEventListener("visibilitychange", handleFollowerVisibility);
+      stopLeader?.();
+      stopLeader = undefined;
+      destroyCoordinators();
       clearHotSets();
       clearInterval(clockInterval);
     });
@@ -1550,7 +1790,8 @@ export default function DashboardPage() {
   // Jira assigned issues poll: fires after each GitHub full refresh cycle
   createEffect(on(
     () => _coordinator()?.lastRefreshAt(),
-    () => {
+    (lastRefresh) => {
+      if (!lastRefresh) return;
       if (!config.jira?.enabled || !isJiraAuthenticated()) return;
       if (Date.now() - lastJiraFetchStartedAt < 20_000) return;
       fetchJiraAssigned().catch(handleJiraError);

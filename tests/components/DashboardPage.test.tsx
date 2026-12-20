@@ -59,6 +59,7 @@ vi.mock("../../src/app/lib/dashboard-snapshot", () => ({
   writeSnapshot: vi.fn(),
   flushSnapshot: vi.fn().mockResolvedValue(undefined),
   clearSnapshot: vi.fn().mockResolvedValue(undefined),
+  clearSnapshotIfLogin: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../../src/app/services/jira-client", () => ({
@@ -91,6 +92,9 @@ vi.mock("../../src/app/services/github", () => ({
 vi.mock("../../src/app/lib/notifications", () => ({
   detectNewItems: vi.fn(() => []),
   dispatchNotifications: vi.fn(),
+  setNotifierGate: vi.fn(),
+  markSeen: vi.fn(),
+  isNotificationsInitialized: vi.fn(() => false),
   _resetNotificationState: vi.fn(),
 }));
 
@@ -202,6 +206,7 @@ beforeEach(async () => {
           isRefreshing: () => false,
           lastRefreshAt: () => null,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       }
@@ -1038,6 +1043,7 @@ describe("DashboardPage — data flow", () => {
       isRefreshing: () => true,
       lastRefreshAt: () => null,
       manualRefresh: vi.fn(),
+      markExternalRefresh: vi.fn(),
       destroy: vi.fn(),
     });
     // fetchAllData never resolves
@@ -1110,6 +1116,7 @@ describe("DashboardPage — onAuthCleared integration", () => {
           isRefreshing: () => false,
           lastRefreshAt: () => null,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: mockDestroy,
         };
       }
@@ -3186,7 +3193,7 @@ describe("DashboardPage — dependency exclusions", () => {
     vi.mocked(pollService.createPollCoordinator).mockImplementation((_getInterval, fetchAll) => {
       const [lastRefreshAt, setLastRefreshAt] = createSignal<Date | null>(null);
       void fetchAll().then(() => setLastRefreshAt(new Date())).catch(() => {});
-      return { isRefreshing: () => false, lastRefreshAt, manualRefresh: vi.fn(), destroy: vi.fn() };
+      return { isRefreshing: () => false, lastRefreshAt, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
     });
 
     render(() => <DashboardPage />);
@@ -3348,7 +3355,7 @@ describe("DashboardPage — pruneJiraCustomOrder on refresh", () => {
       createPollCoordinator: vi.fn().mockImplementation(
         (_getInterval: unknown, fetchAll: () => Promise<DashboardData>) => {
           void fetchAll().catch(() => {});
-          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), destroy: vi.fn() };
+          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
         }
       ),
       createHotPollCoordinator: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
@@ -4021,7 +4028,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       createPollCoordinator: vi.fn().mockImplementation(
         (_getInterval: unknown, fetchAll: () => Promise<DashboardData>) => {
           void fetchAll().catch(() => {});
-          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), destroy: vi.fn() };
+          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
         }
       ),
       createHotPollCoordinator: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
@@ -4129,7 +4136,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       createPollCoordinator: vi.fn().mockImplementation(
         (_getInterval: unknown, fetchAll: () => Promise<DashboardData>) => {
           void fetchAll().catch(() => {});
-          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), destroy: vi.fn() };
+          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
         }
       ),
       createHotPollCoordinator: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
@@ -4249,7 +4256,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       createPollCoordinator: vi.fn().mockImplementation(
         (_getInterval: unknown, fetchAll: () => Promise<DashboardData>) => {
           void fetchAll().catch(() => {});
-          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), destroy: vi.fn() };
+          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
         }
       ),
       createHotPollCoordinator: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
@@ -4467,6 +4474,7 @@ describe("DashboardPage — PR approval integration", () => {
           isRefreshing: () => false,
           lastRefreshAt: () => null,
           manualRefresh: manualRefreshSpy,
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       }
@@ -5987,6 +5995,7 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
         isRefreshing: () => false,
         lastRefreshAt,
         manualRefresh: vi.fn(),
+        markExternalRefresh: vi.fn(),
         destroy: vi.fn(),
       };
     });
@@ -6671,6 +6680,7 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
           isRefreshing: () => true,
           lastRefreshAt,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       }),
@@ -6798,6 +6808,7 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
           isRefreshing: () => false,
           lastRefreshAt,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       }),
@@ -6957,6 +6968,7 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
         isRefreshing: isRefreshingSig,
         lastRefreshAt,
         manualRefresh: vi.fn(),
+        markExternalRefresh: vi.fn(),
         destroy: vi.fn(),
       };
     });
@@ -7016,7 +7028,7 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
       };
       capturedFetchAll = wrappedFetchAll;
       void wrappedFetchAll().catch(() => {});
-      return { isRefreshing: isRefreshingSig, lastRefreshAt, manualRefresh: vi.fn(), destroy: vi.fn() };
+      return { isRefreshing: isRefreshingSig, lastRefreshAt, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
     });
 
     render(() => <DashboardPage />);
@@ -7042,6 +7054,7 @@ describe("DashboardPage — dashboardBodies caching and cooldown", () => {
           isRefreshing: () => true,
           lastRefreshAt: () => null,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       }),
@@ -7778,6 +7791,7 @@ describe("DashboardPage — identity-scoped snapshot and identityEpoch guards", 
         isRefreshing: () => false,
         lastRefreshAt: () => null,
         manualRefresh: vi.fn(),
+        markExternalRefresh: vi.fn(),
         destroy: vi.fn(),
       };
     });
@@ -8402,6 +8416,7 @@ describe("DashboardPage — identity-scoped snapshot and identityEpoch guards", 
         isRefreshing: () => false,
         lastRefreshAt: lastRefreshAtSig,
         manualRefresh: vi.fn(),
+        markExternalRefresh: vi.fn(),
         destroy: vi.fn(),
       };
     });
@@ -8584,6 +8599,7 @@ describe("DashboardPage — GitHub API outage pause & recovery", () => {
         isRefreshing: () => false,
         lastRefreshAt: lastRefreshSig,
         manualRefresh: vi.fn(),
+        markExternalRefresh: vi.fn(),
         destroy: vi.fn(),
       };
     });
@@ -8619,6 +8635,7 @@ describe("DashboardPage — GitHub API outage pause & recovery", () => {
           isRefreshing: () => false,
           lastRefreshAt: () => null,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       },
@@ -8651,6 +8668,7 @@ describe("DashboardPage — GitHub API outage pause & recovery", () => {
           isRefreshing: () => false,
           lastRefreshAt: () => null,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       },
@@ -8687,6 +8705,7 @@ describe("DashboardPage — GitHub API outage pause & recovery", () => {
           isRefreshing: () => false,
           lastRefreshAt: () => null,
           manualRefresh: vi.fn(),
+          markExternalRefresh: vi.fn(),
           destroy: vi.fn(),
         };
       },
