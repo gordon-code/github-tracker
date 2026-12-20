@@ -8,7 +8,6 @@ export const MAX_MESSAGE_BYTES = 96 * 1024;
 export const MAX_SEEN_IDS = 1_500;
 export const MAX_MESSAGES_PER_SECOND = 10;
 
-const WATCHDOG_RECHECK_MS = 30_000;
 const RATE_WINDOW_MS = 1_000;
 
 const NonEmptyStringSchema = z.string().check(z.minLength(1), z.maxLength(256));
@@ -54,9 +53,9 @@ export interface LeaderElectionOptions {
 export interface BackgroundPollController {
   isLeader: () => boolean;
   startLeaderElection: (options: LeaderElectionOptions) => () => void;
+  recheckWatchdog: () => void;
   broadcast: (msg: SyncMessage) => void;
   onMessage: (handler: (msg: SyncMessage) => void) => () => void;
-  _rebindChannelForTests: () => void;
   _resetForTests: () => void;
 }
 
@@ -385,11 +384,6 @@ export function createBackgroundPollController(): BackgroundPollController {
     const timeoutMs = Math.max(0, opts.getHeartbeatTimeoutMs());
     if (!opts.isWatchdogEligible()) {
       eligibleSince = null;
-      const delay = Math.min(WATCHDOG_RECHECK_MS, Math.max(1, timeoutMs));
-      watchdogTimer = setTimeout(() => {
-        watchdogTimer = null;
-        scheduleWatchdog();
-      }, delay);
       return;
     }
 
@@ -513,11 +507,9 @@ export function createBackgroundPollController(): BackgroundPollController {
     return stop;
   }
 
-  function _rebindChannelForTests(): void {
-    channel = null;
-    if (handlers.size > 0) {
-      ensureChannel();
-    }
+  function recheckWatchdog(): void {
+    if (electionStopped || inBfcache || isLeader() || activeOptions === null) return;
+    scheduleWatchdog();
   }
 
   function _resetForTests(): void {
@@ -548,9 +540,9 @@ export function createBackgroundPollController(): BackgroundPollController {
   return {
     isLeader,
     startLeaderElection,
+    recheckWatchdog,
     broadcast,
     onMessage,
-    _rebindChannelForTests,
     _resetForTests,
   };
 }
@@ -559,12 +551,9 @@ const defaultController = createBackgroundPollController();
 
 export const isLeader = defaultController.isLeader;
 export const startLeaderElection = defaultController.startLeaderElection;
+export const recheckWatchdog = defaultController.recheckWatchdog;
 export const broadcast = defaultController.broadcast;
 export const onMessage = defaultController.onMessage;
-
-export function _rebindBackgroundPollChannelForTests(): void {
-  defaultController._rebindChannelForTests();
-}
 
 export function _resetBackgroundPollForTests(): void {
   defaultController._resetForTests();

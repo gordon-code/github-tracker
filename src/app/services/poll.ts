@@ -1584,7 +1584,7 @@ export function createEventsPollCoordinator(
   getTrackedRepoNames: () => Set<string>,
   isFullRefreshing: () => boolean,
   onTargetedData: (data: DashboardData, affectedRepos: string[], epoch: number) => void,
-  options?: { shouldPauseWhenHidden?: () => boolean },
+  options?: { shouldPauseWhenHidden?: () => boolean; getSessionEpoch?: () => number },
 ): { destroy: () => void } {
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   let chainGeneration = 0;
@@ -1659,10 +1659,15 @@ export function createEventsPollCoordinator(
     }
 
     const cycleEpoch = identityEpoch();
+    const cycleSessionEpoch = options?.getSessionEpoch?.();
 
     try {
       const { events, changed } = await fetchUserEvents(octokit, username);
-      if (myGeneration !== chainGeneration || cycleEpoch !== identityEpoch()) return;
+      if (
+        myGeneration !== chainGeneration ||
+        cycleEpoch !== identityEpoch() ||
+        options?.getSessionEpoch?.() !== cycleSessionEpoch
+      ) return;
 
       const trackedRepoNames = getTrackedRepoNames();
       const newSummaries = changed && events.length > 0
@@ -1697,7 +1702,11 @@ export function createEventsPollCoordinator(
       const preGeneration = getHotPollGeneration();
 
       const data = await fetchTargetedRepoData(repoSummaries);
-      if (myGeneration !== chainGeneration || cycleEpoch !== identityEpoch()) return;
+      if (
+        myGeneration !== chainGeneration ||
+        cycleEpoch !== identityEpoch() ||
+        options?.getSessionEpoch?.() !== cycleSessionEpoch
+      ) return;
 
       if (preGeneration !== getHotPollGeneration()) {
         consecutiveFailures = 0;
@@ -1715,7 +1724,11 @@ export function createEventsPollCoordinator(
       onTargetedData(data, affectedRepos, cycleEpoch);
       consecutiveFailures = 0;
     } catch (err) {
-      if (myGeneration !== chainGeneration || cycleEpoch !== identityEpoch()) return;
+      if (
+        myGeneration !== chainGeneration ||
+        cycleEpoch !== identityEpoch() ||
+        options?.getSessionEpoch?.() !== cycleSessionEpoch
+      ) return;
       if (isUnauthorizedError(err) && isGitHubApiOutage()) {
         schedule(myGeneration, EVENTS_POLL_INTERVAL_MS);
         return;

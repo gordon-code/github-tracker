@@ -39,6 +39,7 @@ import { loadSnapshot, writeSnapshot, clearSnapshotIfLogin, type DashboardSnapsh
 import {
   isLeader,
   startLeaderElection,
+  recheckWatchdog,
   broadcast,
   onMessage,
   HEARTBEAT_INTERVAL_MS,
@@ -707,8 +708,7 @@ function persistDashboardSnapshot(): void {
 
 // Mutates data.issues[].surfacedBy and data.pullRequests[].surfacedBy in-place before merging.
 function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch: number): void {
-  const sessionEpoch = _dashboardSessionEpoch;
-  if (epoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) return;
+  if (epoch !== identityEpoch()) return;
   const affectedSet = new Set(affectedRepos.map(r => r.toLowerCase()));
   const currentIssues = unwrap(dashboardData.issues);
   const currentPRs = unwrap(dashboardData.pullRequests);
@@ -817,7 +817,6 @@ function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch:
     dismissNotificationBySource(PR_ENRICHMENT_NOTIFICATION_SOURCE);
   }
 
-  if (sessionEpoch !== _dashboardSessionEpoch) return;
   if (hasFetchedFresh() || isNotificationsInitialized()) {
     const newItems = detectNewItems(data);
     dispatchNotifications(newItems, config);
@@ -870,7 +869,11 @@ export default function DashboardPage() {
     }
     if (!snap) {
       lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
-      if (dashboardData.loading || !hasFetchedFresh()) {
+      const isStaleVisible =
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        Date.now() - (dashboardData.lastRefreshedAt?.getTime() ?? 0) > REVISIT_THRESHOLD_MS;
+      if (dashboardData.loading || !hasFetchedFresh() || isStaleVisible) {
         _coordinator()?.manualRefresh();
       }
       return;
@@ -1192,6 +1195,17 @@ export default function DashboardPage() {
     if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
   });
 
+  const bgIntervalSec = (): number => config.backgroundRefreshInterval ?? 300;
+  const isBackgroundSyncEligible = (): boolean =>
+    config.notifications.enabled && config.refreshInterval !== 0;
+
+  // Keep the follower watchdog armed/disarmed/rescheduled reactively without polling.
+  createEffect(() => {
+    void isBackgroundSyncEligible();
+    void bgIntervalSec();
+    recheckWatchdog();
+  });
+
   onMount(() => {
     document.title = "Dashboard — GitHub Tracker";
     void loadEmojiMap();
@@ -1230,9 +1244,6 @@ export default function DashboardPage() {
       }
     }
 
-    const bgIntervalSec = (): number => config.backgroundRefreshInterval ?? 300;
-    const isBackgroundSyncEligible = (): boolean =>
-      config.notifications.enabled && config.refreshInterval !== 0;
     const hasUnappliedFreshRemoteRefresh = (): boolean => {
       if (isLeader() || lastRemoteRefreshAt <= lastAppliedRemoteRefreshAt) return false;
       const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
@@ -1274,6 +1285,7 @@ export default function DashboardPage() {
         {
           shouldPauseWhenHidden: () =>
             !isLeader() || !isBackgroundSyncEligible() || !hasFetchedFresh(),
+          getSessionEpoch: () => _dashboardSessionEpoch,
         },
       ));
     }

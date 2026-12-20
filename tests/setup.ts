@@ -119,16 +119,6 @@ function resetTestBroadcastChannels(): void {
   activeTestChannels.clear();
 }
 
-export function resetBroadcastChannels(): void {
-  for (const peers of Array.from(broadcastChannelRegistry.values())) {
-    for (const channel of Array.from(peers)) {
-      channel.close();
-    }
-  }
-  activeTestChannels.clear();
-  broadcastChannelRegistry.clear();
-}
-
 export function getOpenBroadcastChannelCount(name?: string): number {
   if (name !== undefined) {
     return broadcastChannelRegistry.get(name)?.size ?? 0;

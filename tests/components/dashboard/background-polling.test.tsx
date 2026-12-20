@@ -60,6 +60,8 @@ interface SimulatedTab {
   capturedOnPollComplete: (() => ((data: DashboardData) => void) | undefined);
   capturedShouldSkipCatchUp: (() => (() => boolean) | undefined);
   capturedShouldPauseWhenHidden: (() => (() => boolean) | undefined);
+  capturedOnTargetedData: (() => ((data: DashboardData, affectedRepos: string[], epoch: number) => void) | undefined);
+  getCurrentEpoch: () => number;
   markExternalRefreshSpy: ReturnType<typeof vi.fn>;
 }
 
@@ -155,6 +157,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     let activeOnPollComplete: ((data: DashboardData) => void) | undefined;
     let activeShouldSkipCatchUp: (() => boolean) | undefined;
     let activeShouldPauseWhenHidden: (() => boolean) | undefined;
+    let activeOnTargetedData: ((data: DashboardData, affectedRepos: string[], epoch: number) => void) | undefined;
     const markExternalRefreshSpy = vi.fn();
     const authClearCallbacks: Array<() => void> = [];
 
@@ -315,9 +318,10 @@ describe("DashboardPage multi-tab background polling integration", () => {
             _getUsername: () => string,
             _getTrackedRepoNames: () => Set<string>,
             _isFullRefreshing: () => boolean,
-            _onTargetedData: unknown,
+            onTargetedData: (data: DashboardData, affectedRepos: string[], epoch: number) => void,
             opts?: { shouldPauseWhenHidden?: () => boolean },
           ) => {
+            activeOnTargetedData = onTargetedData;
             activeShouldPauseWhenHidden = opts?.shouldPauseWhenHidden;
             return { destroy: vi.fn() };
           },
@@ -388,6 +392,8 @@ describe("DashboardPage multi-tab background polling integration", () => {
       capturedOnPollComplete: () => activeOnPollComplete,
       capturedShouldSkipCatchUp: () => activeShouldSkipCatchUp,
       capturedShouldPauseWhenHidden: () => activeShouldPauseWhenHidden,
+      capturedOnTargetedData: () => activeOnTargetedData,
+      getCurrentEpoch: () => currentEpoch,
       markExternalRefreshSpy,
     };
 
@@ -1024,5 +1030,400 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(writeSnapshotSpy).not.toHaveBeenCalled();
     expect(await tabB.snapshot.loadSnapshot("alice")).toBeNull();
     expect(containerB.textContent).not.toContain("Stale Post-Clear Issue");
+  });
+
+  it("handleTargetedData skips notifications and seen broadcast before initial seed/fetch", async () => {
+    setDocumentVisibility("visible");
+    const tab = await createTab("alice");
+    const observer = await createTab("alice");
+    tab.mount();
+    observer.mount();
+    await flushAsync();
+
+    const seenMessages: SyncMessage[] = [];
+    observer.bgPoll.onMessage((m) => {
+      if (m.type === "seen") seenMessages.push(m);
+    });
+
+    expect(tab.notifications.isNotificationsInitialized()).toBe(false);
+    const onTargetedData = tab.capturedOnTargetedData();
+    expect(onTargetedData).toBeDefined();
+
+    onTargetedData!(
+      {
+        issues: [makeIssue({ id: 501, title: "Unseeded Targeted Issue", repoFullName: "org/repo" })],
+        pullRequests: [],
+        workflowRuns: [],
+        errors: [],
+      },
+      ["org/repo"],
+      tab.getCurrentEpoch(),
+    );
+    await flushAsync();
+
+    expect(notificationsFired).toHaveLength(0);
+    expect(seenMessages).toHaveLength(0);
+  });
+
+  it("handleTargetedData notifies and broadcasts seen when notifications are initialized via follower snapshot", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+
+    const seenMessages: SyncMessage[] = [];
+    leader.bgPoll.onMessage((m) => {
+      if (m.type === "seen") seenMessages.push(m);
+    });
+
+    const baselineIssue = makeIssue({ id: 601, title: "Baseline Snapshot", repoFullName: "org/repo" });
+    leader.setFetchResult({
+      issues: [baselineIssue],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await leader.triggerPoll();
+    await leader.snapshot.flushSnapshot();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    // Follower adopts snapshot while becoming visible (hasFetchedFresh stays false, initialized flips true)
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(follower.notifications.isNotificationsInitialized()).toBe(true);
+    });
+    seenMessages.length = 0;
+
+    const onTargetedData = follower.capturedOnTargetedData();
+    expect(onTargetedData).toBeDefined();
+    onTargetedData!(
+      {
+        issues: [
+          baselineIssue,
+          makeIssue({ id: 602, title: "Targeted After Snapshot", repoFullName: "org/repo" }),
+        ],
+        pullRequests: [],
+        workflowRuns: [],
+        errors: [],
+      },
+      ["org/repo"],
+      follower.getCurrentEpoch(),
+    );
+    await flushAsync();
+
+    expect(notificationsFired).toHaveLength(1);
+    expect(notificationsFired[0].title).toContain("Targeted After Snapshot");
+    expect(seenMessages).toEqual([
+      {
+        type: "seen",
+        login: "alice",
+        issueIds: [601, 602],
+        prIds: [],
+        runIds: [],
+      },
+    ]);
+  });
+
+  it("handleTargetedData drops calls with a stale identityEpoch without mutating store or notifying", async () => {
+    setDocumentVisibility("visible");
+    const tab = await createTab("alice");
+    const observer = await createTab("alice");
+    const { container } = tab.mount();
+    observer.mount();
+    await flushAsync();
+
+    const seenMessages: SyncMessage[] = [];
+    observer.bgPoll.onMessage((m) => {
+      if (m.type === "seen") seenMessages.push(m);
+    });
+
+    // Seed with baseline poll so hasFetchedFresh is true
+    tab.setFetchResult({
+      issues: [makeIssue({ id: 701, title: "Existing Item", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await tab.triggerPoll();
+    seenMessages.length = 0;
+
+    const onTargetedData = tab.capturedOnTargetedData();
+    expect(onTargetedData).toBeDefined();
+    onTargetedData!(
+      {
+        issues: [makeIssue({ id: 702, title: "Stale Epoch Issue", repoFullName: "org/repo" })],
+        pullRequests: [],
+        workflowRuns: [],
+        errors: [],
+      },
+      ["org/repo"],
+      tab.getCurrentEpoch() + 99,
+    );
+    await flushAsync();
+
+    expect(notificationsFired).toHaveLength(0);
+    expect(seenMessages).toHaveLength(0);
+    const expandBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("org/repo"),
+    );
+    expandBtn?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Existing Item");
+    });
+    expect(container.textContent).not.toContain("Stale Epoch Issue");
+  });
+
+  it("applyFollowerSnapshot falls back to manualRefresh when loadSnapshot returns null for uninitialized or stale visible follower", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+
+    const loadSpy = vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValue(null);
+
+    // Case 1: !hasFetchedFresh() -> triggers manualRefresh and clears skip flag
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+    follower.resetFetchCount();
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(follower.getFetchCount()).toBe(1);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+    });
+
+    // Case 2: hasFetchedFresh() === true and refreshed < 2 min ago -> skips unnecessary manualRefresh
+    dispatchVisibility("hidden");
+    await flushAsync();
+    const baseNow = Date.now();
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow + 30_000);
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: baseNow + 25_000 });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+    follower.resetFetchCount();
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledTimes(2);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+    });
+    expect(follower.getFetchCount()).toBe(0);
+
+    // Case 3: hasFetchedFresh() === true and lastRefreshedAt > 2 min ago -> triggers manualRefresh
+    dispatchVisibility("hidden");
+    await flushAsync();
+    const staleAt = baseNow + 2 * 60 * 1000 + 5_000;
+    dateNowSpy.mockReturnValue(staleAt);
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: staleAt - 1_000 });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+    follower.resetFetchCount();
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledTimes(3);
+      expect(follower.getFetchCount()).toBe(1);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+    });
+  });
+
+  it("applyFollowerSnapshot preserves local data when snapshot is older than dashboardData.lastRefreshedAt", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    leader.mount();
+    const { container: followerContainer } = follower.mount();
+    await flushAsync();
+
+    follower.setFetchResult({
+      issues: [makeIssue({ id: 801, title: "Newer Local Issue", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await follower.triggerPoll();
+
+    const olderMs = Date.now() - 60_000;
+    vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValue({
+      _v: 1,
+      login: "alice",
+      savedAt: olderMs,
+      issues: [makeIssue({ id: 802, title: "Older Snapshot Issue", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      lastRefreshedAt: new Date(olderMs),
+    });
+
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    dispatchVisibility("visible");
+    await flushAsync();
+
+    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+    const expandBtn = Array.from(followerContainer.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("org/repo"),
+    );
+    expandBtn?.click();
+    await vi.waitFor(() => {
+      expect(followerContainer.textContent).toContain("Newer Local Issue");
+    });
+    expect(followerContainer.textContent).not.toContain("Older Snapshot Issue");
+  });
+
+  it("applyFollowerSnapshot discards a resolved snapshot if promoted to leader while loadSnapshot is suspended", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    const { unmount: unmountLeader } = leader.mount();
+    const { container: followerContainer } = follower.mount();
+    await flushAsync();
+
+    let resolveSnap!: (value: Awaited<ReturnType<typeof follower.snapshot.loadSnapshot>>) => void;
+    vi.spyOn(follower.snapshot, "loadSnapshot").mockImplementation(
+      () => new Promise((resolve) => { resolveSnap = resolve; }),
+    );
+
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    dispatchVisibility("visible");
+    await flushAsync();
+
+    // Leader exits -> follower is promoted while loadSnapshot is suspended
+    unmountLeader();
+    await flushAsync();
+    expect(follower.bgPoll.isLeader()).toBe(true);
+
+    resolveSnap({
+      _v: 1,
+      login: "alice",
+      savedAt: Date.now(),
+      issues: [makeIssue({ id: 901, title: "Discarded On Promotion", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      lastRefreshedAt: new Date(),
+    });
+    await flushAsync();
+
+    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+    expect(followerContainer.textContent).not.toContain("Discarded On Promotion");
+  });
+
+  it("applyFollowerSnapshot discards a resolved snapshot if cross-tab cleared arrives while loadSnapshot is suspended", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    leader.mount();
+    const { container: followerContainer } = follower.mount();
+    await flushAsync();
+
+    let resolveSnap!: (value: Awaited<ReturnType<typeof follower.snapshot.loadSnapshot>>) => void;
+    vi.spyOn(follower.snapshot, "loadSnapshot").mockImplementation(
+      () => new Promise((resolve) => { resolveSnap = resolve; }),
+    );
+
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    dispatchVisibility("visible");
+    await flushAsync();
+
+    // Cross-tab cleared arrives while loadSnapshot is suspended
+    leader.triggerClearAuth();
+    await flushAsync();
+
+    resolveSnap({
+      _v: 1,
+      login: "alice",
+      savedAt: Date.now(),
+      issues: [makeIssue({ id: 902, title: "Discarded On Clear", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      lastRefreshedAt: new Date(),
+    });
+    await flushAsync();
+
+    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+    expect(followerContainer.textContent).not.toContain("Discarded On Clear");
+  });
+
+  it("leader suppresses refreshed broadcast when writeSnapshot resolves false", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(true);
+
+    const refreshedMessages: SyncMessage[] = [];
+    follower.bgPoll.onMessage((m) => {
+      if (m.type === "refreshed") refreshedMessages.push(m);
+    });
+
+    vi.spyOn(leader.snapshot, "writeSnapshot").mockResolvedValue(false);
+    leader.setFetchResult({
+      issues: [makeIssue({ id: 1001, title: "Write Failed Issue", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await leader.triggerPoll();
+    await flushAsync();
+
+    expect(refreshedMessages).toHaveLength(0);
+    expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+  });
+
+  it("leader suppresses refreshed broadcast if it loses leadership before writeSnapshot resolves", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    const { unmount: unmountLeader } = leader.mount();
+    follower.mount();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(true);
+
+    const refreshedMessages: SyncMessage[] = [];
+    follower.bgPoll.onMessage((m) => {
+      if (m.type === "refreshed") refreshedMessages.push(m);
+    });
+
+    let resolveWrite!: (written: boolean) => void;
+    vi.spyOn(leader.snapshot, "writeSnapshot").mockImplementation(
+      () => new Promise<boolean>((resolve) => { resolveWrite = resolve; }),
+    );
+    leader.setFetchResult({
+      issues: [makeIssue({ id: 1002, title: "Demoted Before Commit", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await leader.triggerPoll();
+
+    // Leader unmounts (loses leadership) before writeSnapshot resolves true
+    unmountLeader();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(false);
+
+    resolveWrite(true);
+    await flushAsync();
+
+    expect(refreshedMessages).toHaveLength(0);
   });
 });

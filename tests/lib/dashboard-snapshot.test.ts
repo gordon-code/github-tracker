@@ -276,12 +276,12 @@ describe("dashboard-snapshot", () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    void writeSnapshot(
+    const debouncedPromise = writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 1, title: "Debounced" })] }),
       "alice",
       "debounced",
     );
-    void writeSnapshot(
+    const immediatePromise = writeSnapshot(
       makeSampleState({ issues: [makeIssue({ id: 2, title: "Immediate" })] }),
       "alice",
       "immediate",
@@ -293,6 +293,8 @@ describe("dashboard-snapshot", () => {
     // Advance only past setTimeout(0), not DEBOUNCE_MS
     await vi.advanceTimersByTimeAsync(10);
     vi.useRealTimers();
+    await expect(debouncedPromise).resolves.toBe(false);
+    await expect(immediatePromise).resolves.toBe(true);
     await vi.waitFor(() => {
       expect(putCount()).toBe(1);
     });
@@ -341,7 +343,7 @@ describe("dashboard-snapshot", () => {
       "../../src/app/lib/dashboard-snapshot"
     );
 
-    void writeSnapshot(makeSampleState(), "alice", "debounced");
+    const writePromise = writeSnapshot(makeSampleState(), "alice", "debounced");
     const flushPromise = flushSnapshot();
 
     // While flushSnapshot is suspended awaiting getDb(), clearSnapshot runs synchronously
@@ -351,6 +353,7 @@ describe("dashboard-snapshot", () => {
     resolveOpenDb();
     await Promise.all([flushPromise, clearPromise]);
 
+    await expect(writePromise).resolves.toBe(false);
     expect(putCalls).toBe(0);
     expect(await loadSnapshot("alice")).toBeNull();
   });

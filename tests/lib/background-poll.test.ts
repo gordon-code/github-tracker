@@ -1006,4 +1006,176 @@ describe("background-poll", () => {
     expect(lost1).not.toHaveBeenCalled();
     expect(lost2).not.toHaveBeenCalled();
   });
+
+  it("schedules zero watchdog timers while ineligible and arms/disarms on recheckWatchdog()", async () => {
+    const silentLeader = makeTab();
+    const follower = makeTab();
+    let eligible = false;
+    const timeoutMs = 3 * HEARTBEAT_INTERVAL_MS;
+
+    const stopLeader = silentLeader.startLeaderElection({
+      getHeartbeatTimeoutMs: () => timeoutMs,
+      getLogin: () => undefined,
+      isWatchdogEligible: () => false,
+    });
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    const stopFollower = follower.startLeaderElection({
+      getHeartbeatTimeoutMs: () => timeoutMs,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => eligible,
+    });
+
+    await flushMicrotasks();
+    expect(silentLeader.isLeader()).toBe(true);
+    expect(follower.isLeader()).toBe(false);
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+
+    // Advancing time while ineligible never wakes a watchdog timer or steals
+    await vi.advanceTimersByTimeAsync(10 * HEARTBEAT_INTERVAL_MS);
+    await flushMicrotasks();
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    expect(follower.isLeader()).toBe(false);
+    expect(fakeLocks.calls.some((c) => c.options.steal === true)).toBe(false);
+
+    // Flipping eligibility to true and calling recheckWatchdog() arms the watchdog
+    eligible = true;
+    follower.recheckWatchdog();
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+
+    // Flipping back to false and calling recheckWatchdog() disarms it without stealing
+    eligible = false;
+    follower.recheckWatchdog();
+    await vi.advanceTimersByTimeAsync(timeoutMs * 2);
+    await flushMicrotasks();
+    expect(follower.isLeader()).toBe(false);
+    expect(fakeLocks.calls.some((c) => c.options.steal === true)).toBe(false);
+
+    // Re-arming and letting timeoutMs elapse steals leadership
+    eligible = true;
+    follower.recheckWatchdog();
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    await flushMicrotasks();
+    expect(follower.isLeader()).toBe(true);
+    expect(silentLeader.isLeader()).toBe(false);
+
+    stopLeader();
+    stopFollower();
+  });
+
+  it("logs a warning when an onMessage listener throws while still delivering to other listeners", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const tab = makeTab();
+    const stop = tab.startLeaderElection({
+      getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => true,
+    });
+    const received: SyncMessage[] = [];
+    const error = new Error("listener boom");
+    const unsub1 = tab.onMessage(() => {
+      throw error;
+    });
+    const unsub2 = tab.onMessage((msg) => {
+      received.push(msg);
+    });
+
+    const sender = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    send(sender, { type: "refreshed", login: "alice", at: 123 });
+    await flushMicrotasks();
+
+    expect(warnSpy).toHaveBeenCalledWith("[background-poll] Sync message handler failed:", error);
+    expect(received).toEqual([{ type: "refreshed", login: "alice", at: 123 }]);
+
+    sender.close();
+    unsub1();
+    unsub2();
+    stop();
+  });
+
+  it("immediately re-queues requestNormalLock() without warning when an ungranted lock request is externally aborted", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const origRequest = fakeLocks.request.bind(fakeLocks);
+    let abortFirst = true;
+    vi.spyOn(fakeLocks, "request").mockImplementation(
+      (
+        name: string,
+        optionsOrCallback: LockOptions | LockGrantedCallback<unknown>,
+        maybeCallback?: LockGrantedCallback<unknown>,
+      ) => {
+        if (abortFirst) {
+          abortFirst = false;
+          return Promise.reject(new DOMException("External abort", "AbortError"));
+        }
+        const opts = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+        const cb = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback!;
+        return origRequest(name, opts, cb);
+      },
+    );
+
+    const tab = makeTab();
+    const stop = tab.startLeaderElection({
+      getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => true,
+    });
+
+    await flushMicrotasks();
+
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(fakeLocks.request).toHaveBeenCalledTimes(2);
+    expect(tab.isLeader()).toBe(true);
+
+    stop();
+  });
+
+  it("releases and restores leadership and heartbeats across bfcache pagehide/pageshow when navigator.locks is null", async () => {
+    installFakeLocks(null);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const heartbeats: SyncMessage[] = [];
+    const listener = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    listener.addEventListener("message", (ev: MessageEvent<SyncMessage>) => {
+      if (ev.data.type === "heartbeat") heartbeats.push(ev.data);
+    });
+
+    const tab = makeTab();
+    const became = vi.fn();
+    const lost = vi.fn();
+    const stop = tab.startLeaderElection({
+      onBecomeLeader: became,
+      onLoseLeader: lost,
+      getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => true,
+    });
+
+    await flushMicrotasks();
+    expect(tab.isLeader()).toBe(true);
+    expect(became).toHaveBeenCalledTimes(1);
+    const countBeforeHide = heartbeats.length;
+    expect(countBeforeHide).toBe(1);
+
+    dispatchPageEvent("pagehide", true);
+    await flushMicrotasks();
+    expect(tab.isLeader()).toBe(false);
+    expect(lost).toHaveBeenCalledTimes(1);
+
+    // No heartbeats while in bfcache
+    await vi.advanceTimersByTimeAsync(2 * HEARTBEAT_INTERVAL_MS);
+    await flushMicrotasks();
+    expect(heartbeats).toHaveLength(countBeforeHide);
+
+    dispatchPageEvent("pageshow", true);
+    await flushMicrotasks();
+    expect(tab.isLeader()).toBe(true);
+    expect(became).toHaveBeenCalledTimes(2);
+    expect(heartbeats).toHaveLength(countBeforeHide + 1);
+
+    // Heartbeat interval resumes cleanly after pageshow
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    await flushMicrotasks();
+    expect(heartbeats).toHaveLength(countBeforeHide + 2);
+
+    listener.close();
+    stop();
+  });
 });
