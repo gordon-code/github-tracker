@@ -932,6 +932,14 @@ export default function SettingsPage() {
     { value: 0, label: "Off" },
   ];
 
+  const backgroundRefreshOptions: NumberSelectOption[] = [
+    { value: 300, label: "5 minutes" },
+    { value: 600, label: "10 minutes" },
+    { value: 900, label: "15 minutes" },
+    { value: 1800, label: "30 minutes" },
+    { value: 3600, label: "60 minutes" },
+  ];
+
   const tabOptions = createMemo<StringSelectOption[]>(() => [
     { value: "issues", label: "Issues" },
     { value: "pullRequests", label: "Pull Requests" },
@@ -1509,6 +1517,42 @@ export default function SettingsPage() {
               }
               class="toggle toggle-primary"
             />
+          </SettingRow>
+          <SettingRow
+            label="Background refresh"
+            description={
+              config.refreshInterval === 0
+                ? "Auto-refresh is Off, so background checks are off too."
+                : "When notifications are on, one tab open on the dashboard keeps checking for new items while hidden. Browsers may delay or pause background tabs, so alerts can arrive late. Notifications only work while at least one GitHub Tracker tab is open on the dashboard."
+            }
+          >
+            <Select
+              options={backgroundRefreshOptions}
+              optionValue="value"
+              optionTextValue="label"
+              value={backgroundRefreshOptions.find((opt) => opt.value === config.backgroundRefreshInterval) ?? null}
+              disabled={!config.notifications.enabled || config.refreshInterval === 0 || schemaStale()}
+              onChange={(opt) => opt && saveWithFeedback({ backgroundRefreshInterval: opt.value })}
+              itemComponent={(itemProps) => (
+                <Select.Item
+                  item={itemProps.item}
+                  class="px-3 py-2 cursor-pointer hover:bg-base-200 data-[highlighted]:bg-base-200 outline-none"
+                >
+                  <Select.ItemLabel>{itemProps.item.rawValue.label}</Select.ItemLabel>
+                </Select.Item>
+              )}
+            >
+              <Select.Trigger aria-label="Background refresh" class="select select-sm">
+                <Select.Value<NumberSelectOption>>
+                  {(state) => state.selectedOption()?.label ?? ""}
+                </Select.Value>
+              </Select.Trigger>
+              <Select.Portal>
+                <Select.Content class="bg-base-100 border border-base-300 rounded-lg shadow-lg z-50 py-1">
+                  <Select.Listbox />
+                </Select.Content>
+              </Select.Portal>
+            </Select>
           </SettingRow>
         </Section>
 

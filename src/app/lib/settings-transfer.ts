@@ -17,8 +17,16 @@
 import { z } from "zod";
 import { ConfigSchema } from "../../shared/schemas";
 import type { Config } from "../../shared/schemas";
-import { preParseConfigFixups, postParseConfigFixups, config, setConfig, requestConfigFullOverwrite } from "../stores/config";
-import { EXPORTED_VIEW_PREF_KEYS, applyImportedViewState, resetViewState } from "../stores/view";
+import {
+  CONFIG_STORAGE_KEY,
+  preParseConfigFixups,
+  postParseConfigFixups,
+  config,
+  setConfig,
+  resetConfig,
+  requestConfigFullOverwrite,
+} from "../stores/config";
+import { VIEW_STORAGE_KEY, EXPORTED_VIEW_PREF_KEYS, applyImportedViewState, resetViewState } from "../stores/view";
 import type { ViewState, TrackedItem, IgnoredItem } from "../stores/view";
 import {
   token,
@@ -663,14 +671,15 @@ export async function resolveImportedCredentials(
  *
  *   (a0) pre-auth (user() === null, the Login-page path): `await
  *        clearIdentityData()` FIRST so a prior identity's IndexedDB cache + poll
- *        state can't leak into the just-imported identity, THEN `resetViewState()`
+ *        state can't leak into the just-imported identity, THEN `resetConfig()`,
+ *        `resetViewState()`, and clear `CONFIG_STORAGE_KEY` / `VIEW_STORAGE_KEY`
  *        — setAuthFromCredential's identity-switch reset is INERT here (its
  *        `previousLogin` check needs a non-null `user()`), and `setConfig`/
  *        `applyImportedViewState` below only wholesale-replace config and overlay
  *        the CURATED view-preference keys respectively, so without this a prior
- *        expired-token session's transient view keys (globalFilter/lastActiveTab/
- *        globalSort) would otherwise survive the import. On the Settings page
- *        user() is non-null, so this whole branch is skipped and
+ *        expired-token session's config or transient view keys (globalFilter/
+ *        lastActiveTab/globalSort) would otherwise survive the import. On the
+ *        Settings page user() is non-null, so this whole branch is skipped and
  *        setAuthFromCredential's own identity-switch reset handles isolation.
  *   (a)  `setAuthFromCredential(token, identity)` — establishes the GitHub
  *        session (auth-method-agnostic; runs the identity-switch reset cascade
@@ -687,6 +696,14 @@ export async function resolveImportedCredentials(
  *        Jira restore failure does NOT abort — GitHub identity/config are already
  *        committed; it pushes a reconnect warning and returns jiraRestored:false.
  */
+function safeRemoveStorage(key: string): void {
+  try {
+    localStorage.removeItem?.(key);
+  } catch {
+    // ignore
+  }
+}
+
 export async function commitImportedSettings(
   resolved: { bundle: CredentialBundle; identity: GitHubUser },
   importedConfig: Config,
@@ -696,7 +713,10 @@ export async function commitImportedSettings(
   // callbacks fully complete before the new identity/config are established.
   if (user() === null) {
     await clearIdentityData();
+    resetConfig();
     resetViewState();
+    safeRemoveStorage(CONFIG_STORAGE_KEY);
+    safeRemoveStorage(VIEW_STORAGE_KEY);
   }
 
   // (a) establish the GitHub credential (used for BOTH pat and oauth methods).

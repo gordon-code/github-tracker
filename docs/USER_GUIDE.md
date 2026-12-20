@@ -509,6 +509,8 @@ Per-type toggles (all default to on when notifications are enabled):
 | Pull Requests | New PRs are opened or updated |
 | Workflow Runs | Workflow runs complete |
 
+**Background refresh:** When browser notifications are enabled, you can choose how often a hidden dashboard tab checks for new activity under **Settings > Notifications > Background refresh** (options: **5**, **10**, **15**, **30**, or **60 minutes**; default **5 minutes**). Background checks are best-effort: browsers may delay or pause hidden tabs, so alerts can arrive late, and notifications only work while at least one GitHub Tracker tab is open on the dashboard. When **Refresh interval** is set to **Off**, background checks are turned off too and the **Background refresh** control is disabled.
+
 ---
 
 ## Tracked Items
@@ -750,6 +752,7 @@ Settings are saved automatically to `localStorage` and persist across sessions. 
 | Notify: Issues | On | Notify when new issues open (requires notifications enabled). |
 | Notify: Pull Requests | On | Notify when PRs are opened or updated (requires notifications enabled). |
 | Notify: Workflow Runs | On | Notify when workflow runs complete (requires notifications enabled). Disabled when Actions is off. |
+| Background refresh | 5 minutes | How often a hidden dashboard tab checks for new items when notifications are enabled. Options: 5, 10, 15, 30, or 60 minutes. Best-effort (browsers may throttle hidden tabs; requires an open dashboard tab). Disabled when notifications are off or Refresh interval is Off. |
 | Theme | Auto | UI color theme. Auto follows system dark/light preference (Corporate for light, Dim for dark). |
 | View density | Comfortable | Spacing between list items. Options: Comfortable, Compact. |
 | Items per page | 25 | Number of items per page in each tab. Options: 10, 25, 50, 100. |

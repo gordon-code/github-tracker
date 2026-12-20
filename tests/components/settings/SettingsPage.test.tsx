@@ -433,6 +433,54 @@ describe("SettingsPage — Notifications", () => {
     await user.click(toggle);
     expect(config.notifications.enabled).toBe(false);
   });
+
+  it("renders Background refresh control disabled when notifications are off", () => {
+    renderSettings();
+    const bgSelect = screen.getByRole("button", { name: /background refresh/i });
+    expect(bgSelect.hasAttribute("disabled")).toBe(true);
+    screen.getByText(
+      "When notifications are on, one tab open on the dashboard keeps checking for new items while hidden. Browsers may delay or pause background tabs, so alerts can arrive late. Notifications only work while at least one GitHub Tracker tab is open on the dashboard."
+    );
+  });
+
+  it("disables Background refresh and explains why when refreshInterval is Off", () => {
+    updateConfig({
+      refreshInterval: 0,
+      notifications: { enabled: true, issues: true, pullRequests: true, workflowRuns: true },
+    });
+    Object.defineProperty(window, "Notification", {
+      writable: true,
+      value: { permission: "granted", requestPermission: vi.fn() },
+    });
+    renderSettings();
+    const bgSelect = screen.getByRole("button", { name: /background refresh/i });
+    expect(bgSelect.hasAttribute("disabled")).toBe(true);
+    screen.getByText("Auto-refresh is Off, so background checks are off too.");
+  });
+
+  it("enables Background refresh when notifications are on and refreshInterval > 0, and updates config", async () => {
+    const user = userEvent.setup();
+    updateConfig({
+      refreshInterval: 300,
+      backgroundRefreshInterval: 300,
+      notifications: { enabled: true, issues: true, pullRequests: true, workflowRuns: true },
+    });
+    Object.defineProperty(window, "Notification", {
+      writable: true,
+      value: { permission: "granted", requestPermission: vi.fn() },
+    });
+    renderSettings();
+    const bgSelect = screen.getByRole("button", { name: /background refresh/i });
+    expect(bgSelect.hasAttribute("disabled")).toBe(false);
+    expect(bgSelect.textContent).toContain("5 minutes");
+    screen.getByText(
+      "When notifications are on, one tab open on the dashboard keeps checking for new items while hidden. Browsers may delay or pause background tabs, so alerts can arrive late. Notifications only work while at least one GitHub Tracker tab is open on the dashboard."
+    );
+
+    await user.click(bgSelect);
+    await user.click(screen.getByRole("option", { name: "15 minutes" }));
+    expect(config.backgroundRefreshInterval).toBe(900);
+  });
 });
 
 describe("SettingsPage — Data: Clear cache", () => {
@@ -2511,8 +2559,11 @@ describe("SettingsPage — read-only while the stored-data schema is stale", () 
 
   it("disables the refresh-interval, items-per-page and default-tab selects themselves, not only the region around them", () => {
     renderSettings();
-    const triggers = Array.from(document.querySelectorAll<HTMLButtonElement>("button.select"));
-    expect(triggers.length).toBeGreaterThanOrEqual(3);
+    const triggers = [
+      screen.getByRole("button", { name: "5 minutes (default)" }),
+      screen.getByRole("button", { name: "25" }),
+      screen.getByRole("button", { name: "Issues" }),
+    ] as HTMLButtonElement[];
     for (const trigger of triggers) expect(trigger.disabled).toBe(false);
 
     _setSchemaStaleForTests(true);
@@ -2520,6 +2571,27 @@ describe("SettingsPage — read-only while the stored-data schema is stale", () 
 
     _setSchemaStaleForTests(false);
     for (const trigger of triggers) expect(trigger.disabled).toBe(false);
+  });
+
+  it("disables the Background refresh select while the schema is stale even when notifications and auto-refresh are enabled", () => {
+    updateConfig({
+      refreshInterval: 300,
+      backgroundRefreshInterval: 300,
+      notifications: { enabled: true, issues: true, pullRequests: true, workflowRuns: true },
+    });
+    Object.defineProperty(window, "Notification", {
+      writable: true,
+      value: { permission: "granted", requestPermission: vi.fn() },
+    });
+    renderSettings();
+    const bgSelect = screen.getByRole("button", { name: /background refresh/i }) as HTMLButtonElement;
+    expect(bgSelect.disabled).toBe(false);
+
+    _setSchemaStaleForTests(true);
+    expect(bgSelect.disabled).toBe(true);
+
+    _setSchemaStaleForTests(false);
+    expect(bgSelect.disabled).toBe(false);
   });
 
   it("keeps the page header outside the disabled region so the back link stays usable", () => {

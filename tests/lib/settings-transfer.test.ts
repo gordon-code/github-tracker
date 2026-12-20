@@ -57,6 +57,7 @@ import {
 } from "../../src/app/stores/config";
 import * as configStore from "../../src/app/stores/config";
 import {
+  VIEW_STORAGE_KEY,
   viewState,
   updateViewState,
   resetViewState,
@@ -64,6 +65,7 @@ import {
   TrackedItemSchema,
   IgnoredItemSchema,
   applyImportedViewState,
+  initViewPersistence,
 } from "../../src/app/stores/view";
 import { createRoot } from "solid-js";
 
@@ -79,6 +81,7 @@ import { createRoot } from "solid-js";
 
 const EXPECTED_CONFIG_KEYS = [
   "authMethod",
+  "backgroundRefreshInterval",
   "customTabs",
   "defaultTab",
   "dependencies",
@@ -1418,6 +1421,152 @@ describe("commitImportedSettings", () => {
     expect(viewState.globalFilter).toEqual({ org: null, repo: null });
     // The curated key from the import is still applied AFTER the reset.
     expect(viewState.jiraCustomOrder).toEqual(["NEW-1"]);
+  });
+
+  it("pre-auth import clears stored config and view blobs and calls resetConfig before applying imported config", async () => {
+    localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ selectedOrgs: ["stale-org"] }));
+    localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({ lastActiveTab: "actions" }));
+    vi.spyOn(authStore, "user").mockReturnValue(null);
+
+    const events: string[] = [];
+    const resetConfigSpy = vi.spyOn(configStore, "resetConfig").mockImplementation(() => {
+      events.push("resetConfig");
+    });
+    const removeItemSpy = vi.spyOn(localStorage, "removeItem").mockImplementation((key: string) => {
+      if (key === CONFIG_STORAGE_KEY) events.push("removeConfig");
+      if (key === VIEW_STORAGE_KEY) events.push("removeView");
+    });
+    const overwriteSpy = vi.spyOn(configStore, "requestConfigFullOverwrite").mockImplementation(() => {
+      events.push("requestConfigFullOverwrite");
+    });
+    const setConfigSpy = vi.spyOn(configStore, "setConfig").mockImplementation(() => {
+      events.push("setConfig");
+    });
+
+    const importedConfig = ConfigSchema.parse({ selectedOrgs: ["fresh-org"], backgroundRefreshInterval: 900 });
+    await commitImportedSettings(
+      { bundle: { github: { token: "ghp_x", method: "pat" }, jira: null }, identity },
+      importedConfig
+    );
+
+    expect(resetConfigSpy).toHaveBeenCalledTimes(1);
+    expect(removeItemSpy).toHaveBeenCalledWith(CONFIG_STORAGE_KEY);
+    expect(removeItemSpy).toHaveBeenCalledWith(VIEW_STORAGE_KEY);
+    expect(overwriteSpy).toHaveBeenCalledTimes(1);
+    expect(setConfigSpy).toHaveBeenCalledWith(importedConfig);
+
+    const resetIdx = events.indexOf("resetConfig");
+    const removeConfigIdx = events.indexOf("removeConfig");
+    const removeViewIdx = events.indexOf("removeView");
+    const overwriteIdx = events.indexOf("requestConfigFullOverwrite");
+    const setConfigIdx = events.indexOf("setConfig");
+
+    expect(resetIdx).toBeGreaterThanOrEqual(0);
+    expect(removeConfigIdx).toBeGreaterThan(resetIdx);
+    expect(removeViewIdx).toBeGreaterThan(resetIdx);
+    expect(overwriteIdx).toBeGreaterThan(removeConfigIdx);
+    expect(overwriteIdx).toBeGreaterThan(removeViewIdx);
+    expect(setConfigIdx).toBeGreaterThan(overwriteIdx);
+  });
+
+  it("pre-auth import still commits auth and config when localStorage.removeItem throws SecurityError", async () => {
+    vi.spyOn(authStore, "user").mockReturnValue(null);
+    const originalRemoveItem = localStorage.removeItem.bind(localStorage);
+    const removeItemSpy = vi.spyOn(localStorage, "removeItem").mockImplementation((key: string) => {
+      if (key === CONFIG_STORAGE_KEY || key === VIEW_STORAGE_KEY) {
+        throw new DOMException("Storage access denied", "SecurityError");
+      }
+      originalRemoveItem(key);
+    });
+    const setAuthSpy = vi.spyOn(authStore, "setAuthFromCredential").mockImplementation(() => {});
+    const setConfigSpy = vi.spyOn(configStore, "setConfig").mockImplementation(() => {});
+
+    try {
+      const importedConfig = ConfigSchema.parse({ selectedOrgs: ["fresh-org"], backgroundRefreshInterval: 900 });
+      await expect(
+        commitImportedSettings(
+          { bundle: { github: { token: "ghp_x", method: "pat" }, jira: null }, identity },
+          importedConfig
+        )
+      ).resolves.toEqual({ jiraRestored: true });
+
+      expect(removeItemSpy).toHaveBeenCalledWith(CONFIG_STORAGE_KEY);
+      expect(removeItemSpy).toHaveBeenCalledWith(VIEW_STORAGE_KEY);
+      expect(setAuthSpy).toHaveBeenCalledWith("ghp_x", identity);
+      expect(setConfigSpy).toHaveBeenCalledWith(importedConfig);
+    } finally {
+      // vi.restoreAllMocks() does not reliably restore happy-dom Storage spies.
+      removeItemSpy.mockRestore();
+    }
+  });
+
+  it("pre-auth real-persistence integration: replaces stale config and view blobs without clobbering imported values", async () => {
+    vi.spyOn(errorsLib, "pushNotification").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn());
+
+    // Seed stale config & view blobs (including unknown keys and transient view state).
+    localStorage.setItem(
+      CONFIG_STORAGE_KEY,
+      JSON.stringify({
+        selectedOrgs: ["stale-org"],
+        theme: "dark",
+        backgroundRefreshInterval: 1800,
+        staleUnknownConfigKey: "should-be-dropped",
+      })
+    );
+    localStorage.setItem(
+      VIEW_STORAGE_KEY,
+      JSON.stringify({
+        lastActiveTab: "actions",
+        globalSort: { field: "title", direction: "asc" },
+        globalFilter: { org: "prior-org", repo: "prior-repo" },
+        jiraCustomOrder: ["OLD-1"],
+        showPrRuns: true,
+        staleUnknownViewKey: "should-be-dropped",
+      })
+    );
+
+    let dispose!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      initConfigPersistence();
+      initViewPersistence();
+    });
+
+    try {
+      const importedConfig = ConfigSchema.parse({
+        selectedOrgs: ["fresh-org"],
+        theme: "light",
+        authMethod: "oauth",
+        backgroundRefreshInterval: 900,
+      });
+
+      await commitImportedSettings(
+        { bundle: { github: { token: "gho_new", method: "oauth" }, jira: null }, identity },
+        importedConfig,
+        { jiraCustomOrder: ["NEW-1"] }
+      );
+
+      // Flush the 200ms persistence debounce for both config and view stores.
+      await new Promise((r) => setTimeout(r, 250));
+
+      const persistedConfig = JSON.parse(localStorage.getItem(CONFIG_STORAGE_KEY)!) as Record<string, unknown>;
+      expect(persistedConfig).toEqual(importedConfig);
+      expect(persistedConfig.backgroundRefreshInterval).toBe(900);
+      expect("staleUnknownConfigKey" in persistedConfig).toBe(false);
+
+      const expectedView = ViewStateSchema.parse({ jiraCustomOrder: ["NEW-1"] });
+      const persistedView = JSON.parse(localStorage.getItem(VIEW_STORAGE_KEY)!) as Record<string, unknown>;
+      expect(persistedView).toEqual(expectedView);
+      expect(persistedView.lastActiveTab).toBe("issues");
+      expect(persistedView.globalFilter).toEqual({ org: null, repo: null });
+      expect(persistedView.globalSort).toEqual({ field: "updatedAt", direction: "desc" });
+      expect(persistedView.jiraCustomOrder).toEqual(["NEW-1"]);
+      expect(persistedView.showPrRuns).toBe(false);
+      expect("staleUnknownViewKey" in persistedView).toBe(false);
+    } finally {
+      dispose();
+    }
   });
 
   it("identity-switch integration: REAL cascade replaces config/view/jira and persists imported config", async () => {

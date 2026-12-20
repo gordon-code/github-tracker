@@ -107,6 +107,7 @@ export const ConfigSchema = z.object({
   monitoredRepos: z._default(z.array(RepoRefSchema).check(z.maxLength(10)), []),
   trackedUsers: z._default(z.array(TrackedUserSchema).check(z.maxLength(10)), []),
   refreshInterval: z._default(z.number().check(z.minimum(0), z.maximum(3600)), 300),
+  backgroundRefreshInterval: z._default(z.int().check(z.minimum(300), z.maximum(3600)), 300),
   hotPollInterval: z._default(z.number().check(z.minimum(10), z.maximum(120)), 30),
   maxWorkflowsPerRepo: z._default(z.number().check(z.minimum(1), z.maximum(20)), 5),
   maxRunsPerWorkflow: z._default(z.number().check(z.minimum(1), z.maximum(10)), 3),
