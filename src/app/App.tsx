@@ -1,11 +1,14 @@
-import { createSignal, createEffect, on, onMount, onCleanup, getOwner, runWithOwner, Show, ErrorBoundary, Suspense, lazy, type JSX } from "solid-js";
+import { createSignal, createEffect, on, onMount, onCleanup, getOwner, runWithOwner, Show, ErrorBoundary, Suspense, type JSX } from "solid-js";
 import { reportBoundaryError } from "./lib/sentry-facade";
+import { lazyWithReload } from "./lib/chunk-reload";
+import { startVersionWatch } from "./lib/version";
 import { Router, Route, Navigate, useNavigate } from "@solidjs/router";
 import { isAuthenticated, validateToken, AUTH_STORAGE_KEY } from "./stores/auth";
 import { config, initConfigPersistence, resolveTheme } from "./stores/config";
 import { initViewPersistence, pruneStaleIgnoredItems } from "./stores/view";
 import { evictStaleEntries, evictKeysWithPrefix } from "./stores/cache";
-import { reloadOnceForStaleChunk } from "./lib/chunk-reload";
+import UpdateBanner from "./components/shared/UpdateBanner";
+import UpdateNavigator from "./components/shared/UpdateNavigator";
 import OAuthCallback from "./pages/OAuthCallback";
 import JiraCallback from "./pages/JiraCallback";
 import PrivacyPage from "./pages/PrivacyPage";
@@ -17,15 +20,6 @@ let authInitGen = 0;
 export function _resetAuthInitStartedForTests(): void {
   authInitStarted = false;
   authInitGen++;
-}
-
-function lazyWithReload(loader: Parameters<typeof lazy>[0]) {
-  return lazy(() =>
-    loader().catch((err) => {
-      if (reloadOnceForStaleChunk()) return new Promise<never>(() => {});
-      throw err;
-    }),
-  );
 }
 
 const LoginPage = lazyWithReload(() => import("./pages/LoginPage"));
@@ -231,6 +225,8 @@ export default function App() {
     initConfigPersistence();
     initViewPersistence();
     pruneStaleIgnoredItems();
+    const stopVersionWatch = startVersionWatch();
+    onCleanup(stopVersionWatch);
 
     const staleCacheMaxAgeMs = 24 * 60 * 60 * 1000;
     const staleEvictionIntervalMs = 60 * 60 * 1000;
@@ -262,12 +258,13 @@ export default function App() {
         return handleRouteError(err);
       }}
     >
+      <UpdateBanner />
       <Suspense fallback={
         <div class="min-h-screen flex items-center justify-center bg-base-200">
           <span class="loading loading-spinner loading-lg" aria-label="Loading" />
         </div>
       }>
-        <Router>
+        <Router root={(props) => <><UpdateNavigator />{props.children}</>}>
           <Route path="/" component={RootRedirect} />
           <Route path="/login" component={LoginPage} />
           <Route path="/oauth/callback" component={OAuthCallback} />

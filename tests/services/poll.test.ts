@@ -14,6 +14,7 @@ import { PR_ENRICHMENT_NOTIFICATION_SOURCE, PR_ENRICHMENT_DEGRADED_MESSAGE } fro
 import * as githubMod from "../../src/app/services/github";
 import * as githubStatusMod from "../../src/app/services/github-status";
 import { recordSecondaryRateLimit, resetSecondaryRateLimit, isSecondaryRateLimited } from "../../src/app/lib/secondary-rate-limit";
+import * as versionMod from "../../src/app/lib/version";
 import { makePullRequest } from "../helpers/factories";
 import { pushApiErrors, rateLimitSkippedMessage } from "../../src/app/lib/api-errors";
 
@@ -85,6 +86,11 @@ vi.mock("../../src/app/stores/auth", async (importOriginal) => {
 const mockCheckPatExpiryReminder = vi.fn();
 vi.mock("../../src/app/lib/pat-expiry", () => ({
   checkPatExpiryReminder: (...args: unknown[]) => mockCheckPatExpiryReminder(...args),
+}));
+
+// Mock version module — checkForUpdate runs concurrently (fire-and-forget) in doFetch.
+vi.mock("../../src/app/lib/version", () => ({
+  checkForUpdate: vi.fn(() => Promise.resolve()),
 }));
 
 // Mock config so doFetch doesn't fail when accessing config.selectedRepos
@@ -705,6 +711,27 @@ describe("createPollCoordinator", () => {
       await flushPromises();
 
       expect(fetchGitHubStatusSpy).toHaveBeenCalledTimes(2);
+      dispose();
+    });
+  });
+
+  it("checkForUpdate is called once per doFetch cycle", async () => {
+    const checkForUpdateSpy = vi.mocked(versionMod.checkForUpdate);
+    checkForUpdateSpy.mockClear();
+
+    const fetchAll = makeFetchAll();
+
+    await createRoot(async (dispose) => {
+      const coordinator = createPollCoordinator(makeGetInterval(0), fetchAll);
+      await flushPromises();
+      expect(checkForUpdateSpy).toHaveBeenCalledTimes(1);
+      // Poll-driven checks are throttled so they stay off the boot path and don't repeat.
+      expect(checkForUpdateSpy).toHaveBeenCalledWith({ throttled: true });
+
+      coordinator.manualRefresh();
+      await flushPromises();
+
+      expect(checkForUpdateSpy).toHaveBeenCalledTimes(2);
       dispose();
     });
   });

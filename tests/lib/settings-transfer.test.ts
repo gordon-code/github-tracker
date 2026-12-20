@@ -87,6 +87,7 @@ const EXPECTED_CONFIG_KEYS = [
   "hotPollInterval",
   "itemsPerPage",
   "jira",
+  "lastSeenVersion",
   "maxRunsPerWorkflow",
   "maxWorkflowsPerRepo",
   "mcpRelayEnabled",
@@ -274,6 +275,18 @@ describe("buildExportPayload", () => {
     const cfg = ConfigSchema.parse({ authMethod: "pat", patExpiresAt: "2027-06-01" });
     const out = buildExportPayload(cfg, viewState);
     expect("patExpiresAt" in out).toBe(false);
+  });
+
+  it("round-trips lastSeenVersion through buildExportPayload and parseImportFile", () => {
+    const cfg = ConfigSchema.parse({ lastSeenVersion: "0.1.1" });
+    const out = buildExportPayload(cfg, viewState);
+    expect(out.lastSeenVersion).toBe("0.1.1");
+
+    const parsed = parseImportFile(JSON.stringify(out));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.config.lastSeenVersion).toBe("0.1.1");
+    }
   });
 });
 

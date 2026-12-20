@@ -4,7 +4,7 @@ import { Dialog } from "@kobalte/core/dialog";
 import { captureException } from "../../lib/sentry-facade";
 import { getRelayStatus } from "../../lib/mcp-relay";
 import { useNavigate } from "@solidjs/router";
-import { config, setConfig, updateConfig, updateJiraConfig, updateJiraCustomFields, updateJiraCustomScopes, setMonitoredRepo, isActionsBasedTab } from "../../stores/config";
+import { config, setConfig, requestConfigFullOverwrite, updateConfig, updateJiraConfig, updateJiraCustomFields, updateJiraCustomScopes, setMonitoredRepo, isActionsBasedTab } from "../../stores/config";
 import type { Config, JiraCustomField } from "../../../shared/schemas";
 import {
   buildExportPayload,
@@ -29,6 +29,8 @@ import { buildOrgAccessUrl, buildJiraAuthorizeUrl } from "../../lib/oauth";
 import { sealApiToken } from "../../lib/proxy";
 import { isSafeGitHubUrl, openGitHubUrl } from "../../lib/url";
 import { discardResponseBody } from "../../lib/http-errors";
+import { CHANGELOG_URL, RELEASES_URL, REPO_URL, USER_GUIDE_URL } from "../../lib/repo-links";
+import { displayVersion, schemaStale } from "../../lib/version";
 import { relativeTime, formatScopeSummary } from "../../lib/format";
 import { fetchOrgs } from "../../services/api";
 import { getClient } from "../../services/github";
@@ -43,6 +45,7 @@ import DensityPicker from "./DensityPicker";
 import TrackedUsersSection from "./TrackedUsersSection";
 import CustomTabsSection from "./CustomTabsSection";
 import DependencyExclusionModal from "./DependencyExclusionModal";
+import WhatsNewDialog from "../shared/WhatsNewDialog";
 import { InfoTooltip } from "../shared/Tooltip";
 import { createJiraClient } from "../../lib/jira-utils";
 import { clearJiraKeyCache } from "../../services/jira-keys";
@@ -154,6 +157,7 @@ export default function SettingsPage() {
   let pendingFocusHandler: (() => void) | undefined;
 
   function saveWithFeedback(patch: Parameters<typeof updateConfig>[0]) {
+    if (schemaStale()) return;
     updateConfig(patch);
     clearTimeout(saveTimer);
     setShowSaved(true);
@@ -182,22 +186,9 @@ export default function SettingsPage() {
   onMount(() => checkAndResetIfExpired());
   const usageSnapshot = createMemo(() => getUsageSnapshot());
 
-  // Local copies for org/repo editing (committed on blur/change)
-  const [localOrgs, setLocalOrgs] = createSignal<string[]>(config.selectedOrgs);
-  const [localRepos, setLocalRepos] = createSignal<RepoRef[]>(config.selectedRepos);
-  const [localUpstream, setLocalUpstream] = createSignal<RepoRef[]>(config.upstreamRepos);
-
-  // These local editor copies are captured once at mount. An in-place import
-  // (handleConfirmImport / handleConfirmCredImport / handleContinueWithoutCredentials)
-  // replaces config wholesale via setConfig without a reload, so they must be
-  // resynced afterward — otherwise the next org/repo edit would save the stale,
-  // pre-import selection and silently discard the imported repos/orgs.
-  // setConfig is synchronous, so config already reflects the import here.
-  function resyncLocalEditors() {
-    setLocalOrgs(config.selectedOrgs);
-    setLocalRepos(config.selectedRepos);
-    setLocalUpstream(config.upstreamRepos);
-  }
+  // The org/repo editors read the config store directly: a settings import in this tab or a
+  // change adopted from another tab replaces these arrays without a reload, and an editor
+  // holding its own copy would save the stale selection on the next edit.
 
   const monitoredRepoNames = createMemo(() =>
     config.monitoredRepos.map(r => r.fullName).join(", ")
@@ -234,7 +225,6 @@ export default function SettingsPage() {
         .filter((login) => !currentSet.has(login.toLowerCase()));
       if (newOrgs.length > 0) {
         const merged = [...snapshot, ...newOrgs];
-        setLocalOrgs(merged);
         saveWithFeedback({ selectedOrgs: merged });
         console.info(`[settings] merged ${newOrgs.length} new org(s)`);
       }
@@ -263,17 +253,14 @@ export default function SettingsPage() {
   }
 
   function handleOrgsChange(orgs: string[]) {
-    setLocalOrgs(orgs);
     saveWithFeedback({ selectedOrgs: orgs });
   }
 
   function handleReposChange(repos: RepoRef[]) {
-    setLocalRepos(repos);
     saveWithFeedback({ selectedRepos: repos });
   }
 
   function handleUpstreamChange(repos: RepoRef[]) {
-    setLocalUpstream(repos);
     saveWithFeedback({ upstreamRepos: repos });
   }
 
@@ -432,6 +419,7 @@ export default function SettingsPage() {
   }
 
   function handleConfirmImport() {
+    if (schemaStale()) return;
     const pending = pendingImport();
     if (!pending) return;
     if (
@@ -442,8 +430,10 @@ export default function SettingsPage() {
       clearJiraAuth();
     }
     // Wholesale replace — parseImportFile returns a fully-parsed Config (every
-    // top-level key present), so setConfig is safe (NOT updateConfig's partial merge).
+    // top-level key present), so setConfig is safe (NOT updateConfig's partial merge). The
+    // overwrite request makes the next write replace the stored config instead of merging.
     // Preserve local authMethod and patExpiresAt since plaintext import does not replace the token.
+    requestConfigFullOverwrite();
     setConfig({
       ...pending.config,
       authMethod: config.authMethod,
@@ -453,7 +443,6 @@ export default function SettingsPage() {
     // applyImportedViewState is total/no-throw, so this is safe even when the
     // file carries no _viewPreferences section at all.
     applyImportedViewState(pending.viewPreferences);
-    resyncLocalEditors();
     setPendingImport(null);
     pushNotification("settings-import", "Settings imported", "info");
   }
@@ -463,14 +452,13 @@ export default function SettingsPage() {
   }
 
   async function handleConfirmCredImport() {
-    if (committing()) return; // re-entry guard: exactly one commit
+    if (committing() || schemaStale()) return; // re-entry and stale-schema guard
     const cred = credentialImport.credImport();
     const rc = credentialImport.resolvedCred();
     if (!cred || !rc) return;
     setCommitting(true);
     try {
       await commitImportedSettings(rc, cred.config, cred.viewPreferences);
-      resyncLocalEditors();
       credentialImport.reset();
       pushNotification("settings-import", "Settings and credentials imported", "info");
     } catch {
@@ -481,6 +469,7 @@ export default function SettingsPage() {
   }
 
   function handleContinueWithoutCredentials() {
+    if (schemaStale()) return;
     const cred = credentialImport.credImport();
     if (!cred) return;
     const { config: cfg, viewPreferences } = cred;
@@ -558,7 +547,6 @@ export default function SettingsPage() {
       }
       const userData = (await resp.json()) as GitHubUser;
       setAuthFromPat(trimmedToken, userData, nextExpiry);
-      resyncLocalEditors();
       setPatExpiryError(null);
       clearPatExpiryDismissal();
       checkPatExpiryReminder("pat", nextExpiry);
@@ -595,6 +583,7 @@ export default function SettingsPage() {
   const [showFieldPicker, setShowFieldPicker] = createSignal(false);
   const [showScopePicker, setShowScopePicker] = createSignal(false);
   const [showDependencyExclusionModal, setShowDependencyExclusionModal] = createSignal(false);
+  const [showWhatsNewDialog, setShowWhatsNewDialog] = createSignal(false);
 
   // Replace Jira API token panel
   const [showReplaceJiraToken, setShowReplaceJiraToken] = createSignal(false);
@@ -993,6 +982,9 @@ export default function SettingsPage() {
         <div class="flex flex-col lg:flex-row gap-6 lg:gap-8">
           <SettingsTOC />
           <div class="settings-content flex-1 min-w-0 flex flex-col gap-6 max-w-3xl">
+        {/* A tab on an older build than the deployed one must not change stored settings. `inert`
+            also stops pointer events on widgets a disabled fieldset doesn't cover (custom selects, role="button"). */}
+        <fieldset class="contents" disabled={schemaStale()} inert={schemaStale()}>
         {/* ── Data Sources ─────────────────────────────────────────────────── */}
         <p class="text-xs font-semibold uppercase tracking-wider text-base-content/40 px-1">Data Sources</p>
         {/* Section 1: Orgs & Repos */}
@@ -1002,7 +994,7 @@ export default function SettingsPage() {
               <div>
                 <p class="text-sm font-medium text-base-content">Organizations</p>
                 <p class="text-xs text-base-content/60">
-                  {localOrgs().length} selected
+                  {config.selectedOrgs.length} selected
                 </p>
               </div>
               <button
@@ -1016,7 +1008,7 @@ export default function SettingsPage() {
             <Show when={orgPanelOpen()}>
               <div class="rounded-lg border border-base-300 p-4">
                 <OrgSelector
-                  selected={localOrgs()}
+                  selected={config.selectedOrgs}
                   onChange={handleOrgsChange}
                 />
               </div>
@@ -1050,11 +1042,11 @@ export default function SettingsPage() {
                 <div>
                   <p class="text-sm font-medium text-base-content">Repositories</p>
                   <p class="text-xs text-base-content/60">
-                    {localRepos().length + localUpstream().length} selected{localUpstream().length > 0 ? ` (${localUpstream().length} upstream)` : ""}
+                    {config.selectedRepos.length + config.upstreamRepos.length} selected{config.upstreamRepos.length > 0 ? ` (${config.upstreamRepos.length} upstream)` : ""}
                   </p>
-                  <Show when={localRepos().length > 50}>
+                  <Show when={config.selectedRepos.length > 50}>
                     <p class="text-xs text-warning">
-                      Tracking {localRepos().length} repos will use significant API quota per poll cycle
+                      Tracking {config.selectedRepos.length} repos will use significant API quota per poll cycle
                     </p>
                   </Show>
                   <Show when={config.monitoredRepos.length > 0}>
@@ -1079,11 +1071,11 @@ export default function SettingsPage() {
             <Show when={repoPanelOpen()}>
               <div class="rounded-lg border border-base-300 p-4">
                 <RepoSelector
-                  selectedOrgs={localOrgs()}
-                  selected={localRepos()}
+                  selectedOrgs={config.selectedOrgs}
+                  selected={config.selectedRepos}
                   onChange={handleReposChange}
                   showUpstreamDiscovery={true}
-                  upstreamRepos={localUpstream()}
+                  upstreamRepos={config.upstreamRepos}
                   onUpstreamChange={handleUpstreamChange}
                   trackedUsers={config.trackedUsers}
                   monitoredRepos={config.monitoredRepos}
@@ -1118,6 +1110,7 @@ export default function SettingsPage() {
               optionValue="value"
               optionTextValue="label"
               value={refreshOptions.find((opt) => opt.value === config.refreshInterval) ?? null}
+              disabled={schemaStale()}
               onChange={(opt) => opt && saveWithFeedback({ refreshInterval: opt.value })}
               itemComponent={(itemProps) => (
                 <Select.Item
@@ -1247,6 +1240,7 @@ export default function SettingsPage() {
               optionValue="value"
               optionTextValue="label"
               value={itemsPerPageOptions.find((opt) => opt.value === config.itemsPerPage) ?? null}
+              disabled={schemaStale()}
               onChange={(opt) => opt && saveWithFeedback({ itemsPerPage: opt.value })}
               itemComponent={(itemProps) => (
                 <Select.Item
@@ -1282,6 +1276,7 @@ export default function SettingsPage() {
               optionValue="value"
               optionTextValue="label"
               value={tabOptions().find((opt) => opt.value === config.defaultTab) ?? null}
+              disabled={schemaStale()}
               onChange={(opt) => opt && saveWithFeedback({ defaultTab: opt.value })}
               itemComponent={(itemProps) => (
                 <Select.Item
@@ -2280,9 +2275,49 @@ export default function SettingsPage() {
               Sign out
             </button>
           </SettingRow>
+
+          {/* About */}
+          <SettingRow
+            label="About"
+            description="Current build version and release history"
+          >
+            <div class="flex items-center gap-3 text-sm">
+              <a
+                href={isSafeGitHubUrl(RELEASES_URL) ? RELEASES_URL : undefined}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="font-mono text-xs link link-hover"
+              >
+                {displayVersion()}
+              </a>
+              <span aria-hidden="true" class="text-base-content/40">·</span>
+              <button
+                type="button"
+                onClick={() => setShowWhatsNewDialog(true)}
+                class="text-xs link link-hover"
+              >
+                What's new
+              </button>
+              <span aria-hidden="true" class="text-base-content/40">·</span>
+              <a
+                href={isSafeGitHubUrl(CHANGELOG_URL) ? CHANGELOG_URL : undefined}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs link link-hover"
+              >
+                Changelog
+              </a>
+            </div>
+          </SettingRow>
         </Section>
+        </fieldset>
           </div>
         </div>
+
+        <WhatsNewDialog
+          open={showWhatsNewDialog()}
+          onOpenChange={setShowWhatsNewDialog}
+        />
 
         <DependencyExclusionModal
           open={showDependencyExclusionModal()}
@@ -2422,7 +2457,7 @@ export default function SettingsPage() {
                           <button type="button" onClick={handleCancelCredImport} class="btn btn-sm btn-ghost">
                             Cancel
                           </button>
-                          <button type="button" onClick={handleContinueWithoutCredentials} class="btn btn-sm btn-primary">
+                          <button type="button" onClick={handleContinueWithoutCredentials} disabled={schemaStale()} class="btn btn-sm btn-primary">
                             Continue without credentials
                           </button>
                         </div>
@@ -2460,12 +2495,12 @@ export default function SettingsPage() {
                         <button type="button" onClick={handleCancelCredImport} disabled={credentialImport.unsealInFlight()} class="btn btn-sm btn-ghost">
                           Cancel
                         </button>
-                        <button type="button" onClick={handleContinueWithoutCredentials} disabled={credentialImport.unsealInFlight()} class="btn btn-sm btn-outline">
+                        <button type="button" onClick={handleContinueWithoutCredentials} disabled={credentialImport.unsealInFlight() || schemaStale()} class="btn btn-sm btn-outline">
                           Continue without credentials
                         </button>
                         <button
                           type="submit"
-                          disabled={credentialImport.unsealInFlight()}
+                          disabled={credentialImport.unsealInFlight() || schemaStale()}
                           aria-busy={credentialImport.unsealInFlight()}
                           class="btn btn-sm btn-primary"
                         >
@@ -2490,17 +2525,22 @@ export default function SettingsPage() {
                         your current settings — continue?
                       </p>
                     </div>
+                    <Show when={schemaStale()}>
+                      <p role="alert" class="text-error text-xs">
+                        This tab is on an older version. Reload this page, then import again.
+                      </p>
+                    </Show>
                     <div class="flex justify-end gap-2">
                       <button type="button" onClick={handleCancelCredImport} disabled={committing()} class="btn btn-sm btn-ghost">
                         Cancel
                       </button>
-                      <button type="button" onClick={handleContinueWithoutCredentials} disabled={committing()} class="btn btn-sm btn-outline">
+                      <button type="button" onClick={handleContinueWithoutCredentials} disabled={committing() || schemaStale()} class="btn btn-sm btn-outline">
                         Continue without credentials
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleConfirmCredImport()}
-                        disabled={committing()}
+                        disabled={committing() || schemaStale()}
                         aria-busy={committing()}
                         class="btn btn-sm btn-primary"
                       >
@@ -2517,7 +2557,7 @@ export default function SettingsPage() {
         <footer class="mt-8 border-t border-base-300 pt-4 pb-8 text-xs text-base-content/50 text-center">
           <div class="flex items-center justify-center gap-3">
             <a
-              href="https://github.com/gordon-code/github-tracker"
+              href={REPO_URL}
               target="_blank"
               rel="noopener noreferrer"
               class="link link-hover"
@@ -2526,7 +2566,7 @@ export default function SettingsPage() {
             </a>
             <span aria-hidden="true">·</span>
             <a
-              href="https://github.com/gordon-code/github-tracker/blob/main/docs/USER_GUIDE.md"
+              href={USER_GUIDE_URL}
               target="_blank"
               rel="noopener noreferrer"
               class="link link-hover"

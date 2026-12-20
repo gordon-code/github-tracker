@@ -3,6 +3,7 @@ import type { Config } from "../../shared/schemas";
 import type { GitHubUser } from "../stores/auth";
 import type { CredentialBundle, CredentialsSection } from "./settings-transfer";
 import { unsealCredentialBundle } from "./proxy";
+import { schemaStale } from "./version";
 
 const READ_ERROR_MESSAGE = "Could not read that file — choose a valid settings export.";
 const DECRYPT_FAILED_MESSAGE =
@@ -127,6 +128,10 @@ export function createCredentialImport(opts: CreateCredentialImportOptions) {
     if (unsealInFlight()) return; // in-flight guard: exactly one network unseal
     const cred = credImport();
     if (!cred) return;
+    if (schemaStale()) {
+      setError("This tab is on an older version. Reload this page, then try again.");
+      return;
+    }
     const code = codeInput();
     setError(null);
     const capturedGen = gen; // capture before the first await
