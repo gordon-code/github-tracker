@@ -110,7 +110,7 @@ export default function LoginPage() {
       setAuthFromPat(trimmedToken, userData, nextExpiry);
       setPatInput("");
       setPatExpiryInput("");
-      navigate("/", { replace: true });
+      navigate("/app", { replace: true });
     } catch (err) {
       captureException(err, { tags: { source: "pat-validation" } });
       setPatError("Network error — please try again");
@@ -142,7 +142,7 @@ export default function LoginPage() {
       // state BEFORE the imported identity/config/view-preferences are
       // established.
       await commitImportedSettings({ bundle, identity }, importedConfig, viewPreferences);
-      navigate("/", { replace: true });
+      navigate("/app", { replace: true });
     } catch {
       setImportError("Something went wrong finishing the import — please try again.");
     } finally {

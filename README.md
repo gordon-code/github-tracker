@@ -6,7 +6,7 @@
 
 A dashboard for tracking GitHub issues, PRs, and Actions workflow runs across many repos and orgs. Built with SolidJS, deployed on Cloudflare Workers.
 
-**Live demo:** https://gh.gordoncode.dev
+**Live demo:** [https://gh.gordoncode.dev/](https://gh.gordoncode.dev/) (landing page) · [Open app](https://gh.gordoncode.dev/app)
 
 <table>
 <tr>
@@ -136,7 +136,8 @@ src/
     lib/            # 15 modules: format, errors, notifications, oauth, pat, url,
                     # flashDetection, grouping, reorderHighlight, collections,
                     # emoji, label-colors, sentry, mcp-relay, github-emoji-map.json
-    pages/          # LoginPage, OAuthCallback, PrivacyPage
+    landing/        # Static landing page redirect module and shared CSS
+    pages/          # LoginPage, OAuthCallback, JiraCallback
     services/
       api.ts        # GitHub API methods — issues, PRs, workflow runs, user validation,
                     # upstream repo discovery, tracked user search

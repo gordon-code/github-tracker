@@ -43,7 +43,7 @@ test("OAuth callback flow completes and redirects", async ({ page }) => {
       },
     })
   );
-  // After validateToken succeeds the callback navigates to '/' which redirects
+  // After validateToken succeeds the callback navigates to '/app' which redirects
   // to /dashboard (onboardingComplete) or /onboarding. We need config set.
   await page.addInitScript(() => {
     localStorage.setItem(
@@ -82,7 +82,7 @@ test("OAuth callback flow completes and redirects", async ({ page }) => {
 
   await page.goto(`/oauth/callback?code=fakecode&state=${fakeState}`);
 
-  // After successful auth the callback navigates to '/' which redirects
+  // After successful auth the callback navigates to '/app' which redirects
   // to /dashboard (if onboardingComplete) or /onboarding (first login)
   await expect(page).toHaveURL(/\/(dashboard|onboarding)/);
 });
@@ -177,14 +177,14 @@ test("OG and Twitter meta tags are present", async ({ page }) => {
 
 test("unknown path redirects to login when unauthenticated", async ({ page }) => {
   await page.goto("/this-path-does-not-exist");
-  // catch-all → Navigate "/" → RootRedirect → validateToken() fails → Navigate "/login"
+  // catch-all → Navigate "/app" → RootRedirect → validateToken() fails → Navigate "/login"
   await expect(page).toHaveURL(/\/login/, { timeout: 10000 });
 });
 
 test("unknown path redirects to dashboard when authenticated", async ({ page }) => {
   await setupAuth(page);
   await page.goto("/this-path-does-not-exist");
-  // catch-all → Navigate "/" → RootRedirect → validateToken() succeeds → Navigate "/dashboard"
+  // catch-all → Navigate "/app" → RootRedirect → validateToken() succeeds → Navigate "/dashboard"
   await expect(page).toHaveURL(/\/dashboard/, { timeout: 10000 });
 });
 

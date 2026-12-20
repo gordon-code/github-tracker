@@ -199,6 +199,9 @@ for (const rule of forbiddenBootPatterns) {
 
 const dashboardAsset = files.find((f) => /^DashboardPage-[^/]+\.js$/.test(f.name));
 const sentryInitAsset = files.find((f) => /^sentry-init-[^/]+\.js$/.test(f.name));
+const landingAsset = files.find((f) => /^landing-[^/]+\.js$/.test(f.name));
+const indexCssAsset = files.find((f) => /^index-[^/]+\.css$/.test(f.name));
+const staticCssAsset = files.find((f) => /^static-pages-[^/]+\.css$/.test(f.name));
 const bootGzipBytes = bootAssets.reduce((s, f) => s + f.gzipBytes, 0);
 
 const sizeBudgets = [
@@ -213,6 +216,11 @@ const sizeBudgets = [
     max: 68 * 1024,
   },
   {
+    name: "Landing JS (landing-*.js)",
+    actual: landingAsset ? landingAsset.gzipBytes : null,
+    max: 3 * 1024,
+  },
+  {
     name: "DashboardPage-*.js chunk",
     actual: dashboardAsset ? dashboardAsset.gzipBytes : null,
     max: 68 * 1024,
@@ -223,9 +231,14 @@ const sizeBudgets = [
     max: 35 * 1024,
   },
   {
-    name: "Total CSS (index-*.css)",
-    actual: totalCssGzip > 0 ? totalCssGzip : null,
+    name: "SPA CSS (index-*.css)",
+    actual: indexCssAsset ? indexCssAsset.gzipBytes : null,
     max: 30 * 1024,
+  },
+  {
+    name: "Static pages CSS (static-pages-*.css)",
+    actual: staticCssAsset ? staticCssAsset.gzipBytes : null,
+    max: 15 * 1024,
   },
 ];
 

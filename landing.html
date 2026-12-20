@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GitHub Tracker — Issues, PRs, and Actions in One Dashboard</title>
+    <meta name="description" content="Track GitHub issues, pull requests, and Actions workflow runs across all your repos and orgs. Open source, client-only, tokens stay in your browser." />
+    <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+    <link rel="icon" type="image/png" href="/assets/logo-192.png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/assets/logo-192.png" />
+    <script type="module" src="/src/app/landing/landing.ts"></script>
+  </head>
+  <body class="bg-base-200 text-base-content min-h-screen flex flex-col">
+    <a href="#main-content" class="skip-link">Skip to content</a>
+
+    <header class="border-b border-base-300 bg-base-100/95 backdrop-blur sticky top-0 z-30">
+      <div class="mx-auto max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <a href="/" class="flex items-center gap-2.5 font-semibold text-base-content hover:opacity-80 transition-opacity">
+          <img src="/assets/logo.svg" width="28" height="28" alt="" aria-hidden="true" />
+          <span>GitHub Tracker</span>
+        </a>
+
+        <nav aria-label="Primary" class="flex items-center gap-2 sm:gap-4">
+          <a href="#features" class="hidden sm:inline-block text-sm text-base-content/70 hover:text-base-content transition-colors">
+            Features
+          </a>
+          <a href="#screenshots" class="hidden sm:inline-block text-sm text-base-content/70 hover:text-base-content transition-colors">
+            Screenshots
+          </a>
+          <a href="/privacy" class="text-sm text-base-content/70 hover:text-base-content transition-colors">
+            Privacy
+          </a>
+          <a href="https://github.com/gordon-code/github-tracker" target="_blank" rel="noopener noreferrer" class="hidden sm:inline-block text-sm text-base-content/70 hover:text-base-content transition-colors">
+            GitHub
+          </a>
+          <a href="/login" class="btn btn-neutral btn-sm">
+            Sign in
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-content" class="flex-1">
+      <section class="mx-auto max-w-6xl px-4 sm:px-6 pt-12 pb-16 sm:pt-20 sm:pb-24">
+        <div class="text-center max-w-3xl mx-auto">
+          <p class="inline-flex items-center gap-2 rounded-full border border-base-300 bg-base-100 px-3 py-1 text-xs font-medium text-base-content/70">
+            Open source &middot; Client-only architecture
+          </p>
+          <h1 class="mt-6 text-4xl sm:text-5xl font-bold tracking-tight text-base-content">
+            GitHub Tracker
+          </h1>
+          <p class="mt-4 text-lg sm:text-xl text-base-content/70 leading-relaxed">
+            One fast dashboard for your issues, pull requests, and GitHub Actions workflow runs across every repo and organization.
+          </p>
+
+          <div class="mt-8 flex flex-col sm:flex-row items-center justify-center gap-3">
+            <a href="/login" class="btn btn-neutral btn-lg w-full sm:w-auto gap-2">
+              <svg viewBox="0 0 16 16" class="w-5 h-5" aria-hidden="true" fill="currentColor">
+                <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
+              </svg>
+              Sign in with GitHub
+            </a>
+            <a href="https://github.com/gordon-code/github-tracker" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-lg w-full sm:w-auto">
+              View on GitHub
+            </a>
+          </div>
+
+          <p class="mt-4 text-xs text-base-content/70">
+            Already signed in? <a href="/app" class="link link-hover">Open your dashboard</a>. Also supports Personal Access Tokens and self-hosting.
+          </p>
+        </div>
+
+        <figure class="mt-12 sm:mt-16 mx-auto max-w-5xl">
+          <div class="screenshot-frame shadow-2xl">
+            <img
+              src="/assets/landing/dashboard.webp"
+              width="1280"
+              height="720"
+              fetchpriority="high"
+              decoding="async"
+              alt="GitHub Tracker dashboard showing open issues, pull requests with CI status dots and review badges, and repository grouping across multiple repositories"
+            />
+          </div>
+          <figcaption class="mt-3 text-center text-xs text-base-content/70">
+            Comfortable view with summary strip, status badges, and repo grouping.
+          </figcaption>
+        </figure>
+      </section>
+
+      <section id="features" aria-labelledby="features-heading" class="border-t border-base-300 bg-base-100 py-16 sm:py-24">
+        <div class="mx-auto max-w-6xl px-4 sm:px-6">
+          <div class="max-w-2xl">
+            <h2 id="features-heading" class="text-2xl sm:text-3xl font-bold tracking-tight text-base-content">
+              Everything you need to stay ahead of your repos
+            </h2>
+            <p class="mt-3 text-base text-base-content/70">
+              Built for developers juggling multiple repositories, organizations, and upstream projects without living in notification tabs.
+            </p>
+          </div>
+
+          <div class="mt-10 grid grid-cols-1 md:grid-cols-2 gap-6">
+            <article class="card bg-base-200 border border-base-300">
+              <div class="card-body gap-3">
+                <div class="w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
+                  <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="7" height="7" rx="1" />
+                    <rect x="14" y="3" width="7" height="7" rx="1" />
+                    <rect x="14" y="14" width="7" height="7" rx="1" />
+                    <rect x="3" y="14" width="7" height="7" rx="1" />
+                  </svg>
+                </div>
+                <h3 class="card-title text-lg">Cross-repo issues, PRs, and Actions</h3>
+                <p class="text-sm text-base-content/70 leading-relaxed">
+                  See open issues, pull requests, and GitHub Actions workflow runs across every selected org and upstream repo in one unified view, with role badges, repo pinning, and multi-user tracking.
+                </p>
+              </div>
+            </article>
+
+            <article class="card bg-base-200 border border-base-300">
+              <div class="card-body gap-3">
+                <div class="w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
+                  <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                  </svg>
+                </div>
+                <h3 class="card-title text-lg">Live CI hot-polling and status visibility</h3>
+                <p class="text-sm text-base-content/70 leading-relaxed">
+                  Active checks and queued workflow runs refresh on a lightweight hot-poll loop with ETag caching. Distinct indicators flag running CI, approval gates, pending conditions, and failing checks immediately.
+                </p>
+              </div>
+            </article>
+
+            <article class="card bg-base-200 border border-base-300">
+              <div class="card-body gap-3">
+                <div class="w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
+                  <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 6h16M4 12h10M4 18h6" />
+                    <circle cx="19" cy="15" r="3" />
+                  </svg>
+                </div>
+                <h3 class="card-title text-lg">Tracked items, custom tabs, dependencies &amp; Jira</h3>
+                <p class="text-sm text-base-content/70 leading-relaxed">
+                  Pin items into a Tracked list, define custom filtered tabs, triage dependency bot PRs by merge readiness, and optionally connect Jira Cloud for inline ticket badges and assigned issue tracking.
+                </p>
+              </div>
+            </article>
+
+            <article class="card bg-base-200 border border-base-300">
+              <div class="card-body gap-3">
+                <div class="w-10 h-10 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
+                  <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                </div>
+                <h3 class="card-title text-lg">Tokens stay in your browser</h3>
+                <p class="text-sm text-base-content/70 leading-relaxed">
+                  Client-only architecture talks directly to GitHub from your browser. Zero server-side token storage, zero analytics or tracking cookies, and a strict Content Security Policy verified at build time.
+                </p>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="screenshots" aria-labelledby="screenshots-heading" class="border-t border-base-300 py-16 sm:py-24">
+        <div class="mx-auto max-w-6xl px-4 sm:px-6">
+          <div class="max-w-2xl">
+            <h2 id="screenshots-heading" class="text-2xl sm:text-3xl font-bold tracking-tight text-base-content">
+              Focused views for every workflow
+            </h2>
+            <p class="mt-3 text-base text-base-content/70">
+              Switch between comfortable and compact densities, triage dependency updates, and track Jira tickets alongside your pull requests.
+            </p>
+          </div>
+
+          <div class="mt-10 grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <figure>
+              <div class="screenshot-frame shadow-lg">
+                <img
+                  src="/assets/landing/dependencies.webp"
+                  width="1280"
+                  height="720"
+                  loading="lazy"
+                  decoding="async"
+                  alt="GitHub Tracker Dependencies tab grouping automated dependency update PRs into Mergeable, Pending Rebase, Needs Action, and Stale sections"
+                />
+              </div>
+              <figcaption class="mt-3 text-sm text-base-content/70">
+                <strong class="text-base-content">Dependencies tab</strong> — auto-detected bot PRs grouped by merge readiness and action needed.
+              </figcaption>
+            </figure>
+
+            <figure>
+              <div class="screenshot-frame shadow-lg">
+                <img
+                  src="/assets/landing/dashboard-compact.webp"
+                  width="1280"
+                  height="720"
+                  loading="lazy"
+                  decoding="async"
+                  alt="GitHub Tracker dashboard in compact density mode displaying high-density rows of issues and pull requests"
+                />
+              </div>
+              <figcaption class="mt-3 text-sm text-base-content/70">
+                <strong class="text-base-content">Compact density</strong> — scan more issues, PRs, and workflow runs on a single screen.
+              </figcaption>
+            </figure>
+
+            <figure class="lg:col-span-2">
+              <div class="screenshot-frame shadow-lg">
+                <img
+                  src="/assets/landing/jira.webp"
+                  width="1280"
+                  height="720"
+                  loading="lazy"
+                  decoding="async"
+                  alt="GitHub Tracker optional Jira Cloud integration displaying assigned tickets, custom fields, and status badges"
+                />
+              </div>
+              <figcaption class="mt-3 text-sm text-base-content/70">
+                <strong class="text-base-content">Optional Jira Cloud integration</strong> — inline issue key badges on PRs and a dedicated assigned issues tab.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <section class="border-t border-base-300 bg-base-100 py-14 sm:py-20">
+        <div class="mx-auto max-w-3xl px-4 sm:px-6 text-center">
+          <h2 class="text-2xl sm:text-3xl font-bold tracking-tight text-base-content">
+            Ready to try it?
+          </h2>
+          <p class="mt-3 text-base text-base-content/70">
+            Sign in with GitHub OAuth or a Personal Access Token, or self-host your own instance.
+          </p>
+          <div class="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
+            <a href="/login" class="btn btn-neutral w-full sm:w-auto">Sign in with GitHub</a>
+            <a href="/app" class="btn btn-ghost w-full sm:w-auto">Open dashboard</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-base-300 bg-base-200 py-8 text-xs text-base-content/70">
+      <div class="mx-auto max-w-6xl px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div class="flex items-center gap-2">
+          <img src="/assets/logo.svg" width="18" height="18" alt="" aria-hidden="true" />
+          <span>GitHub Tracker &middot; MIT License</span>
+        </div>
+        <nav aria-label="Footer" class="flex flex-wrap items-center justify-center gap-4">
+          <a href="/privacy" class="link link-hover">Privacy</a>
+          <a href="https://github.com/gordon-code/github-tracker/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener noreferrer" class="link link-hover">User Guide</a>
+          <a href="https://github.com/gordon-code/github-tracker/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="link link-hover">Changelog</a>
+          <a href="https://github.com/gordon-code/github-tracker" target="_blank" rel="noopener noreferrer" class="link link-hover">GitHub</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

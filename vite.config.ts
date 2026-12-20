@@ -32,6 +32,13 @@ export default defineConfig({
     client: {
       build: {
         assetsDir: "_app",
+        rolldownOptions: {
+          input: {
+            index: "index.html",
+            landing: "landing.html",
+            privacy: "privacy.html",
+          },
+        },
       },
     },
   },

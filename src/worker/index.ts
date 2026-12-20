@@ -1725,6 +1725,18 @@ export default Sentry.withSentry(
         return errorResponse("not_found", 404, cors);
       }
 
+      if (request.method === "GET" || request.method === "HEAD") {
+        if (url.pathname === "/landing" || url.pathname === "/landing.html") {
+          return new Response(null, {
+            status: 301,
+            headers: { Location: "/", ...SECURITY_HEADERS },
+          });
+        }
+        if (url.pathname === "/") {
+          return env.ASSETS.fetch(new Request(new URL("/landing", url), request));
+        }
+      }
+
       // Forward non-API requests to static assets
       const assetResponse = await env.ASSETS.fetch(request);
       if (

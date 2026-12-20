@@ -309,7 +309,7 @@ describe("LoginPage — PAT form validation", () => {
     await user.type(screen.getByLabelText("Personal access token"), "ghp_" + "a".repeat(36));
     await user.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => {
-      expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true });
+      expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true });
     });
     expect(authStore.setAuthFromPat).toHaveBeenCalledWith(
       "ghp_" + "a".repeat(36),
@@ -326,7 +326,7 @@ describe("LoginPage — PAT form validation", () => {
     fireEvent.input(screen.getByLabelText(/expiration date/i), { target: { value: "2027-06-01" } });
     await user.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => {
-      expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true });
+      expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true });
     });
     expect(authStore.setAuthFromPat).toHaveBeenCalledWith(
       "ghp_" + "a".repeat(36),
@@ -572,7 +572,7 @@ describe("LoginPage — Import from backup", () => {
     await user.type(screen.getByLabelText("One-time code"), CODE);
     await user.click(screen.getByRole("button", { name: "Restore credentials" }));
 
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
     expect(settingsTransfer.commitImportedSettings).toHaveBeenCalledWith(
       { bundle: BUNDLE, identity: IDENTITY },
       expect.objectContaining({ theme: expect.any(String) }),
@@ -601,7 +601,7 @@ describe("LoginPage — Import from backup", () => {
     expect(settingsTransfer.commitImportedSettings).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Continue" }));
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
     expect(settingsTransfer.commitImportedSettings).toHaveBeenCalled();
   });
 
@@ -715,7 +715,7 @@ describe("LoginPage — Import from backup", () => {
     fireEvent.click(continueBtn);
     resolveCommit({ jiraRestored: true });
 
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
     expect(settingsTransfer.commitImportedSettings).toHaveBeenCalledTimes(1);
   });
 
@@ -743,7 +743,7 @@ describe("LoginPage — Import from backup", () => {
     await user.clear(codeField);
     await user.type(codeField, CODE);
     await user.click(screen.getByRole("button", { name: "Restore credentials" }));
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
 
     expect(proxyLib.unsealCredentialBundle).toHaveBeenCalledTimes(1);
   });
@@ -828,7 +828,7 @@ describe("LoginPage — Import from backup", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Restore credentials" }));
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
     // Re-unsealed (nonce never consumed on the client-side turnstile failure).
     expect(proxyLib.unsealCredentialBundle).toHaveBeenCalledTimes(2);
   });
@@ -866,7 +866,7 @@ describe("LoginPage — Import from backup", () => {
     await user.type(screen.getByLabelText("One-time code"), CODE);
     await user.click(screen.getByRole("button", { name: "Restore credentials" }));
 
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
 
     // clearCache (fired by the REAL clearIdentityData, pre-auth path) ran, and
     // strictly BEFORE the imported identity/config were established.
@@ -968,7 +968,7 @@ describe("LoginPage — Import from backup", () => {
       expect(screen.getByRole<HTMLButtonElement>("button", { name: "Cancel" }).disabled).toBe(true)
     );
     resolveUnseal({ ok: true, ciphertext: "CT" });
-    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true }));
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/app", { replace: true }));
   });
 
   it("a retryable network unseal keeps the code prompt (not terminal)", async () => {

@@ -344,6 +344,7 @@ describe("DashboardPage — footer", () => {
 
     const privacyLink = screen.getByRole("link", { name: "Privacy" });
     expect(privacyLink.getAttribute("href")).toBe("/privacy");
+    expect(privacyLink.getAttribute("rel")).toBe("external");
   });
 });
 

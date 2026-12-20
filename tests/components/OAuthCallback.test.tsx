@@ -378,7 +378,7 @@ describe("OAuthCallback", () => {
     expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBe("/settings");
   });
 
-  it("navigates to / when OAUTH_RETURN_TO_KEY is not set", async () => {
+  it("navigates to /app when OAUTH_RETURN_TO_KEY is not set", async () => {
     setupSuccessfulCallback();
     renderCallback();
 

@@ -2,6 +2,8 @@
 
 GitHub Tracker is a dashboard that aggregates open issues, pull requests, and GitHub Actions workflow runs across your repositories into a single view at [gh.gordoncode.dev](https://gh.gordoncode.dev).
 
+Returning users can bookmark [gh.gordoncode.dev/app](https://gh.gordoncode.dev/app) or [gh.gordoncode.dev/dashboard](https://gh.gordoncode.dev/dashboard) directly to jump straight into the app without waiting for the landing page redirect.
+
 ## Table of Contents
 
 - [Getting Started](#getting-started)

@@ -2251,6 +2251,7 @@ export default function DashboardPage() {
               <span aria-hidden="true">&middot;</span>
               <a
                 href="/privacy"
+                rel="external"
                 class="link link-hover"
               >
                 Privacy

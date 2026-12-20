@@ -2576,6 +2576,7 @@ export default function SettingsPage() {
             <span aria-hidden="true">·</span>
             <a
               href="/privacy"
+              rel="external"
               class="link link-hover"
             >
               Privacy

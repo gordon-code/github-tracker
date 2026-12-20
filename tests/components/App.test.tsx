@@ -223,8 +223,73 @@ describe("App", () => {
     });
   });
 
-  it("all routes are registered: /, /login, /oauth/callback, /onboarding, /dashboard, /settings, /*", () => {
+  it("all routes are registered: /, /app, /login, /oauth/callback, /jira/callback, /onboarding, /dashboard, /settings, /*", () => {
     expect(() => render(() => <App />)).not.toThrow();
+  });
+
+  it("routes /app to /login when unauthenticated", async () => {
+    mockIsAuthenticated = false;
+    mockValidateToken = async () => false;
+    window.history.pushState({}, "", "/app");
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      screen.getByText("Sign in with GitHub");
+      expect(window.location.pathname).toBe("/login");
+    });
+  });
+
+  it("routes /app to /onboarding when authenticated but onboarding incomplete", async () => {
+    mockIsAuthenticated = true;
+    configStore.updateConfig({ onboardingComplete: false });
+    window.history.pushState({}, "", "/app");
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      screen.getByTestId("onboarding-wizard");
+    });
+    expect(window.location.pathname).toBe("/onboarding");
+  });
+
+  it("routes /app to /dashboard when authenticated and onboarding complete", async () => {
+    mockIsAuthenticated = true;
+    configStore.updateConfig({ onboardingComplete: true });
+    window.history.pushState({}, "", "/app");
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      screen.getByTestId("dashboard-page");
+    });
+    expect(window.location.pathname).toBe("/dashboard");
+  });
+
+  it("routes unknown paths via /app to /login when unauthenticated", async () => {
+    mockIsAuthenticated = false;
+    mockValidateToken = async () => false;
+    window.history.pushState({}, "", "/does-not-exist");
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      screen.getByText("Sign in with GitHub");
+      expect(window.location.pathname).toBe("/login");
+    });
+  });
+
+  it("routes unknown paths via /app to /dashboard when authenticated and onboarding complete", async () => {
+    mockIsAuthenticated = true;
+    configStore.updateConfig({ onboardingComplete: true });
+    window.history.pushState({}, "", "/does-not-exist");
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      screen.getByTestId("dashboard-page");
+    });
+    expect(window.location.pathname).toBe("/dashboard");
   });
 
   it("shows error fallback and logs when a lazy route component throws", async () => {

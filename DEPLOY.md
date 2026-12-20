@@ -216,6 +216,17 @@ The OAuth App access token is a permanent credential (no expiry). It is stored i
 
 The two tunnel endpoints (`/api/error-reporting` and `/api/csp-report`) receive untrusted browser data and forward it to Sentry. They are hardened with layered fail-fast guards (IP rate limit → Origin check → DSN validation). See `hack/docs/security-runbook.md` for the full threat model, per-endpoint rate limit values, Origin check behavior, CSP field sanitization details, Content-Length pre-check semantics, and fan-out amplification analysis.
 
+### Static landing & privacy pages and `/app` entry route
+
+- **Multi-page client build:** `vite.config.ts` builds three HTML entries: `index.html` (the SolidJS SPA), `landing.html` (static marketing landing page with a tiny external redirect module `src/app/landing/landing.ts`), and `privacy.html` (zero-JavaScript static privacy policy sharing `src/app/landing/static-pages.css`). Both static pages contain zero inline scripts and zero inline styles, satisfying the strict CSP in `public/_headers`.
+- **Worker routing (`run_worker_first`):** `wrangler.toml` sets `run_worker_first = ["/", "/landing", "/landing.html"]`. For `GET`/`HEAD` requests:
+  - `/landing` and `/landing.html` return `301` with `Location: /` and `SECURITY_HEADERS`.
+  - `/` rewrites internally to `env.ASSETS.fetch(new Request(new URL("/landing", url), request))`, serving the static landing page while preserving method and headers (and stripping query strings on the asset lookup).
+  - `/privacy` is served directly by Cloudflare Static Assets from `privacy.html`.
+- **SPA entry route (`/app`):** Authenticated users visiting `/` are redirected client-side by `landing.ts` (checking only key presence, never reading the token value) to `/app`. Post-login (`LoginPage.tsx`), OAuth fallback (`sanitizeReturnTo`), and the SPA catch-all route (`/*`) all target `/app`, which routes via `RootRedirect` to `/login`, `/onboarding`, or `/dashboard`. Links from the SPA to `/privacy` use `rel="external"` so Solid Router triggers a full document load of the static page.
+- **Cloudflare Free-plan Worker invocation note:** Keep `run_worker_first` scoped strictly to `["/", "/landing", "/landing.html"]` — never include `/_app/*` or SPA deep links like `/dashboard` or `/settings`, so static asset hits and direct navigations are served straight from Cloudflare's edge without consuming Worker invocations.
+- **Accepted `/_app/*` navigation edge case:** See **Static asset caching** below — a direct browser navigation (`Sec-Fetch-Mode: navigate`) to a missing `/_app/*` path bypasses the Worker and receives the SPA fallback HTML with immutable cache headers, which never happens during normal navigation.
+
 ### Static asset caching
 
 - **Hashed bundles (`/_app/*`):** Vite outputs content-hashed JS and CSS bundles to `dist/client/_app/`. `public/_headers` configures `Cache-Control: public, max-age=31536000, immutable` (one year) on `/_app/*` while inheriting the global security headers from `/*`.
