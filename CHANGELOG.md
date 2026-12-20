@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.2.0...github-tracker@0.3.0) (2026-12-20)
+
+
+### Features
+
+* **launch:** add static landing/privacy pages, build-time CSP verification, and SEO metadata ([#209](https://github.com/gordon-code/github-tracker/issues/209)) ([679845e](https://github.com/gordon-code/github-tracker/commit/679845e137949a42ab2c166a71de4c447e12ea79))
+
 ## [0.2.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.1.4...github-tracker@0.2.0) (2026-12-20)
 
 
