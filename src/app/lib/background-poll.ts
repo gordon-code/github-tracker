@@ -11,7 +11,8 @@ export const MAX_MESSAGES_PER_SECOND = 10;
 const WATCHDOG_RECHECK_MS = 30_000;
 const RATE_WINDOW_MS = 1_000;
 
-const NonEmptyStringSchema = z.string().check(z.minLength(1));
+const NonEmptyStringSchema = z.string().check(z.minLength(1), z.maxLength(256));
+const textEncoder = new TextEncoder();
 const FiniteNumberSchema = z.number().check(z.refine((n) => Number.isFinite(n)));
 const SeenIdListSchema = z.array(z.int()).check(z.maxLength(MAX_SEEN_IDS));
 
@@ -55,6 +56,7 @@ export interface BackgroundPollController {
   startLeaderElection: (options: LeaderElectionOptions) => () => void;
   broadcast: (msg: SyncMessage) => void;
   onMessage: (handler: (msg: SyncMessage) => void) => () => void;
+  _rebindChannelForTests: () => void;
   _resetForTests: () => void;
 }
 
@@ -120,6 +122,7 @@ export function createBackgroundPollController(): BackgroundPollController {
 
   function startHeartbeatLoop(): void {
     clearHeartbeatTimer();
+    if (electionStopped || inBfcache || !isLeader()) return;
     sendHeartbeat();
     heartbeatTimer = setInterval(() => {
       if (electionStopped || inBfcache || !isLeader()) {
@@ -159,7 +162,11 @@ export function createBackgroundPollController(): BackgroundPollController {
     } catch {
       return;
     }
-    if (typeof serialized !== "string" || serialized.length > MAX_MESSAGE_BYTES) {
+    if (
+      typeof serialized !== "string" ||
+      serialized.length > MAX_MESSAGE_BYTES ||
+      textEncoder.encode(serialized).byteLength > MAX_MESSAGE_BYTES
+    ) {
       return;
     }
 
@@ -218,13 +225,17 @@ export function createBackgroundPollController(): BackgroundPollController {
     };
   }
 
+  function resolveHolder(req: LockRequestState): void {
+    const resolve = req.release;
+    req.release = null;
+    resolve?.();
+  }
+
   function releaseRequest(req: LockRequestState | null): void {
     if (!req) return;
     req.releasedByOwner = true;
     if (req.granted) {
-      const resolve = req.release;
-      req.release = null;
-      resolve?.();
+      resolveHolder(req);
     } else if (req.abortController) {
       req.abortController.abort();
     }
@@ -247,9 +258,7 @@ export function createBackgroundPollController(): BackgroundPollController {
       opts.onBecomeLeader?.();
     }
     if (electionStopped || inBfcache || req.releasedByOwner || activeRequest !== req) {
-      const resolve = req.release;
-      req.release = null;
-      resolve?.();
+      resolveHolder(req);
       return holderPromise;
     }
     startHeartbeatLoop();
@@ -268,9 +277,7 @@ export function createBackgroundPollController(): BackgroundPollController {
       if (activeRequest === req) {
         activeRequest = null;
       }
-      const resolve = req.release;
-      req.release = null;
-      resolve?.();
+      resolveHolder(req);
       clearHeartbeatTimer();
       setIsLeader(false);
       const opts = activeOptions;
@@ -284,14 +291,18 @@ export function createBackgroundPollController(): BackgroundPollController {
       return;
     }
 
-    if (activeRequest === req) {
-      activeRequest = null;
-    }
     const isAbort =
       (err instanceof DOMException && err.name === "AbortError") ||
       (typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError");
     if (!isAbort) {
       console.warn("[background-poll] Lock request failed:", err);
+    }
+    if (activeRequest === req) {
+      activeRequest = null;
+      if (isAbort) {
+        requestNormalLock();
+      }
+      scheduleWatchdog();
     }
   }
 
@@ -359,6 +370,10 @@ export function createBackgroundPollController(): BackgroundPollController {
     } catch (err) {
       handleRequestRejection(stealReq, err);
     }
+    if (!electionStopped && !inBfcache && !isLeader() && activeRequest === stealReq) {
+      lastHeartbeatAt = Date.now();
+      scheduleWatchdog();
+    }
   }
 
   function scheduleWatchdog(): void {
@@ -389,7 +404,7 @@ export function createBackgroundPollController(): BackgroundPollController {
       return;
     }
 
-    const delay = Math.min(WATCHDOG_RECHECK_MS, remaining);
+    const delay = Math.max(1, remaining);
     watchdogTimer = setTimeout(() => {
       watchdogTimer = null;
       scheduleWatchdog();
@@ -447,26 +462,6 @@ export function createBackgroundPollController(): BackgroundPollController {
       scheduleWatchdog();
     };
 
-    if (typeof window !== "undefined") {
-      window.addEventListener("pagehide", onPageHide);
-      window.addEventListener("pageshow", onPageShow);
-    }
-
-    if (!hasLocks) {
-      if (!loggedNoLocks) {
-        loggedNoLocks = true;
-        console.warn(
-          "[background-poll] Web Locks API unavailable; running as leader without cross-tab election",
-        );
-      }
-      setIsLeader(true);
-      options.onBecomeLeader?.();
-      startHeartbeatLoop();
-    } else {
-      requestNormalLock();
-      scheduleWatchdog();
-    }
-
     let cleaned = false;
     const stop = (): void => {
       if (cleaned) return;
@@ -489,9 +484,40 @@ export function createBackgroundPollController(): BackgroundPollController {
       releaseRequest(req);
       setIsLeader(false);
     };
-
     activeStop = stop;
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", onPageHide);
+      window.addEventListener("pageshow", onPageShow);
+    }
+
+    if (!hasLocks) {
+      if (!loggedNoLocks) {
+        loggedNoLocks = true;
+        console.warn(
+          "[background-poll] Web Locks API unavailable; running as leader without cross-tab election",
+        );
+      }
+      setIsLeader(true);
+      options.onBecomeLeader?.();
+      if (activeStop === stop) {
+        startHeartbeatLoop();
+      }
+    } else {
+      requestNormalLock();
+      if (activeStop === stop) {
+        scheduleWatchdog();
+      }
+    }
+
     return stop;
+  }
+
+  function _rebindChannelForTests(): void {
+    channel = null;
+    if (handlers.size > 0) {
+      ensureChannel();
+    }
   }
 
   function _resetForTests(): void {
@@ -524,6 +550,7 @@ export function createBackgroundPollController(): BackgroundPollController {
     startLeaderElection,
     broadcast,
     onMessage,
+    _rebindChannelForTests,
     _resetForTests,
   };
 }
@@ -534,6 +561,10 @@ export const isLeader = defaultController.isLeader;
 export const startLeaderElection = defaultController.startLeaderElection;
 export const broadcast = defaultController.broadcast;
 export const onMessage = defaultController.onMessage;
+
+export function _rebindBackgroundPollChannelForTests(): void {
+  defaultController._rebindChannelForTests();
+}
 
 export function _resetBackgroundPollForTests(): void {
   defaultController._resetForTests();

@@ -1636,15 +1636,25 @@ describe("createPollCoordinator", () => {
             expect(fetchAll).not.toHaveBeenCalled();
 
             vi.advanceTimersByTime(200_000);
+            const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
             coordinator.manualRefresh(); // blocked: cooldown runs until 250s
             await flushPromises();
             expect(fetchAll).not.toHaveBeenCalled();
+            // Blocked manualRefresh() must not push the 300s interval timer out from 200s.
+            expect(
+              setTimeoutSpy.mock.calls.some(([, ms]) => typeof ms === "number" && ms >= 270_000),
+            ).toBe(false);
+            setTimeoutSpy.mockRestore();
 
-            // By 340s: the end-of-pause refresh (~251s) plus the original interval tick
-            // (270–330s). Restarting the timer at 200s would have pushed that tick to ~500s.
+            // By 340s: the end-of-pause refresh (~251s) ran and reset the next automatic
+            // tick to ~521–581s so we do not fire a duplicate back-to-back poll.
             await vi.advanceTimersByTimeAsync(140_000);
-            expect(fetchAll).toHaveBeenCalledTimes(2);
+            expect(fetchAll).toHaveBeenCalledTimes(1);
             expect(fetchAll).toHaveBeenCalledWith(false);
+
+            // By 582s: the rescheduled automatic tick after the 251s recovery fires.
+            await vi.advanceTimersByTimeAsync(242_000);
+            expect(fetchAll).toHaveBeenCalledTimes(2);
           } finally {
             coordinator.destroy();
             dispose();
@@ -2479,6 +2489,180 @@ describe("createPollCoordinator background polling", () => {
       vi.advanceTimersByTime(1);
       await flushPromises();
       expect(fetchAll).toHaveBeenCalledTimes(2);
+
+      coordinator.destroy();
+      dispose();
+    });
+  });
+
+  it("QA-001: does not trigger catch-up when visible >2 min then briefly hidden (<2 min) in normal or manual mode", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+
+    // 1. Normal interval mode (300s)
+    const fetchNormal = makeFetchAll();
+    await createRoot(async (dispose) => {
+      const coordinator = createPollCoordinator(makeGetInterval(300), fetchNormal);
+      await flushPromises();
+      expect(fetchNormal).toHaveBeenCalledTimes(1);
+
+      // Stay visible past REVISIT_THRESHOLD_MS (2m) so lastFetchAt > 2m ago
+      vi.advanceTimersByTime(150_000);
+      await flushPromises();
+      expect(fetchNormal).toHaveBeenCalledTimes(1);
+
+      // Hide briefly (30s < 2m), then become visible
+      setDocumentVisible(false);
+      vi.advanceTimersByTime(30_000);
+      setDocumentVisible(true);
+      vi.advanceTimersByTime(WAKE_GRACE_MS + 1_000);
+      await flushPromises();
+      expect(fetchNormal).toHaveBeenCalledTimes(1);
+
+      coordinator.destroy();
+      dispose();
+    });
+
+    // 2. Manual mode (refreshInterval === 0)
+    const fetchManual = makeFetchAll();
+    await createRoot(async (dispose) => {
+      const coordinator = createPollCoordinator(makeGetInterval(0), fetchManual);
+      await flushPromises();
+      expect(fetchManual).toHaveBeenCalledTimes(1);
+
+      // Stay visible past REVISIT_THRESHOLD_MS (2m)
+      vi.advanceTimersByTime(150_000);
+      await flushPromises();
+      expect(fetchManual).toHaveBeenCalledTimes(1);
+
+      // Hide for 1s (< 2m), return visible
+      setDocumentVisible(false);
+      vi.advanceTimersByTime(1_000);
+      setDocumentVisible(true);
+      vi.advanceTimersByTime(WAKE_GRACE_MS + 1_000);
+      await flushPromises();
+      expect(fetchManual).toHaveBeenCalledTimes(1);
+
+      // Hide for 30s (< 2m), return visible
+      setDocumentVisible(false);
+      vi.advanceTimersByTime(30_000);
+      setDocumentVisible(true);
+      vi.advanceTimersByTime(WAKE_GRACE_MS + 1_000);
+      await flushPromises();
+      expect(fetchManual).toHaveBeenCalledTimes(1);
+
+      coordinator.destroy();
+      dispose();
+    });
+  });
+
+  it("STRUCT-C07: rate-limit recovery doFetch() resets nextDueAt so no duplicate back-to-back poll fires", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5); // jitter = 0
+    recordSecondaryRateLimit("graphql", 50);
+    const fetchAll = makeFetchAll();
+
+    try {
+      await createRoot(async (dispose) => {
+        const coordinator = createPollCoordinator(makeGetInterval(60), fetchAll);
+        try {
+          await flushPromises();
+          expect(fetchAll).not.toHaveBeenCalled();
+
+          // At t=51s (50s cooldown + 1s buffer), recovery doFetch() fires
+          await vi.advanceTimersByTimeAsync(51_000);
+          expect(fetchAll).toHaveBeenCalledTimes(1);
+
+          // At t=60s (original scheduled nextDueAt), NO duplicate back-to-back poll fires
+          await vi.advanceTimersByTimeAsync(15_000);
+          expect(fetchAll).toHaveBeenCalledTimes(1);
+
+          // Fires once the full 60s interval elapses after the t=51s recovery fetch
+          await vi.advanceTimersByTimeAsync(46_000);
+          expect(fetchAll).toHaveBeenCalledTimes(2);
+        } finally {
+          coordinator.destroy();
+          dispose();
+        }
+      });
+    } finally {
+      resetSecondaryRateLimit();
+    }
+  });
+
+  it("STRUCT-C07: reactive eligibility change during WAKE_GRACE_MS does not trigger a duplicate poll 13s after the wake fetch", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5); // jitter = 0
+    const fetchAll = makeFetchAll();
+    const [eligible, setEligible] = createSignal(false);
+
+    await createRoot(async (dispose) => {
+      const coordinator = createPollCoordinator(makeGetInterval(300), fetchAll, {
+        getBackgroundInterval: () => 300,
+        isBackgroundEligible: eligible,
+      });
+      await flushPromises();
+      expect(fetchAll).toHaveBeenCalledTimes(1);
+
+      // Hide > 2m so becoming visible schedules a wake fetch after WAKE_GRACE_MS (2s)
+      setDocumentVisible(false);
+      vi.advanceTimersByTime(150_000);
+      setDocumentVisible(true);
+
+      // Flip eligibility reactively inside the 2s WAKE_GRACE_MS window
+      vi.advanceTimersByTime(500);
+      setEligible(true);
+      await flushPromises();
+
+      // Wake fetch fires at +2s
+      vi.advanceTimersByTime(WAKE_GRACE_MS - 500);
+      await flushPromises();
+      expect(fetchAll).toHaveBeenCalledTimes(2);
+
+      // Must NOT fire a duplicate poll ~13s later (MIN_POLL_CHECK_MS=15s from stale lastFetchAt)
+      vi.advanceTimersByTime(20_000);
+      await flushPromises();
+      expect(fetchAll).toHaveBeenCalledTimes(2);
+
+      // Fires once the full 300s interval elapses after the wake fetch
+      vi.advanceTimersByTime(281_000);
+      await flushPromises();
+      expect(fetchAll).toHaveBeenCalledTimes(3);
+
+      coordinator.destroy();
+      dispose();
+    });
+  });
+
+  it("STRUCT-C08: markExternalRefresh(at) updates lastRefreshAt(), prevents immediate catch-up, and ignores older timestamps", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5); // jitter = 0
+    setDocumentVisible(false);
+    const fetchAll = makeFetchAll();
+
+    await createRoot(async (dispose) => {
+      const coordinator = createPollCoordinator(makeGetInterval(300), fetchAll);
+      await flushPromises();
+      expect(fetchAll).not.toHaveBeenCalled();
+      expect(coordinator.lastRefreshAt()).toBeNull();
+
+      const externalTime = new Date(Date.now());
+      coordinator.markExternalRefresh(externalTime);
+      expect(coordinator.lastRefreshAt()).toEqual(externalTime);
+
+      // Becoming visible right after external refresh must NOT trigger a catch-up fetch
+      setDocumentVisible(true);
+      vi.advanceTimersByTime(WAKE_GRACE_MS + 1_000);
+      await flushPromises();
+      expect(fetchAll).not.toHaveBeenCalled();
+
+      // Passing an older timestamp must not regress lastFetchAt to force an early poll
+      const olderTime = new Date(externalTime.getTime() - 600_000);
+      coordinator.markExternalRefresh(olderTime);
+      vi.advanceTimersByTime(200_000);
+      await flushPromises();
+      expect(fetchAll).not.toHaveBeenCalled();
+
+      // Full 300s interval from externalTime triggers the next scheduled poll
+      vi.advanceTimersByTime(100_000);
+      await flushPromises();
+      expect(fetchAll).toHaveBeenCalledTimes(1);
 
       coordinator.destroy();
       dispose();

@@ -20,189 +20,9 @@ import {
   getOpenBroadcastChannelCount,
   InMemoryBroadcastChannel,
 } from "../setup";
+import { FakeLockManager } from "../helpers/fake-locks";
 
-// ── Fake Web Locks manager ───────────────────────────────────────────────────
-
-interface ActiveLock {
-  id: number;
-  rejectPromise: (reason: unknown) => void;
-  stolen: boolean;
-}
-
-interface QueuedLock {
-  id: number;
-  grant: () => void;
-  rejectPromise: (reason: unknown) => void;
-  signal?: AbortSignal;
-  aborted: boolean;
-  onAbort?: () => void;
-}
-
-class FakeLockManager {
-  private nextId = 1;
-  private active = new Map<string, ActiveLock>();
-  private queues = new Map<string, QueuedLock[]>();
-  readonly calls: Array<{ name: string; options: LockOptions }> = [];
-
-  request<T>(
-    name: string,
-    optionsOrCallback: LockOptions | LockGrantedCallback<T>,
-    maybeCallback?: LockGrantedCallback<T>,
-  ): Promise<T> {
-    const options: LockOptions =
-      typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
-    const callback: LockGrantedCallback<T> =
-      typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback!;
-
-    this.calls.push({ name, options: { ...options } });
-
-    if (options.steal && (options.signal !== undefined || options.ifAvailable !== undefined)) {
-      return Promise.reject(
-        new DOMException(
-          "The 'steal' option may not be combined with 'signal' or 'ifAvailable'.",
-          "NotSupportedError",
-        ),
-      );
-    }
-
-    const id = this.nextId++;
-
-    return new Promise<T>((resolve, reject) => {
-      const startHolder = (): void => {
-        const lockEntry: ActiveLock = {
-          id,
-          rejectPromise: reject,
-          stolen: false,
-        };
-        this.active.set(name, lockEntry);
-
-        let result: Promise<T>;
-        try {
-          result = Promise.resolve(
-            callback({ name, mode: options.mode ?? "exclusive" }),
-          );
-        } catch (err) {
-          result = Promise.reject(err);
-        }
-
-        void (async () => {
-          try {
-            const value = await result;
-            if (!lockEntry.stolen) {
-              if (this.active.get(name)?.id === id) {
-                this.active.delete(name);
-              }
-              resolve(value);
-              this.grantNext(name);
-            }
-          } catch (err: unknown) {
-            if (!lockEntry.stolen) {
-              if (this.active.get(name)?.id === id) {
-                this.active.delete(name);
-              }
-              reject(err);
-              this.grantNext(name);
-            }
-          }
-        })();
-      };
-
-      if (options.steal) {
-        const incumbent = this.active.get(name);
-        if (incumbent) {
-          incumbent.stolen = true;
-          this.active.delete(name);
-          incumbent.rejectPromise(
-            new DOMException(
-              "Lock broken by another request with the 'steal' option.",
-              "AbortError",
-            ),
-          );
-        }
-        startHolder();
-        return;
-      }
-
-      if (options.signal?.aborted) {
-        reject(new DOMException("The request was aborted.", "AbortError"));
-        return;
-      }
-
-      if (!this.active.has(name)) {
-        startHolder();
-        return;
-      }
-
-      let queue = this.queues.get(name);
-      if (!queue) {
-        queue = [];
-        this.queues.set(name, queue);
-      }
-
-      const queued: QueuedLock = {
-        id,
-        grant: startHolder,
-        rejectPromise: reject,
-        signal: options.signal,
-        aborted: false,
-      };
-
-      if (options.signal) {
-        const onAbort = (): void => {
-          queued.aborted = true;
-          const q = this.queues.get(name);
-          if (q) {
-            const idx = q.indexOf(queued);
-            if (idx !== -1) q.splice(idx, 1);
-          }
-          queued.rejectPromise(new DOMException("The request was aborted.", "AbortError"));
-        };
-        queued.onAbort = onAbort;
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      queue.push(queued);
-    });
-  }
-
-  query(): Promise<LockManagerSnapshot> {
-    const held: LockInfo[] = [];
-    for (const name of this.active.keys()) {
-      held.push({ name, mode: "exclusive" });
-    }
-    const pending: LockInfo[] = [];
-    for (const [name, q] of this.queues.entries()) {
-      for (const _ of q) {
-        pending.push({ name, mode: "exclusive" });
-      }
-    }
-    return Promise.resolve({ held, pending });
-  }
-
-  getActiveCount(name: string): number {
-    return this.active.has(name) ? 1 : 0;
-  }
-
-  getQueueLength(name: string): number {
-    return this.queues.get(name)?.length ?? 0;
-  }
-
-  private grantNext(name: string): void {
-    const queue = this.queues.get(name);
-    if (!queue) return;
-    while (queue.length > 0) {
-      const next = queue.shift()!;
-      if (next.aborted) continue;
-      if (next.signal && next.onAbort) {
-        next.signal.removeEventListener("abort", next.onAbort);
-      }
-      next.grant();
-      return;
-    }
-  }
-}
-
-function installFakeLocks(locks: LockManager | undefined): void {
+function installFakeLocks(locks: LockManager | null | undefined): void {
   Object.defineProperty(navigator, "locks", {
     value: locks,
     configurable: true,
@@ -919,5 +739,271 @@ describe("background-poll", () => {
 
     peer.close();
     unsubscribe();
+  });
+
+  it("SEC-003: drops multi-byte UTF-8 payloads under 96K UTF-16 code units but >96 KB UTF-8 bytes, and logins >256 chars", async () => {
+    const longLogin = "a".repeat(257);
+    const maxLogin = "a".repeat(256);
+
+    expect(
+      SyncMessageSchema.safeParse({ type: "heartbeat", login: maxLogin, at: 1 }).success,
+    ).toBe(true);
+    expect(
+      SyncMessageSchema.safeParse({ type: "heartbeat", login: longLogin, at: 1 }).success,
+    ).toBe(false);
+    expect(
+      SyncMessageSchema.safeParse({ type: "refreshed", login: longLogin, at: 1 }).success,
+    ).toBe(false);
+    expect(
+      SyncMessageSchema.safeParse({ type: "cleared", prevLogin: longLogin }).success,
+    ).toBe(false);
+
+    // Extra field with 3-byte UTF-8 chars ("€"): < 96K UTF-16 code units, > 96 KB UTF-8 bytes.
+    // Because SyncMessageSchema strips unknown keys, only the UTF-8 byte-length guard drops this.
+    const multibytePayload = {
+      type: "refreshed",
+      login: "alice",
+      at: 42,
+      pad: "€".repeat(40_000),
+    };
+    const serialized = JSON.stringify(multibytePayload);
+    expect(serialized.length).toBeLessThan(MAX_MESSAGE_BYTES);
+    expect(new TextEncoder().encode(serialized).byteLength).toBeGreaterThan(MAX_MESSAGE_BYTES);
+
+    const received: SyncMessage[] = [];
+    const unsubscribe = onMessage((msg) => received.push(msg));
+    let login = "alice";
+    const stop = startLeaderElection({
+      getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+      getLogin: () => login,
+      isWatchdogEligible: () => true,
+    });
+    await flushMicrotasks();
+
+    const sender = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    send(sender, multibytePayload);
+    send(sender, { type: "refreshed", login: "alice", at: 99 });
+    await flushMicrotasks();
+
+    // Even with an exact login match, login > 256 chars is dropped by the schema
+    login = longLogin;
+    send(sender, { type: "refreshed", login: longLogin, at: 100 });
+    await flushMicrotasks();
+
+    expect(received).toEqual([{ type: "refreshed", login: "alice", at: 99 }]);
+
+    sender.close();
+    unsubscribe();
+    stop();
+  });
+
+  it("STRUCT-C01: concurrent steal keeps loser queued with an active watchdog that fails over when winner freezes", async () => {
+    const tabA = makeTab();
+    const tabB = makeTab();
+    const tabC = makeTab();
+    const timeoutMs = 3 * HEARTBEAT_INTERVAL_MS;
+
+    // Wrap fakeLocks so the first steal (B) wins immediately, while the concurrent steal (C)
+    // stays queued behind B to simulate a scheduling race where B wins and then freezes.
+    let stealCount = 0;
+    let releaseQueuedCSteal!: () => void;
+    const origRequest = fakeLocks.request.bind(fakeLocks);
+    vi.spyOn(fakeLocks, "request").mockImplementation(
+      (
+        name: string,
+        optionsOrCallback: LockOptions | LockGrantedCallback<unknown>,
+        maybeCallback?: LockGrantedCallback<unknown>,
+      ) => {
+        const opts = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+        const cb = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback!;
+        if (opts.steal) {
+          stealCount++;
+          if (stealCount === 2) {
+            return new Promise<unknown>((resolve) => {
+              releaseQueuedCSteal = () => resolve(cb({ name, mode: "exclusive" }));
+            });
+          }
+        }
+        return origRequest(name, opts, cb);
+      },
+    );
+
+    const stopA = tabA.startLeaderElection({
+      getHeartbeatTimeoutMs: () => timeoutMs,
+      getLogin: () => undefined, // frozen leader (no heartbeats)
+      isWatchdogEligible: () => false,
+    });
+    const stopB = tabB.startLeaderElection({
+      getHeartbeatTimeoutMs: () => timeoutMs,
+      getLogin: () => undefined, // wins first steal, then also freezes
+      isWatchdogEligible: () => true,
+    });
+    const stopC = tabC.startLeaderElection({
+      getHeartbeatTimeoutMs: () => timeoutMs,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => true,
+    });
+
+    await flushMicrotasks();
+    expect(tabA.isLeader()).toBe(true);
+    expect(tabB.isLeader()).toBe(false);
+    expect(tabC.isLeader()).toBe(false);
+
+    // First timeout: B steals from A and wins; C's concurrent steal stays queued
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    await flushMicrotasks();
+
+    expect(stealCount).toBe(2);
+    expect(tabA.isLeader()).toBe(false);
+    expect(tabB.isLeader()).toBe(true);
+    expect(tabC.isLeader()).toBe(false);
+
+    // Winner B sends no heartbeats -> C's active watchdog fires and steals from frozen B
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    await flushMicrotasks();
+
+    expect(stealCount).toBe(3);
+    expect(tabB.isLeader()).toBe(false);
+    expect(tabC.isLeader()).toBe(true);
+
+    // Resolving the stale queued steal promise later does not disrupt C's leadership
+    releaseQueuedCSteal();
+    await flushMicrotasks();
+    expect(tabC.isLeader()).toBe(true);
+
+    stopA();
+    stopB();
+    stopC();
+  });
+
+  it("STRUCT-C01: ungranted non-abort lock error logs warning and recovers via watchdog", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const origRequest = fakeLocks.request.bind(fakeLocks);
+    let failFirst = true;
+    vi.spyOn(fakeLocks, "request").mockImplementation(
+      (
+        name: string,
+        optionsOrCallback: LockOptions | LockGrantedCallback<unknown>,
+        maybeCallback?: LockGrantedCallback<unknown>,
+      ) => {
+        if (failFirst) {
+          failFirst = false;
+          return Promise.reject(new DOMException("Lock denied", "SecurityError"));
+        }
+        const opts = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+        const cb = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback!;
+        return origRequest(name, opts, cb);
+      },
+    );
+
+    const tab = makeTab();
+    const timeoutMs = 3 * HEARTBEAT_INTERVAL_MS;
+    const stop = tab.startLeaderElection({
+      getHeartbeatTimeoutMs: () => timeoutMs,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => true,
+    });
+
+    await flushMicrotasks();
+    expect(tab.isLeader()).toBe(false);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "[background-poll] Lock request failed:",
+      expect.any(DOMException),
+    );
+
+    // Watchdog fires after timeoutMs and acquires leadership instead of stranding the tab
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    await flushMicrotasks();
+    expect(tab.isLeader()).toBe(true);
+
+    stop();
+  });
+
+  it("STRUCT-C06 / QA-005: synchronous stop() inside onBecomeLeader without navigator.locks does not leak a heartbeat interval", async () => {
+    installFakeLocks(null);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    const heartbeats: SyncMessage[] = [];
+    const listener = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    listener.addEventListener("message", (ev: MessageEvent<SyncMessage>) => {
+      if (ev.data.type === "heartbeat") heartbeats.push(ev.data);
+    });
+
+    const tab = makeTab();
+    let stop2!: () => void;
+    tab.startLeaderElection({
+      onBecomeLeader: () => {
+        stop2 = tab.startLeaderElection({
+          getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+          getLogin: () => "tab2-user",
+          isWatchdogEligible: () => true,
+        });
+        stop2();
+      },
+      getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+      getLogin: () => "tab1-user",
+      isWatchdogEligible: () => true,
+    });
+
+    expect(tab.isLeader()).toBe(false);
+    // Only the inner election started a heartbeat loop (and stop2() cleared it);
+    // the outer election never started one because activeStop !== stop.
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+
+    await flushMicrotasks();
+    expect(heartbeats.filter((m) => m.type === "heartbeat" && m.login === "tab1-user")).toHaveLength(0);
+    const countAfterStop = heartbeats.length;
+
+    await vi.advanceTimersByTimeAsync(3 * HEARTBEAT_INTERVAL_MS);
+    await flushMicrotasks();
+
+    expect(heartbeats).toHaveLength(countAfterStop);
+
+    listener.close();
+  });
+
+  it("STRUCT-C06 / QA-005: re-entrant startLeaderElection inside onBecomeLeader does not leak pagehide/pageshow listeners", () => {
+    installFakeLocks(null);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    const lost1 = vi.fn();
+    const lost2 = vi.fn();
+    let stop2!: () => void;
+
+    const tab = makeTab();
+    tab.startLeaderElection({
+      onLoseLeader: lost1,
+      onBecomeLeader: () => {
+        stop2 = tab.startLeaderElection({
+          onLoseLeader: lost2,
+          getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+          getLogin: () => "alice",
+          isWatchdogEligible: () => true,
+        });
+      },
+      getHeartbeatTimeoutMs: () => 3 * HEARTBEAT_INTERVAL_MS,
+      getLogin: () => "alice",
+      isWatchdogEligible: () => true,
+    });
+
+    stop2();
+
+    const addedPageHide = addSpy.mock.calls.filter(([type]) => type === "pagehide").length;
+    const removedPageHide = removeSpy.mock.calls.filter(([type]) => type === "pagehide").length;
+    const addedPageShow = addSpy.mock.calls.filter(([type]) => type === "pageshow").length;
+    const removedPageShow = removeSpy.mock.calls.filter(([type]) => type === "pageshow").length;
+
+    expect(addedPageHide).toBe(2);
+    expect(removedPageHide).toBe(2);
+    expect(addedPageShow).toBe(2);
+    expect(removedPageShow).toBe(2);
+
+    dispatchPageEvent("pagehide", true);
+    expect(lost1).not.toHaveBeenCalled();
+    expect(lost2).not.toHaveBeenCalled();
   });
 });

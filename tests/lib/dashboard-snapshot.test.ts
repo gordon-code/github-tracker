@@ -574,4 +574,69 @@ describe("dashboard-snapshot", () => {
     await expect(freshMod.writeSnapshot(makeSampleState(), "alice", "immediate")).resolves.toBe(false);
     warnSpy.mockRestore();
   });
+
+  it("DOM-001 / STRUCT-C05: coalesced debounced onto pending immediate resolves both to true; debounced superseding debounced resolves first to false", async () => {
+    const putCount = await installPutCounter();
+    const { writeSnapshot, loadSnapshot, DEBOUNCE_MS } = await import(
+      "../../src/app/lib/dashboard-snapshot"
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    // debounced coalescing onto an already-pending immediate resolves BOTH to true
+    const immediatePromise = writeSnapshot(
+      makeSampleState({ issues: [makeIssue({ id: 10, title: "Immediate" })] }),
+      "alice",
+      "immediate",
+    );
+    const coalescedDebouncedPromise = writeSnapshot(
+      makeSampleState({ issues: [makeIssue({ id: 11, title: "Debounced coalesced" })] }),
+      "alice",
+      "debounced",
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(immediatePromise).resolves.toBe(true);
+    await expect(coalescedDebouncedPromise).resolves.toBe(true);
+    expect(putCount()).toBe(1);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([11]);
+
+    // debounced superseding debounced still resolves the first to false and second to true
+    const debouncedFirst = writeSnapshot(
+      makeSampleState({ issues: [makeIssue({ id: 20, title: "First debounced" })] }),
+      "alice",
+      "debounced",
+    );
+    const debouncedSecond = writeSnapshot(
+      makeSampleState({ issues: [makeIssue({ id: 21, title: "Second debounced" })] }),
+      "alice",
+      "debounced",
+    );
+
+    await expect(debouncedFirst).resolves.toBe(false);
+    await vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 10);
+    await expect(debouncedSecond).resolves.toBe(true);
+    expect(putCount()).toBe(2);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([21]);
+  });
+
+  it("STRUCT-C02: clearSnapshotIfLogin deletes matching login (case-insensitively) and preserves a different user's snapshot", async () => {
+    const { writeSnapshot, loadSnapshot, clearSnapshotIfLogin } = await import(
+      "../../src/app/lib/dashboard-snapshot"
+    );
+
+    await expect(writeSnapshot(makeSampleState(), "Bob", "immediate")).resolves.toBe(true);
+    expect(await loadSnapshot("bob")).not.toBeNull();
+
+    // Non-matching login preserves Bob's snapshot in IndexedDB
+    await clearSnapshotIfLogin("alice");
+    expect(await loadSnapshot("bob")).not.toBeNull();
+
+    // Empty login preserves Bob's snapshot
+    await clearSnapshotIfLogin("");
+    expect(await loadSnapshot("bob")).not.toBeNull();
+
+    // Case-insensitive match deletes Bob's snapshot
+    await clearSnapshotIfLogin("bOb");
+    expect(await loadSnapshot("bob")).toBeNull();
+  });
 });

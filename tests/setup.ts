@@ -5,6 +5,8 @@ import { afterEach, beforeEach, vi } from "vitest";
 // workers). Re-installed in beforeEach because tests/fetch-guard.ts and other
 // test files call vi.unstubAllGlobals() in afterEach.
 const broadcastChannelRegistry = new Map<string, Set<InMemoryBroadcastChannel>>();
+const activeTestChannels = new Set<InMemoryBroadcastChannel>();
+let inTest = false;
 
 type MessageListenerEntry = {
   listener: EventListenerOrEventListenerObject;
@@ -26,6 +28,9 @@ export class InMemoryBroadcastChannel {
       broadcastChannelRegistry.set(this.name, peers);
     }
     peers.add(this);
+    if (inTest) {
+      activeTestChannels.add(this);
+    }
   }
 
   addEventListener(
@@ -81,6 +86,7 @@ export class InMemoryBroadcastChannel {
     if (this.closed) return;
     this.closed = true;
     this.listeners.clear();
+    activeTestChannels.delete(this);
     const peers = broadcastChannelRegistry.get(this.name);
     if (peers) {
       peers.delete(this);
@@ -106,12 +112,20 @@ export class InMemoryBroadcastChannel {
   }
 }
 
+function resetTestBroadcastChannels(): void {
+  for (const channel of Array.from(activeTestChannels)) {
+    channel.close();
+  }
+  activeTestChannels.clear();
+}
+
 export function resetBroadcastChannels(): void {
   for (const peers of Array.from(broadcastChannelRegistry.values())) {
     for (const channel of Array.from(peers)) {
       channel.close();
     }
   }
+  activeTestChannels.clear();
   broadcastChannelRegistry.clear();
 }
 
@@ -129,7 +143,8 @@ export function getOpenBroadcastChannelCount(name?: string): number {
 vi.stubGlobal("BroadcastChannel", InMemoryBroadcastChannel);
 
 beforeEach(() => {
-  resetBroadcastChannels();
+  resetTestBroadcastChannels();
+  inTest = true;
   vi.stubGlobal("BroadcastChannel", InMemoryBroadcastChannel);
 });
 
@@ -203,5 +218,6 @@ afterEach(() => {
   if (typeof document !== "undefined") {
     document.title = "";
   }
-  resetBroadcastChannels();
+  resetTestBroadcastChannels();
+  inTest = false;
 });

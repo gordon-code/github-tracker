@@ -216,6 +216,7 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
       writeSnapshot: vi.fn(),
       flushSnapshot: vi.fn().mockResolvedValue(undefined),
       clearSnapshot: vi.fn().mockResolvedValue(undefined),
+      clearSnapshotIfLogin: vi.fn().mockResolvedValue(undefined),
     }));
 
     const MockJiraClient = vi.fn(function (this: Record<string, unknown>) {
@@ -253,6 +254,7 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
       dispatchNotifications: vi.fn(),
       setNotifierGate: vi.fn(),
       markSeen: vi.fn(),
+      isNotificationsInitialized: vi.fn(() => false),
       _resetNotificationState: vi.fn(),
     }));
 

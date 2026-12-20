@@ -53,7 +53,7 @@ let _pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let _pendingMode: "immediate" | "debounced" | null = null;
 let _pendingPayload: DashboardSnapshot | null = null;
 let _pendingToken = 0;
-let _pendingResolve: ((committed: boolean) => void) | null = null;
+let _pendingResolvers: Array<(committed: boolean) => void> = [];
 let _inFlightMutation: Promise<void> | null = null;
 
 function getDb(): Promise<IDBPDatabase<SnapshotDB>> {
@@ -211,9 +211,11 @@ function enqueueMutation(task: () => Promise<void>): Promise<void> {
 }
 
 function resolvePendingFalse(): void {
-  const resolve = _pendingResolve;
-  _pendingResolve = null;
-  resolve?.(false);
+  const resolvers = _pendingResolvers;
+  _pendingResolvers = [];
+  for (const resolve of resolvers) {
+    resolve(false);
+  }
 }
 
 function cancelPendingWrite(): void {
@@ -234,11 +236,13 @@ function flushPending(): Promise<void> {
   _pendingMode = null;
   const payload = _pendingPayload;
   const token = _pendingToken;
-  const resolve = _pendingResolve;
+  const resolvers = _pendingResolvers;
   _pendingPayload = null;
-  _pendingResolve = null;
+  _pendingResolvers = [];
   if (!payload || token !== _writeToken) {
-    resolve?.(false);
+    for (const resolve of resolvers) {
+      resolve(false);
+    }
     return _inFlightMutation ?? Promise.resolve();
   }
   return enqueueMutation(async () => {
@@ -246,7 +250,9 @@ function flushPending(): Promise<void> {
     try {
       committed = await performWrite(payload, token);
     } finally {
-      resolve?.(committed);
+      for (const resolve of resolvers) {
+        resolve(committed);
+      }
     }
   });
 }
@@ -280,10 +286,14 @@ export function writeSnapshot(
   }
 
   _discardQueued = false;
-  resolvePendingFalse();
+  const coalesceOntoImmediate =
+    mode === "debounced" && _pendingMode === "immediate" && _pendingTimer !== null;
+  if (!coalesceOntoImmediate) {
+    resolvePendingFalse();
+  }
   const capturedToken = _writeToken;
   const commitPromise = new Promise<boolean>((resolve) => {
-    _pendingResolve = resolve;
+    _pendingResolvers.push(resolve);
   });
   _pendingPayload = {
     _v: SNAPSHOT_VERSION,
@@ -296,30 +306,18 @@ export function writeSnapshot(
   };
   _pendingToken = capturedToken;
 
-  if (mode === "immediate") {
-    if (_pendingTimer !== null) {
-      clearTimeout(_pendingTimer);
-    }
-    _pendingMode = "immediate";
-    _pendingTimer = setTimeout(() => {
-      _pendingTimer = null;
-      _pendingMode = null;
-      void flushPending();
-    }, 0);
-  } else {
-    if (_pendingMode === "immediate" && _pendingTimer !== null) {
-      return commitPromise;
-    }
-    if (_pendingTimer !== null) {
-      clearTimeout(_pendingTimer);
-    }
-    _pendingMode = "debounced";
-    _pendingTimer = setTimeout(() => {
-      _pendingTimer = null;
-      _pendingMode = null;
-      void flushPending();
-    }, DEBOUNCE_MS);
+  if (coalesceOntoImmediate) {
+    return commitPromise;
   }
+  if (_pendingTimer !== null) {
+    clearTimeout(_pendingTimer);
+  }
+  _pendingMode = mode;
+  _pendingTimer = setTimeout(() => {
+    _pendingTimer = null;
+    _pendingMode = null;
+    void flushPending();
+  }, mode === "immediate" ? 0 : DEBOUNCE_MS);
 
   return commitPromise;
 }
@@ -343,14 +341,43 @@ export function clearSnapshot(): Promise<void> {
     return Promise.resolve();
   }
 
-  return (async () => {
+  return enqueueMutation(async () => {
     try {
       const db = await getDb();
       await db.delete(STORE_NAME, RECORD_KEY);
     } catch (err) {
       console.warn("[dashboard-snapshot] Failed to clear dashboard snapshot:", err);
     }
-  })();
+  });
+}
+
+/**
+ * Login-scoped snapshot clear for passive cross-tab `cleared` broadcasts so a
+ * delayed message can never delete a newly signed-in user's snapshot.
+ */
+export function clearSnapshotIfLogin(login: string): Promise<void> {
+  cancelPendingWrite();
+  _writeToken++;
+  _discardQueued = false;
+
+  if (typeof indexedDB === "undefined" || !login) {
+    return Promise.resolve();
+  }
+
+  const targetLower = login.toLowerCase();
+  return enqueueMutation(async () => {
+    try {
+      const db = await getDb();
+      const raw = (await db.get(STORE_NAME, RECORD_KEY)) as unknown;
+      if (!raw || typeof raw !== "object") return;
+      const recordLogin = (raw as Record<string, unknown>).login;
+      if (typeof recordLogin === "string" && recordLogin.toLowerCase() === targetLower) {
+        await db.delete(STORE_NAME, RECORD_KEY);
+      }
+    } catch (err) {
+      console.warn("[dashboard-snapshot] Failed to clear dashboard snapshot:", err);
+    }
+  });
 }
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {

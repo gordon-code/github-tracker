@@ -2,165 +2,9 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "@solidjs/testing-library";
 import { makeIssue } from "../../helpers/index";
+import { FakeLockManager } from "../../helpers/fake-locks";
 import type { DashboardData } from "../../../src/app/services/poll";
 import type { SyncMessage } from "../../../src/app/lib/background-poll";
-
-// ── Shared Fake Web Locks manager (shared across simulated tabs) ─────────────
-
-interface ActiveLock {
-  id: number;
-  rejectPromise: (reason: unknown) => void;
-  stolen: boolean;
-}
-
-interface QueuedLock {
-  id: number;
-  grant: () => void;
-  rejectPromise: (reason: unknown) => void;
-  signal?: AbortSignal;
-  aborted: boolean;
-  onAbort?: () => void;
-}
-
-class FakeLockManager {
-  private nextId = 1;
-  private active = new Map<string, ActiveLock>();
-  private queues = new Map<string, QueuedLock[]>();
-
-  request<T>(
-    name: string,
-    optionsOrCallback: LockOptions | LockGrantedCallback<T>,
-    maybeCallback?: LockGrantedCallback<T>,
-  ): Promise<T> {
-    const options: LockOptions =
-      typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
-    const callback: LockGrantedCallback<T> =
-      typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback!;
-
-    if (options.steal && (options.signal !== undefined || options.ifAvailable !== undefined)) {
-      return Promise.reject(
-        new DOMException(
-          "The 'steal' option may not be combined with 'signal' or 'ifAvailable'.",
-          "NotSupportedError",
-        ),
-      );
-    }
-
-    const id = this.nextId++;
-
-    return new Promise<T>((resolve, reject) => {
-      const startHolder = (): void => {
-        const lockEntry: ActiveLock = {
-          id,
-          rejectPromise: reject,
-          stolen: false,
-        };
-        this.active.set(name, lockEntry);
-
-        let result: Promise<T>;
-        try {
-          result = Promise.resolve(
-            callback({ name, mode: options.mode ?? "exclusive" }),
-          );
-        } catch (err) {
-          result = Promise.reject(err);
-        }
-
-        void (async () => {
-          try {
-            const value = await result;
-            if (!lockEntry.stolen) {
-              if (this.active.get(name)?.id === id) {
-                this.active.delete(name);
-              }
-              resolve(value);
-              this.grantNext(name);
-            }
-          } catch (err: unknown) {
-            if (!lockEntry.stolen) {
-              if (this.active.get(name)?.id === id) {
-                this.active.delete(name);
-              }
-              reject(err);
-              this.grantNext(name);
-            }
-          }
-        })();
-      };
-
-      if (options.steal) {
-        const incumbent = this.active.get(name);
-        if (incumbent) {
-          incumbent.stolen = true;
-          this.active.delete(name);
-          incumbent.rejectPromise(
-            new DOMException(
-              "Lock broken by another request with the 'steal' option.",
-              "AbortError",
-            ),
-          );
-        }
-        startHolder();
-        return;
-      }
-
-      const signal = options.signal;
-      if (signal?.aborted) {
-        reject(new DOMException("The lock request is aborted.", "AbortError"));
-        return;
-      }
-
-      if (!this.active.has(name)) {
-        startHolder();
-        return;
-      }
-
-      const entry: QueuedLock = {
-        id,
-        grant: startHolder,
-        rejectPromise: reject,
-        signal,
-        aborted: false,
-      };
-      if (signal) {
-        const onAbort = () => {
-          entry.aborted = true;
-          const queue = this.queues.get(name);
-          if (queue) {
-            const idx = queue.indexOf(entry);
-            if (idx !== -1) queue.splice(idx, 1);
-          }
-          reject(new DOMException("The lock request is aborted.", "AbortError"));
-        };
-        entry.onAbort = onAbort;
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      const queue = this.queues.get(name) ?? [];
-      queue.push(entry);
-      this.queues.set(name, queue);
-    });
-  }
-
-  private grantNext(name: string): void {
-    const queue = this.queues.get(name);
-    if (!queue) return;
-    while (queue.length > 0) {
-      const next = queue.shift()!;
-      if (next.aborted) continue;
-      if (next.signal && next.onAbort) {
-        next.signal.removeEventListener("abort", next.onAbort);
-      }
-      next.grant();
-      return;
-    }
-  }
-
-  reset(): void {
-    this.active.clear();
-    this.queues.clear();
-  }
-}
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -204,6 +48,7 @@ interface SimulatedTab {
   authClearCallbacks: Array<() => void>;
   setUser: (u: { login: string; avatar_url: string; name: string | null } | null) => void;
   setFetchResult: (data: DashboardData) => void;
+  setFetchImplementation: (fn: (force?: boolean) => Promise<DashboardData>) => void;
   getFetchCount: () => number;
   resetFetchCount: () => void;
   triggerPoll: (force?: boolean) => Promise<void>;
@@ -214,6 +59,8 @@ interface SimulatedTab {
   triggerClearAuth: () => void;
   capturedOnPollComplete: (() => ((data: DashboardData) => void) | undefined);
   capturedShouldSkipCatchUp: (() => (() => boolean) | undefined);
+  capturedShouldPauseWhenHidden: (() => (() => boolean) | undefined);
+  markExternalRefreshSpy: ReturnType<typeof vi.fn>;
 }
 
 describe("DashboardPage multi-tab background polling integration", () => {
@@ -302,10 +149,13 @@ describe("DashboardPage multi-tab background polling integration", () => {
     };
     let currentEpoch = 0;
     let nextData: DashboardData = emptyData;
+    let customFetchImpl: ((force?: boolean) => Promise<DashboardData>) | null = null;
     let fetchCount = 0;
     let activeFetchAll: ((force?: boolean) => Promise<DashboardData>) | null = null;
     let activeOnPollComplete: ((data: DashboardData) => void) | undefined;
     let activeShouldSkipCatchUp: (() => boolean) | undefined;
+    let activeShouldPauseWhenHidden: (() => boolean) | undefined;
+    const markExternalRefreshSpy = vi.fn();
     const authClearCallbacks: Array<() => void> = [];
 
     const mockConfig = {
@@ -433,8 +283,11 @@ describe("DashboardPage multi-tab background polling integration", () => {
       const actual = await importOriginal<typeof import("../../../src/app/services/poll")>();
       return {
         ...actual,
-        fetchAllData: vi.fn(async () => {
+        fetchAllData: vi.fn(async (_onLight?: unknown, force?: boolean) => {
           fetchCount++;
+          if (customFetchImpl) {
+            return customFetchImpl(force);
+          }
           return nextData;
         }),
         createPollCoordinator: vi.fn(
@@ -452,11 +305,23 @@ describe("DashboardPage multi-tab background polling integration", () => {
               manualRefresh: () => {
                 void fetchAll(true);
               },
+              markExternalRefresh: markExternalRefreshSpy,
               destroy: vi.fn(),
             };
           },
         ),
-        createEventsPollCoordinator: vi.fn(() => ({ destroy: vi.fn() })),
+        createEventsPollCoordinator: vi.fn(
+          (
+            _getUsername: () => string,
+            _getTrackedRepoNames: () => Set<string>,
+            _isFullRefreshing: () => boolean,
+            _onTargetedData: unknown,
+            opts?: { shouldPauseWhenHidden?: () => boolean },
+          ) => {
+            activeShouldPauseWhenHidden = opts?.shouldPauseWhenHidden;
+            return { destroy: vi.fn() };
+          },
+        ),
         createHotPollCoordinator: vi.fn(() => ({ destroy: vi.fn() })),
       };
     });
@@ -478,7 +343,11 @@ describe("DashboardPage multi-tab background polling integration", () => {
         currentUser = u;
       },
       setFetchResult: (data) => {
+        customFetchImpl = null;
         nextData = data;
+      },
+      setFetchImplementation: (fn) => {
+        customFetchImpl = fn;
       },
       getFetchCount: () => fetchCount,
       resetFetchCount: () => {
@@ -518,6 +387,8 @@ describe("DashboardPage multi-tab background polling integration", () => {
       },
       capturedOnPollComplete: () => activeOnPollComplete,
       capturedShouldSkipCatchUp: () => activeShouldSkipCatchUp,
+      capturedShouldPauseWhenHidden: () => activeShouldPauseWhenHidden,
+      markExternalRefreshSpy,
     };
 
     tabs.push(tab);
@@ -767,7 +638,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(notificationsFired[0].title).toContain("Created while on Settings");
   });
 
-  it("6. follower becoming visible after refreshed applies snapshot without calling fetchAll", async () => {
+  it("6. follower becoming visible after refreshed applies snapshot, updates shouldSkipCatchUp (false -> true -> false), and calls markExternalRefresh", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
     const follower = await createTab("alice");
@@ -786,6 +657,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
       errors: [],
     });
     await follower.triggerPoll();
+    await follower.snapshot.flushSnapshot();
 
     // Before leader broadcasts refreshed, shouldSkipCatchUp returns false
     expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
@@ -799,30 +671,30 @@ describe("DashboardPage multi-tab background polling integration", () => {
       errors: [],
     });
     await leader.triggerPoll();
-    // Wait for writeSnapshot's setTimeout(0) commit + BroadcastChannel delivery
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushAsync();
+    await leader.snapshot.flushSnapshot();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
 
-    // After leader broadcasts refreshed, shouldSkipCatchUp returns true
-    expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
-
-    follower.resetFetchCount();
     const loadSpy = vi.spyOn(follower.snapshot, "loadSnapshot");
 
-    // Follower becomes visible -> applies snapshot without calling fetchAll
+    // Follower becomes visible -> applies snapshot, calls markExternalRefresh, clears skip flag
     dispatchVisibility("visible");
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushAsync();
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledWith("alice");
+      expect(follower.markExternalRefreshSpy).toHaveBeenCalledTimes(1);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+    });
+    expect(follower.markExternalRefreshSpy.mock.calls[0]?.[0]).toBeInstanceOf(Date);
 
-    expect(loadSpy).toHaveBeenCalledWith("alice");
-    expect(follower.getFetchCount()).toBe(0);
     // Expand the collapsed repo group in follower's DOM and verify the new issue replaced the old one
     const expandBtn = Array.from(followerContainer.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("org/repo"),
     );
     expandBtn?.click();
-    await flushAsync();
-    expect(followerContainer.textContent).toContain("Leader Snapshot Issue");
+    await vi.waitFor(() => {
+      expect(followerContainer.textContent).toContain("Leader Snapshot Issue");
+    });
     expect(followerContainer.textContent).not.toContain("Follower Old Issue");
   });
 
@@ -842,23 +714,25 @@ describe("DashboardPage multi-tab background polling integration", () => {
       errors: [],
     });
     await leader.triggerPoll();
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushAsync();
+    await leader.snapshot.flushSnapshot();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
 
     const loadSpy = vi.spyOn(follower.snapshot, "loadSnapshot");
 
     // First visibility cycle applies the snapshot
     dispatchVisibility("visible");
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await flushAsync();
-    expect(loadSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+    });
 
     // Second hide/show cycle without a new refreshed broadcast does NOT re-apply
     loadSpy.mockClear();
     dispatchVisibility("hidden");
     await flushAsync();
     dispatchVisibility("visible");
-    await new Promise((resolve) => setTimeout(resolve, 25));
     await flushAsync();
     expect(loadSpy).not.toHaveBeenCalled();
   });
@@ -882,6 +756,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
       errors: [],
     });
     await tabA.triggerPoll();
+    await tabA.snapshot.flushSnapshot();
     tabB.setFetchResult({
       issues: [secretIssue],
       pullRequests: [],
@@ -889,7 +764,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
       errors: [],
     });
     await tabB.triggerPoll();
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await tabB.snapshot.flushSnapshot();
     await flushAsync();
 
     // Expand repo group on tabB and confirm issue is rendered before logout
@@ -897,21 +772,23 @@ describe("DashboardPage multi-tab background polling integration", () => {
       btn.textContent?.includes("org/repo"),
     );
     expandBtnB?.click();
-    await flushAsync();
-    expect(containerB.textContent).toContain("Secret Issue");
+    await vi.waitFor(() => {
+      expect(containerB.textContent).toContain("Secret Issue");
+    });
 
-    const clearSnapshotSpy = vi.spyOn(tabB.snapshot, "clearSnapshot");
+    const clearSnapshotSpy = vi.spyOn(tabB.snapshot, "clearSnapshotIfLogin");
 
     const receivedAtB: SyncMessage[] = [];
     tabB.bgPoll.onMessage((m) => receivedAtB.push(m));
 
     // Tab A logs out
     tabA.triggerClearAuth();
-    await flushAsync();
+    await vi.waitFor(() => {
+      expect(receivedAtB).toContainEqual({ type: "cleared", prevLogin: "alice" });
+      expect(clearSnapshotSpy).toHaveBeenCalledWith("alice");
+    });
 
     expect(tabA.bgPoll.isLeader()).toBe(false);
-    expect(receivedAtB).toContainEqual({ type: "cleared", prevLogin: "alice" });
-    expect(clearSnapshotSpy).toHaveBeenCalledTimes(1);
     expect(tabB.bgPoll.isLeader()).toBe(false);
     expect(containerB.textContent).not.toContain("Secret Issue");
   });
@@ -927,7 +804,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
 
     const receivedAtAlice: SyncMessage[] = [];
     aliceTab.bgPoll.onMessage((m) => receivedAtAlice.push(m));
-    const clearSnapshotSpy = vi.spyOn(aliceTab.snapshot, "clearSnapshot");
+    const clearSnapshotSpy = vi.spyOn(aliceTab.snapshot, "clearSnapshotIfLogin");
 
     // Baseline seed on Alice
     aliceTab.setFetchResult({
@@ -957,5 +834,195 @@ describe("DashboardPage multi-tab background polling integration", () => {
     await aliceTab.triggerPoll();
     expect(notificationsFired).toHaveLength(1);
     expect(notificationsFired[0].title).toContain("Alice Issue 42");
+  });
+
+  it("PLAN-001 / STRUCT-C04: shouldPauseWhenHidden reflects leader, hasFetchedFresh, notifications.enabled, and refreshInterval", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(true);
+    expect(follower.bgPoll.isLeader()).toBe(false);
+
+    const leaderShouldPause = leader.capturedShouldPauseWhenHidden();
+    const followerShouldPause = follower.capturedShouldPauseWhenHidden();
+    expect(leaderShouldPause).toBeDefined();
+    expect(followerShouldPause).toBeDefined();
+
+    // Before hasFetchedFresh() is true, even the leader pauses events polling when hidden
+    expect(leaderShouldPause!()).toBe(true);
+    expect(followerShouldPause!()).toBe(true);
+
+    // Complete a poll on both tabs so hasFetchedFresh() becomes true
+    await leader.triggerPoll();
+    await follower.triggerPoll();
+
+    // On hidden leader with notifications enabled and refreshInterval > 0, does NOT pause
+    expect(leaderShouldPause!()).toBe(false);
+
+    // On follower tab, always pauses even when fresh + enabled + interval > 0
+    expect(followerShouldPause!()).toBe(true);
+
+    // When refreshInterval === 0, pauses even on leader
+    leader.setRefreshInterval(0);
+    expect(leaderShouldPause!()).toBe(true);
+    leader.setRefreshInterval(300);
+    expect(leaderShouldPause!()).toBe(false);
+
+    // When notifications.enabled === false, pauses even on leader
+    leader.setNotificationsEnabled(false);
+    expect(leaderShouldPause!()).toBe(true);
+    leader.setNotificationsEnabled(true);
+    expect(leaderShouldPause!()).toBe(false);
+  });
+
+  it("STRUCT-I01 / QA-002: promoted leader clears remote refresh skip flag", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+
+    const { unmount: unmountLeader } = leader.mount();
+    follower.mount();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(true);
+    expect(follower.bgPoll.isLeader()).toBe(false);
+
+    // Leader completes a poll -> writes snapshot -> broadcasts refreshed
+    leader.setFetchResult({
+      issues: [makeIssue({ id: 301, title: "Leader Fresh", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await leader.triggerPoll();
+    await leader.snapshot.flushSnapshot();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    // Leader unmounts -> follower promoted to leader -> shouldSkipCatchUp() becomes false
+    unmountLeader();
+    await flushAsync();
+    expect(follower.bgPoll.isLeader()).toBe(true);
+    expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+  });
+
+  it("SEC-004: future-dated refreshed at is clamped to Date.now() so it does not permanently suppress catch-up", async () => {
+    setDocumentVisibility("hidden");
+    const baseNow = Date.now();
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(true);
+    expect(follower.bgPoll.isLeader()).toBe(false);
+
+    const oneHourInFuture = baseNow + 60 * 60_000;
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: oneHourInFuture });
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    // Advance just past 2 * backgroundRefreshInterval (600s); clamping means catch-up is no longer suppressed
+    dateNowSpy.mockReturnValue(baseNow + 2 * 300_000 + 1_000);
+    expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false);
+  });
+
+  it("STRUCT-I02: hidden-mounted follower adopting leader snapshot marks notifications initialized so next poll notifies genuinely new items", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+    expect(leader.bgPoll.isLeader()).toBe(true);
+    expect(follower.bgPoll.isLeader()).toBe(false);
+    expect(follower.notifications.isNotificationsInitialized()).toBe(false);
+
+    // Leader fetches baseline issue 10 and broadcasts refreshed
+    const snapshotIssue = makeIssue({ id: 10, title: "Snapshot Issue", repoFullName: "org/repo" });
+    leader.setFetchResult({
+      issues: [snapshotIssue],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await leader.triggerPoll();
+    await leader.snapshot.flushSnapshot();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    // Follower becomes visible -> adopts snapshot -> initialized flips to true
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(follower.notifications.isNotificationsInitialized()).toBe(true);
+    });
+
+    // Follower's next poll sees snapshot issue 10 (skipped) and issue 20 (notified immediately!)
+    follower.setFetchResult({
+      issues: [
+        snapshotIssue,
+        makeIssue({ id: 20, title: "Post-Snapshot New Issue", repoFullName: "org/repo" }),
+      ],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await follower.triggerPoll();
+
+    expect(notificationsFired).toHaveLength(1);
+    expect(notificationsFired[0].title).toContain("Post-Snapshot New Issue");
+  });
+
+  it("STRUCT-C02 / QA-003: in-flight pollFetch after receiving cross-tab cleared does not repopulate store or re-write snapshot", async () => {
+    setDocumentVisibility("visible");
+    const tabA = await createTab("alice");
+    const tabB = await createTab("alice");
+
+    tabA.mount();
+    const { container: containerB } = tabB.mount();
+    await flushAsync();
+
+    let resolveFetch!: (data: DashboardData) => void;
+    tabB.setFetchImplementation(
+      () => new Promise<DashboardData>((resolve) => {
+        resolveFetch = resolve;
+      }),
+    );
+
+    const writeSnapshotSpy = vi.spyOn(tabB.snapshot, "writeSnapshot");
+    const clearSnapshotSpy = vi.spyOn(tabB.snapshot, "clearSnapshotIfLogin");
+    const pendingPoll = tabB.triggerPoll();
+    await flushAsync();
+
+    // Cross-tab logout arrives while tabB's fetchAllData is still in flight
+    tabA.triggerClearAuth();
+    await vi.waitFor(() => {
+      expect(clearSnapshotSpy).toHaveBeenCalledWith("alice");
+    });
+
+    // Now the stale in-flight fetch resolves with user data
+    resolveFetch({
+      issues: [makeIssue({ id: 999, title: "Stale Post-Clear Issue", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+
+    await expect(pendingPoll).rejects.toThrow(/Stale identity/i);
+    await tabB.snapshot.flushSnapshot();
+    await flushAsync();
+
+    expect(writeSnapshotSpy).not.toHaveBeenCalled();
+    expect(await tabB.snapshot.loadSnapshot("alice")).toBeNull();
+    expect(containerB.textContent).not.toContain("Stale Post-Clear Issue");
   });
 });

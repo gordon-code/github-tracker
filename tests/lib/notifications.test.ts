@@ -3,6 +3,7 @@ import {
   canNotify,
   detectNewItems,
   dispatchNotifications,
+  isNotificationsInitialized,
   markSeen,
   sanitizeNotificationText,
   setNotifierGate,
@@ -341,6 +342,25 @@ describe("sanitizeNotificationText", () => {
   it("trims trailing ZWJ before ellipsis on truncation boundary", () => {
     expect(sanitizeNotificationText("👩‍💻x", 3)).toBe("👩…");
   });
+
+  it("SEC-005: strips soft hyphen, deprecated format controls (U+206A-U+206F), and standalone/leading/trailing/consecutive ZWJs while keeping valid emoji sequences", () => {
+    const zwj = String.fromCodePoint(0x200d);
+    const deprecated = String.fromCodePoint(0x206a, 0x206b, 0x206c, 0x206d, 0x206e, 0x206f);
+    const softHyphen = String.fromCodePoint(0x00ad);
+
+    expect(sanitizeNotificationText(`soft${softHyphen}hyphen`, 80)).toBe("softhyphen");
+    expect(sanitizeNotificationText(`pre${deprecated}post`, 80)).toBe("prepost");
+    expect(sanitizeNotificationText(zwj, 80)).toBe("");
+    expect(sanitizeNotificationText(`${zwj}${zwj}${zwj}`, 80)).toBe("");
+    expect(sanitizeNotificationText(`${zwj}hello${zwj}`, 80)).toBe("hello");
+    expect(sanitizeNotificationText(`a${zwj}${zwj}b`, 80)).toBe("ab");
+    expect(sanitizeNotificationText(`a ${zwj} b`, 80)).toBe("a b");
+
+    // Valid ZWJ emoji sequences remain intact
+    expect(sanitizeNotificationText("👩‍💻", 80)).toBe("👩‍💻");
+    expect(sanitizeNotificationText("👨‍👩‍👧‍👦", 80)).toBe("👨‍👩‍👧‍👦");
+    expect(sanitizeNotificationText(`${zwj}👩‍💻 and 👨‍👩‍👧‍👦${zwj}`, 80)).toBe("👩‍💻 and 👨‍👩‍👧‍👦");
+  });
 });
 
 // ── dispatchNotifications ─────────────────────────────────────────────────────
@@ -517,6 +537,21 @@ describe("dispatchNotifications", () => {
 
     expect(NotificationMock).toHaveBeenCalledTimes(1);
     expect(NotificationMock.mock.calls[0][1].body).toBe("alpha, beta, gamma…");
+  });
+
+  it("SEC-005: skips ZWJ-only titles so they do not consume batch body slots", () => {
+    const zwj = String.fromCodePoint(0x200d);
+    const titles = [zwj, `${zwj}${zwj}`, ` ${zwj} `, "first", "second", "third", "fourth"];
+    const issues = titles.map((title, idx) => {
+      const issue = makeIssue(idx + 1);
+      issue.title = title;
+      return issue;
+    });
+
+    dispatchNotifications(makeNewItems({ issues }), makeConfig());
+
+    expect(NotificationMock).toHaveBeenCalledTimes(1);
+    expect(NotificationMock.mock.calls[0][1].body).toBe("first, second, third…");
   });
 
   it("returns empty batch body when all sampled titles sanitize to empty", () => {
@@ -749,5 +784,29 @@ describe("setNotifierGate and markSeen", () => {
 
     const probe = detectNewItems(makeData([makeIssue(1), makeIssue(2)]));
     expect(probe.issues.map((i) => i.id)).toEqual([2]);
+  });
+
+  it("STRUCT-I02: markSeen with { markInitialized: true } flips isNotificationsInitialized() so subsequent detectNewItems notifies genuinely new items", () => {
+    expect(isNotificationsInitialized()).toBe(false);
+
+    // Without markInitialized, initialized stays false
+    markSeen({ issueIds: [1] });
+    expect(isNotificationsInitialized()).toBe(false);
+
+    // With markInitialized: true, initialized becomes true
+    markSeen({ issueIds: [1, 2], prIds: [10], runIds: [100] }, { markInitialized: true });
+    expect(isNotificationsInitialized()).toBe(true);
+
+    // Subsequent detectNewItems notifies genuinely new items while skipping marked IDs
+    const detected = detectNewItems(
+      makeData(
+        [makeIssue(1), makeIssue(2), makeIssue(3)],
+        [makePr(10), makePr(11)],
+        [makeRun(100), makeRun(101)],
+      ),
+    );
+    expect(detected.issues.map((i) => i.id)).toEqual([3]);
+    expect(detected.pullRequests.map((p) => p.id)).toEqual([11]);
+    expect(detected.workflowRuns.map((r) => r.id)).toEqual([101]);
   });
 });

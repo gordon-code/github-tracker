@@ -73,6 +73,7 @@ export interface PollCoordinator {
   isRefreshing: () => boolean;
   lastRefreshAt: () => Date | null;
   manualRefresh: () => void;
+  markExternalRefresh: (at: Date) => void;
   destroy: () => void;
 }
 
@@ -429,7 +430,7 @@ export async function fetchAllData(
 // ── Poll coordinator ──────────────────────────────────────────────────────────
 
 const REJITTER_WINDOW_MS = 30_000; // ±30 seconds jitter
-const REVISIT_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
+export const REVISIT_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
 const OUTAGE_PROBE_INTERVAL_MS = 60_000; // 60s status probe when refreshInterval === 0 during API outage
 const MIN_POLL_CHECK_MS = 15_000; // Minimum reschedule floor for timer wakes
 const DEFAULT_BACKGROUND_INTERVAL_SEC = 300; // 5 minutes
@@ -491,6 +492,7 @@ export function createPollCoordinator(
   let onlineListener: (() => void) | null = null;
   let lastFetchAt = 0;
   let nextDueAt = 0;
+  let hiddenAt: number | null = isHidden() ? Date.now() : null;
   let catchUpPending = false;
   let destroyed = false;
   let pendingForce = false;
@@ -690,6 +692,7 @@ export function createPollCoordinator(
     fetchStartCount++;
     lastFetchAt = Date.now();
     catchUpPending = false;
+    scheduleNext({ resetDueAt: true });
     setIsRefreshing(true);
     // Fire-and-forget: seeds footer signals concurrently with fetchAll. If GET /rate_limit
     // resolves after a GraphQL response, the footer briefly shows pre-query remaining (cosmetic).
@@ -789,13 +792,12 @@ export function createPollCoordinator(
     let delayMs: number;
     if (scheduleOptions?.resetDueAt || lastFetchAt === 0) {
       delayMs = withJitter(baseMs);
-      nextDueAt = now + delayMs;
     } else {
       const minDelay = Math.min(MIN_POLL_CHECK_MS, baseMs);
       const remainingMs = baseMs - (now - lastFetchAt);
       delayMs = Math.max(minDelay, remainingMs);
-      nextDueAt = now + delayMs;
     }
+    nextDueAt = now + delayMs;
     timerId = setTimeout(onTimerWake, delayMs);
   }
 
@@ -822,6 +824,9 @@ export function createPollCoordinator(
 
   function handleVisibilityChange(): void {
     if (isHidden()) {
+      if (hiddenAt === null) {
+        hiddenAt = Date.now();
+      }
       if (wakeTimeoutId !== null) {
         clearTimeout(wakeTimeoutId);
         wakeTimeoutId = null;
@@ -832,11 +837,15 @@ export function createPollCoordinator(
     }
 
     // Became visible
+    const wasHiddenFor = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+    hiddenAt = null;
     checkPatExpiryReminder(config.authMethod, config.patExpiresAt);
     const skipCatchUp = shouldSkipCatchUp();
     const needsCatchUp =
-      !skipCatchUp &&
-      (catchUpPending || Date.now() - lastFetchAt > REVISIT_THRESHOLD_MS);
+      catchUpPending ||
+      (!skipCatchUp &&
+        (lastFetchAt === 0 ||
+          (wasHiddenFor > REVISIT_THRESHOLD_MS && Date.now() - lastFetchAt > REVISIT_THRESHOLD_MS)));
 
     if (needsCatchUp) {
       // Reset the poll timer immediately so a scheduled wake cannot fire
@@ -853,7 +862,6 @@ export function createPollCoordinator(
         }
       }, WAKE_GRACE_MS);
     } else {
-      catchUpPending = false;
       scheduleNext({ resetDueAt: skipCatchUp });
     }
   }
@@ -878,7 +886,7 @@ export function createPollCoordinator(
     scheduledFg = fg;
     scheduledBg = bg;
     scheduledEligible = eligible;
-    scheduleNext();
+    scheduleNext({ resetDueAt: wakeTimeoutId !== null });
   });
 
   // Reactive effect: run 60s status probe in manual mode (interval === 0) during API outage
@@ -942,7 +950,19 @@ export function createPollCoordinator(
     }
   }
 
-  return { isRefreshing, lastRefreshAt, manualRefresh, destroy };
+  function markExternalRefresh(at: Date): void {
+    if (destroyed) return;
+    setLastRefreshAt(at);
+    const ms = at.getTime();
+    if (Number.isFinite(ms)) {
+      lastFetchAt = Math.max(lastFetchAt, ms);
+    }
+    if (!isHidden()) {
+      scheduleNext();
+    }
+  }
+
+  return { isRefreshing, lastRefreshAt, manualRefresh, markExternalRefresh, destroy };
 }
 
 // ── Hot poll: targeted refresh for in-flight items ───────────────────────────

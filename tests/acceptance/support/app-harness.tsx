@@ -166,6 +166,7 @@ export function installEmptyPolling(): void {
         isRefreshing: () => false,
         lastRefreshAt: () => null,
         manualRefresh: vi.fn(),
+        markExternalRefresh: vi.fn(),
         destroy: vi.fn(),
       };
     },

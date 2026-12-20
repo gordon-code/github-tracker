@@ -40,11 +40,14 @@ export function setNotifierGate(fn: (() => boolean) | null): void {
   notifierGate = fn;
 }
 
-export function markSeen(ids: {
-  issueIds?: readonly number[];
-  prIds?: readonly number[];
-  runIds?: readonly number[];
-}): void {
+export function markSeen(
+  ids: {
+    issueIds?: readonly number[];
+    prIds?: readonly number[];
+    runIds?: readonly number[];
+  },
+  options?: { markInitialized?: boolean },
+): void {
   if (ids.issueIds) {
     for (const id of ids.issueIds) markIdSeen(seenIssueIds, id);
   }
@@ -54,6 +57,13 @@ export function markSeen(ids: {
   if (ids.runIds) {
     for (const id of ids.runIds) markIdSeen(seenRunIds, id);
   }
+  if (options?.markInitialized) {
+    initialized = true;
+  }
+}
+
+export function isNotificationsInitialized(): boolean {
+  return initialized;
 }
 
 function markIdSeen(set: Set<number>, id: number): void {
@@ -136,15 +146,17 @@ function isStrippedCodePoint(code: number): boolean {
   return (
     code <= 0x001f ||
     (code >= 0x007f && code <= 0x009f) ||
+    code === 0x00ad ||
     code === 0x061c ||
     code === 0x200b ||
     code === 0x200c ||
-    // Keep U+200D (ZWJ) so emoji sequences such as 👩‍💻 render intact.
+    // Keep U+200D (ZWJ) so valid emoji sequences such as 👩‍💻 render intact;
+    // standalone/leading/trailing/consecutive ZWJs are stripped below.
     code === 0x200e ||
     code === 0x200f ||
     (code >= 0x202a && code <= 0x202e) ||
     (code >= 0x2060 && code <= 0x2064) ||
-    (code >= 0x2066 && code <= 0x2069) ||
+    (code >= 0x2066 && code <= 0x206f) ||
     (code >= 0xd800 && code <= 0xdfff) ||
     code === 0xfeff
   );
@@ -152,8 +164,9 @@ function isStrippedCodePoint(code: number): boolean {
 
 /**
  * Normalizes untrusted notification text by collapsing whitespace-like controls,
- * stripping control/bidi/invisible formatting characters and lone surrogates
- * (while keeping ZWJ), and truncating to `max` Unicode code points with an ellipsis.
+ * stripping control/bidi/invisible formatting characters, soft hyphens, deprecated
+ * format chars, lone surrogates, and standalone ZWJ (while keeping ZWJ inside emoji
+ * sequences), and truncating to `max` Unicode code points with an ellipsis.
  */
 export function sanitizeNotificationText(s: string, max: number): string {
   const limit = Number.isNaN(max) ? 0 : Math.floor(max);
@@ -174,8 +187,22 @@ export function sanitizeNotificationText(s: string, max: number): string {
     }
   }
   const collapsed = cleaned.replaceAll(/\s+/g, " ").trim();
-  const codePoints = Array.from(collapsed);
-  if (codePoints.length <= limit) return collapsed;
+  const rawCodePoints = Array.from(collapsed);
+  const filtered: string[] = [];
+  for (let i = 0; i < rawCodePoints.length; i++) {
+    const ch = rawCodePoints[i];
+    if (ch === ZWJ) {
+      const prev = rawCodePoints[i - 1];
+      const next = rawCodePoints[i + 1];
+      if (!prev || !next || prev === ZWJ || next === ZWJ || /\s/.test(prev) || /\s/.test(next)) {
+        continue;
+      }
+    }
+    filtered.push(ch);
+  }
+  const normalized = filtered.join("").replaceAll(/\s+/g, " ").trim();
+  const codePoints = Array.from(normalized);
+  if (codePoints.length <= limit) return normalized;
   if (limit === 1) return "…";
   let end = limit - 1;
   while (end > 0 && codePoints[end - 1] === ZWJ) {

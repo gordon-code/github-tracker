@@ -50,6 +50,7 @@ vi.mock("../../../src/app/lib/dashboard-snapshot", () => ({
   writeSnapshot: vi.fn(),
   flushSnapshot: vi.fn().mockResolvedValue(undefined),
   clearSnapshot: vi.fn().mockResolvedValue(undefined),
+  clearSnapshotIfLogin: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../../../src/app/lib/sentry-facade", async (importOriginal) => {
@@ -122,6 +123,7 @@ vi.mock("../../../src/app/lib/notifications", () => ({
   dispatchNotifications: vi.fn(),
   setNotifierGate: vi.fn(),
   markSeen: vi.fn(),
+  isNotificationsInitialized: vi.fn(() => false),
   _resetNotificationState: vi.fn(),
 }));
 
