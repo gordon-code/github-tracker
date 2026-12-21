@@ -18,10 +18,8 @@ interface TooltipProps {
 
 type ActivationIntent = "hover" | "focus";
 
-const TRIGGER_BASE_CLASS = "inline-flex items-center";
-
 function triggerClass(extra: string | undefined) {
-  return `${TRIGGER_BASE_CLASS}${extra ? ` ${extra}` : ""}`;
+  return `inline-flex items-center${extra ? ` ${extra}` : ""}`;
 }
 
 // Tooltips are rendered on every badge of every row, but most are never hovered or focused.

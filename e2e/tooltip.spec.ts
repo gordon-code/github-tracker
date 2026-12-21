@@ -43,5 +43,9 @@ test(
     // Outlast the 300ms hover delay; the :hover re-check must keep the tooltip closed.
     await page.waitForTimeout(600);
     await expect(page.getByRole("tooltip")).toHaveCount(0);
+
+    // The pass did reach the trigger: the placeholder was swapped for Kobalte's (closed) trigger.
+    const wrapper = trigger.locator("xpath=ancestor::span[contains(@class, 'inline-flex')][1]");
+    await expect(wrapper).toHaveAttribute("data-closed", "");
   },
 );

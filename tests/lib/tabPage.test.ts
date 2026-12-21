@@ -40,10 +40,18 @@ describe("createTabPage", () => {
   });
 
   it("does not reset on mount", () => {
-    const t = setup(5, "tab-a");
-    t.setPage(3);
-    expect(t.page()).toBe(3);
-    t.dispose();
+    let dispose!: () => void;
+    const page = createRoot((d) => {
+      dispose = d;
+      const [count] = createSignal(5);
+      const [tab] = createSignal<string | undefined>("tab-a");
+      const [p, setP] = createTabPage(count, tab);
+      // Set before the root's initial effects run; a non-deferred reset would undo it.
+      setP(3);
+      return p;
+    });
+    expect(page()).toBe(3);
+    dispose();
   });
 
   it("returns to the first page when the custom tab changes", () => {

@@ -600,8 +600,7 @@ export async function fetchRateLimitDetails(clientOverride?: GitHubOctokitInstan
     return { ..._lastFetchResult };
   }
 
-  // Share one request among concurrent callers (e.g. the double focusin a first
-  // keyboard focus on a lazily-activated tooltip dispatches).
+  // Share one request among concurrent callers (rapid hover/focus triggers).
   if (_inflightFetch) {
     const shared = await _inflightFetch;
     return shared && { ...shared };

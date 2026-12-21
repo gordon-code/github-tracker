@@ -36,6 +36,7 @@ export function computePageLayout<G>(
 export function computePageLayout<G>(
   groups: G[],
   approxPageSize: number,
+  // The default is only reachable through the RepoGroup overload; the generic one requires countItems.
   countItems: (group: G) => number = (group) => (group as unknown as RepoGroup<unknown>).items.length,
 ): { boundaries: number[]; pageCount: number } {
   if (groups.length === 0) return { boundaries: [0], pageCount: 1 };
