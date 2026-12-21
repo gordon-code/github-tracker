@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from "@solidjs/testing-library";
 import userEvent from "@testing-library/user-event";
 import FilterBar from "../../../src/app/components/layout/FilterBar";
 import { PR_ENRICHMENT_DEGRADED_MESSAGE } from "../../../src/shared/types";
+import { hoverTooltip, isTooltipOpen } from "../../helpers/tooltip";
 
 // Mock view store
 vi.mock("../../../src/app/stores/view", () => ({
@@ -225,14 +226,16 @@ describe("FilterBar", () => {
     expect(tooltipTrigger.classList.contains("inline-flex")).toBe(true);
     // Keyboard users can reach the explanation via Tab
     expect(tooltipTrigger.getAttribute("tabindex")).toBe("0");
-    fireEvent.pointerEnter(tooltipTrigger);
+    const liveTrigger = hoverTooltip(tooltipTrigger);
     vi.advanceTimersByTime(300);
     const tooltipContent = document.querySelector('[role="tooltip"]');
     expect(tooltipContent?.hasAttribute("data-expanded")).toBe(true);
     expect(tooltipContent?.textContent).toBe(PR_ENRICHMENT_DEGRADED_MESSAGE);
-    fireEvent.pointerLeave(tooltipTrigger);
-    // Cover the 100ms closeDelay and Kobalte's 300ms globalSkipDelayTimeout
+    fireEvent.pointerLeave(liveTrigger);
+    // The trigger's 100ms close timer closes the tooltip; the extra time also clears Kobalte's
+    // 300ms globalSkipDelayTimeout so shared tooltip state resets before the next test.
     vi.advanceTimersByTime(300);
+    expect(isTooltipOpen()).toBe(false);
   });
 
   it("does not render partial-sync-indicator when partialSync is false or omitted", () => {

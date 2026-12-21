@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { createSignal } from "solid-js";
 import WorkflowRunRow from "../../src/app/components/dashboard/WorkflowRunRow";
 import { makeWorkflowRun } from "../helpers/index";
+import { hoverTooltip, isTooltipOpen } from "../helpers/tooltip";
 
 const MOCK_NOW = new Date("2026-03-30T12:00:00Z").getTime();
 
@@ -48,13 +49,15 @@ describe("WorkflowRunRow", () => {
     ));
     const timeTrigger = container.querySelector("time")?.closest("span.inline-flex");
     expect(timeTrigger).not.toBeNull();
-    fireEvent.pointerEnter(timeTrigger!);
+    const liveTrigger = hoverTooltip(timeTrigger!);
     vi.advanceTimersByTime(300);
     expect(document.body.textContent).toContain(
       `Created: ${new Date(createdAt).toLocaleString()}`
     );
-    fireEvent.pointerLeave(timeTrigger!);
+    expect(isTooltipOpen()).toBe(true);
+    fireEvent.pointerLeave(liveTrigger);
     vi.advanceTimersByTime(500);
+    expect(isTooltipOpen()).toBe(false);
     unmount();
     vi.useRealTimers();
   });

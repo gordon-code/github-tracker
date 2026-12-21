@@ -46,6 +46,7 @@ pnpm lint              # Type-aware lint check (oxlint — root + mcp/)
 pnpm lint:fix          # Auto-fix safe lint findings (oxlint)
 pnpm run screenshot    # Capture dashboard screenshot (saves to docs/)
 pnpm bundle:report     # Build and print client bundle sizes + top-20 entry modules (deploy-safe)
+pnpm solid2:inventory  # Print per-API counts and file lists of Solid 1.x APIs that change in Solid 2 (see docs/SOLID2_READINESS.md)
 pnpm csp:update        # Rebuild without CSP check and update SHA-256 script hashes in public/_headers
 pnpm mcp:serve         # Start the MCP server (requires GITHUB_TOKEN)
 ```
@@ -76,6 +77,7 @@ pnpm test -- tests/path/to/test.ts
 - Use `createMemo` for derived state; don't recompute inside JSX
 - Use `<Show>` and `<Switch>`/`<Match>` instead of ternaries or early returns
 - Early returns in components break SolidJS reactivity — use `<Show>` as a wrapper instead
+- Planning a move to Solid 2? See [docs/SOLID2_READINESS.md](docs/SOLID2_READINESS.md) for the API inventory, blockers, and migration order. Re-run `pnpm solid2:inventory` to refresh counts. Prefer not to add new uses of APIs that Solid 2 removes (`createComputed`, `createMutable`, `createResource`, `Context.Provider`). `on(` and `batch(` are fine to keep using; they have mechanical Solid 2 rewrites (see the doc).
 
 **UI components:**
 - Tailwind v4 + daisyUI v5 for styling — use semantic classes (`btn`, `card`, `badge`) over raw utilities where possible

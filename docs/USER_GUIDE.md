@@ -135,6 +135,8 @@ Custom tabs let you create named, filtered views over the Issues, PRs, or Action
 
 **Managing tabs:** In **Settings > Custom Tabs** you can edit, reorder, and delete custom tabs. Up to 10 custom tabs are supported.
 
+**Pagination:** Custom tabs paginate like their base type, and each custom tab opens on its first page when you switch to it.
+
 ### Personal Summary Strip
 
 A summary strip appears directly below the tab bar whenever there is actionable activity. It shows counts for:
@@ -301,6 +303,10 @@ The Actions tab is enabled by default. You can disable it in **Settings > GitHub
 ### Workflow Grouping
 
 Workflow runs are grouped first by repository, then by workflow name. Each workflow group shows its most recent runs up to the configured limit (default: 3 runs per workflow, up to 5 workflows per repo). Collapsed repository headers and workflow summary cards display counts and status accents for passing, failing, running, `pending action` (such as deployment or environment approval gates), and `pending condition` (queued, pending, or requested runs), and individual run rows show matching status icons and duration labels (`running...`, `pending action`, `pending condition`).
+
+### Pagination
+
+When your repos hold more workflows than fit on one page, the Actions tab paginates just like Issues and Pull Requests, using the same **Items per page** setting. The page size counts workflows, not individual runs, and a repository is never split across pages. Changing a filter or toggling **Show PR runs** returns you to the first page, and **Expand all** / **Collapse all** apply to every page.
 
 ### Show PR Runs
 

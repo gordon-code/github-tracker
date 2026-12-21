@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@solidjs/testing-library";
 import userEvent from "@testing-library/user-event";
+import { createSignal } from "solid-js";
 import { makeIssue, makeTrackedItem } from "../../helpers/index";
 
 // ── localStorage mock ─────────────────────────────────────────────────────────
@@ -946,5 +947,65 @@ describe("IssuesTab — customTabId filter preset", () => {
     ));
 
     screen.getByText("My issue");
+  });
+});
+
+describe("IssuesTab — cv-auto on expanded group bodies", () => {
+  const issues = [
+    makeIssue({ id: 1, title: "Issue A", repoFullName: "owner/repo-a", surfacedBy: ["me"] }),
+    makeIssue({ id: 2, title: "Issue B", repoFullName: "owner/repo-b", surfacedBy: ["me"] }),
+  ];
+
+  it("applies cv-auto to the expanded list body only, not collapsed groups or the group wrapper", () => {
+    setTabFilter("issues", "scope", "all");
+    setViewState(produce((s) => {
+      s.expandedRepos.issues["owner/repo-a"] = true;
+    }));
+
+    const { container } = render(() => <IssuesTab issues={issues} userLogin="me" />);
+
+    const expanded = container.querySelector('[data-repo-group="owner/repo-a"]')!;
+    const collapsed = container.querySelector('[data-repo-group="owner/repo-b"]')!;
+
+    const body = expanded.querySelector(".cv-auto");
+    expect(body).not.toBeNull();
+    expect(body?.getAttribute("role")).toBe("list");
+    expect(body?.classList.contains("compact:[--cv-intrinsic-size:128px]")).toBe(true);
+    expect(expanded.classList.contains("cv-auto")).toBe(false);
+    expect(collapsed.querySelector(".cv-auto")).toBeNull();
+    expect(container.querySelectorAll(".cv-auto")).toHaveLength(1);
+  });
+
+  it("adds cv-auto to every group on expand-all and removes it on collapse-all", () => {
+    setTabFilter("issues", "scope", "all");
+    setAllExpanded("issues", true);
+
+    const { container } = render(() => <IssuesTab issues={issues} userLogin="me" />);
+    expect(container.querySelectorAll('[role="list"].cv-auto')).toHaveLength(2);
+    // Rows themselves never carry the class
+    expect(container.querySelectorAll('[role="listitem"].cv-auto')).toHaveLength(0);
+
+    setAllExpanded("issues", false);
+    expect(container.querySelectorAll(".cv-auto")).toHaveLength(0);
+  });
+});
+
+describe("IssuesTab — custom tab page reset", () => {
+  it("returns to page 1 when the custom tab id changes on the same instance", async () => {
+    const user = userEvent.setup();
+    updateConfig({ itemsPerPage: 10 });
+    // 15 repos x 1 issue each => 10 per page, 2 pages
+    const issues = Array.from({ length: 15 }, (_, i) =>
+      makeIssue({ id: i + 1, title: `Issue ${i + 1}`, repoFullName: `owner/repo-${String(i).padStart(2, "0")}`, surfacedBy: ["me"] })
+    );
+    const [tabId, setTabId] = createSignal("custom-issues-a");
+    render(() => <IssuesTab issues={issues} userLogin="me" customTabId={tabId()} />);
+
+    screen.getByText(/Page 1 of 2/);
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    screen.getByText(/Page 2 of 2/);
+
+    setTabId("custom-issues-b");
+    screen.getByText(/Page 1 of 2/);
   });
 });

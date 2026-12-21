@@ -1,11 +1,13 @@
 import { createEffect, createMemo, For, Show } from "solid-js";
 import { createStore } from "solid-js/store";
+import { config } from "../../stores/config";
 import type { WorkflowRun } from "../../services/api";
 import { viewState, setViewState, ignoreItem, unignoreItem, toggleExpandedRepo, setAllExpanded, isRepoExpanded, pruneExpandedRepos, pruneLockedRepos, ActionsFiltersSchema } from "../../stores/view";
 import { createTabFilterHandlers, mergeActiveFilters } from "../../lib/tabFilters";
 import { isRunVisible, isWorkflowRunPending, isWorkflowRunWaiting, matchesActionsConclusionFilter } from "../../lib/filters";
 import WorkflowSummaryCard from "./WorkflowSummaryCard";
 import IgnoreBadge from "./IgnoreBadge";
+import PaginationControls from "../shared/PaginationControls";
 import SkeletonRows from "../shared/SkeletonRows";
 import { actionsFilterGroups, KNOWN_CONCLUSIONS, KNOWN_EVENTS } from "../shared/filterTypes";
 import FilterToolbar from "../shared/FilterToolbar";
@@ -14,7 +16,8 @@ import ExpandCollapseButtons from "../shared/ExpandCollapseButtons";
 import RepoLockControls from "../shared/RepoLockControls";
 import RepoGitHubLink from "../shared/RepoGitHubLink";
 import EmptyLockedRepoRow from "../shared/EmptyLockedRepoRow";
-import { orderRepoGroups, ensureLockedRepoGroups, groupKeys, indexGroups, arraysShallowEqual } from "../../lib/grouping";
+import { orderRepoGroups, ensureLockedRepoGroups, computePageLayout, slicePageGroups, groupKeys, indexGroups, arraysShallowEqual } from "../../lib/grouping";
+import { createTabPage } from "../../lib/tabPage";
 import { createReorderHighlight } from "../../lib/reorderHighlight";
 import { createFlashDetection } from "../../lib/flashDetection";
 
@@ -194,8 +197,17 @@ export default function ActionsTab(props: ActionsTabProps) {
     return orderRepoGroups(withLocked, lockedForTab);
   });
   const visibleRepoGroups = repoGroups;
-  const repoGroupKeys = createMemo(() => groupKeys(visibleRepoGroups()), undefined, { equals: arraysShallowEqual });
-  const repoGroupIndex = createMemo(() => indexGroups(visibleRepoGroups()));
+  // Pages count workflow cards (what an expanded repo renders), not runs.
+  const countWorkflows = (group: RepoGroup) => group.workflows.length;
+  const pageLayout = createMemo(() => computePageLayout(visibleRepoGroups(), config.itemsPerPage, countWorkflows));
+  const pageCount = createMemo(() => pageLayout().pageCount);
+  const [page, setPage] = createTabPage(pageCount, () => props.customTabId);
+  const pageGroups = createMemo(() =>
+    slicePageGroups(visibleRepoGroups(), pageLayout().boundaries, pageCount(), page())
+  );
+  const totalWorkflows = createMemo(() => visibleRepoGroups().reduce((n, g) => n + countWorkflows(g), 0));
+  const repoGroupKeys = createMemo(() => groupKeys(pageGroups()), undefined, { equals: arraysShallowEqual });
+  const repoGroupIndex = createMemo(() => indexGroups(pageGroups()));
 
   createEffect(() => {
     const names = activeRepoNames();
@@ -221,7 +233,10 @@ export default function ActionsTab(props: ActionsTabProps) {
             <input
               type="checkbox"
               checked={viewState.showPrRuns}
-              onChange={(e) => setViewState("showPrRuns", e.currentTarget.checked)}
+              onChange={(e) => {
+                setViewState("showPrRuns", e.currentTarget.checked);
+                setPage(0);
+              }}
               class="checkbox checkbox-sm checkbox-primary"
             />
             Show PR runs
@@ -229,8 +244,14 @@ export default function ActionsTab(props: ActionsTabProps) {
           <FilterToolbar
             groups={actionsFilterGroups}
             values={activeFilters()}
-            onChange={(f, v) => handleFilterChange(f, v)}
-            onResetAll={() => handleResetFilters()}
+            onChange={(f, v) => {
+              handleFilterChange(f, v);
+              setPage(0);
+            }}
+            onResetAll={() => {
+              handleResetFilters();
+              setPage(0);
+            }}
           />
         </div>
         <div class="shrink-0 flex items-center gap-2 py-0.5">
@@ -251,7 +272,7 @@ export default function ActionsTab(props: ActionsTabProps) {
       </Show>
 
       {/* Repo groups + locked stubs */}
-      <Show when={(!props.loading || props.workflowRuns.length > 0) && visibleRepoGroups().length > 0}>
+      <Show when={(!props.loading || props.workflowRuns.length > 0) && pageGroups().length > 0}>
         <For each={repoGroupKeys()}>
           {(repoName) => {
             const repoGroup = () => repoGroupIndex().get(repoName) ?? { repoFullName: repoName, workflows: [] };
@@ -357,7 +378,7 @@ export default function ActionsTab(props: ActionsTabProps) {
 
                   {/* Workflow cards grid */}
                   <Show when={isExpanded()}>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-3">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-3 cv-auto [--cv-intrinsic-size:100px]">
                       <For each={workflowKeys()}>
                         {(wfId) => {
                           const wfGroup = () =>
@@ -395,6 +416,17 @@ export default function ActionsTab(props: ActionsTabProps) {
         <div class="p-8 text-center text-base-content/50">
           <p class="text-sm">No workflow runs found.</p>
         </div>
+      </Show>
+
+      <Show when={!props.loading || props.workflowRuns.length > 0}>
+        <PaginationControls
+          page={page()}
+          pageCount={pageCount()}
+          totalItems={totalWorkflows()}
+          itemLabel="workflow"
+          onPrev={() => setPage((p) => Math.max(0, p - 1))}
+          onNext={() => setPage((p) => Math.min(pageCount() - 1, p + 1))}
+        />
       </Show>
 
       {/* Upstream repos exclusion note */}

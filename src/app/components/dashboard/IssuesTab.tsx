@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, For, Show } from "solid-js";
 import { config, type TrackedUser } from "../../stores/config";
 import { viewState, updateViewState, ignoreItem, unignoreItem, toggleExpandedRepo, setAllExpanded, isRepoExpanded, pruneExpandedRepos, pruneLockedRepos, trackItem, untrackItem, IssueFiltersSchema } from "../../stores/view";
 import { createTabFilterHandlers, mergeActiveFilters } from "../../lib/tabFilters";
@@ -16,6 +16,7 @@ import ExpandCollapseButtons from "../shared/ExpandCollapseButtons";
 import { deriveInvolvementRoles } from "../../lib/format";
 import RepoGroupHeader from "../shared/RepoGroupHeader";
 import { groupByRepo, computePageLayout, slicePageGroups, orderRepoGroups, ensureLockedRepoGroups, isUserInvolved, groupKeys, indexGroups, arraysShallowEqual } from "../../lib/grouping";
+import { createTabPage } from "../../lib/tabPage";
 import { createReorderHighlight } from "../../lib/reorderHighlight";
 import RepoLockControls from "../shared/RepoLockControls";
 import RepoGitHubLink from "../shared/RepoGitHubLink";
@@ -44,8 +45,6 @@ const ISSUE_FILTER_DEFAULTS = IssueFiltersSchema.parse({});
 
 
 export default function IssuesTab(props: IssuesTabProps) {
-  const [page, setPage] = createSignal(0);
-
   const tabKey = () => props.customTabId ?? "issues";
 
   const trackedUserMap = createMemo(() =>
@@ -201,16 +200,12 @@ export default function IssuesTab(props: IssuesTabProps) {
   });
   const pageLayout = createMemo(() => computePageLayout(repoGroups(), config.itemsPerPage));
   const pageCount = createMemo(() => pageLayout().pageCount);
+  const [page, setPage] = createTabPage(pageCount, () => props.customTabId);
   const pageGroups = createMemo(() =>
     slicePageGroups(repoGroups(), pageLayout().boundaries, pageCount(), page())
   );
   const pageGroupKeys = createMemo(() => groupKeys(pageGroups()), undefined, { equals: arraysShallowEqual });
   const groupIndex = createMemo(() => indexGroups(pageGroups()));
-
-  createEffect(() => {
-    const max = pageCount() - 1;
-    if (page() > max) setPage(max);
-  });
 
   const activeRepoNames = createMemo(() =>
     props.configRepoNames ?? [...new Set(props.issues.map((i) => i.repoFullName))]
@@ -378,7 +373,7 @@ export default function IssuesTab(props: IssuesTabProps) {
                         }
                       />
                       <Show when={isExpanded()}>
-                        <div role="list" class="divide-y divide-base-300">
+                        <div role="list" class="divide-y divide-base-300 cv-auto compact:[--cv-intrinsic-size:128px]">
                           <For each={repoGroup().items}>
                             {(issue) => (
                               <div role="listitem" class={
