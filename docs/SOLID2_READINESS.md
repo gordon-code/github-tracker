@@ -63,7 +63,7 @@ Counts come from `scripts/solid2-inventory.sh` over `src/` (`*.ts` and `*.tsx`) 
 | `from "solid-js/web"` | 1 | 1 | `from "@solidjs/web"` | `index.tsx` (`render`). Adds `@solidjs/web` as a dependency. |
 | `from "solid-js/store"` | 5 | 5 | `from "solid-js"` | The store moved into core. Import-only change. |
 
-APIs not covered by the script but worth a glance during migration: `lazy()` (wrapped by `lazyWithReload` in `lib/chunk-reload.ts`), `createRoot` (module-level root in `services/poll.ts`), `untrack` (`App.tsx`, `poll.ts`), and `getOwner` / `runWithOwner` (`App.tsx` only). The 2.0 behaviour of these was not part of the verified research for this snapshot.
+APIs not covered by the script but worth a glance during migration: `lazy()` (wrapped by `lazyWithReload` in `lib/chunk-reload.ts`), `createRoot` (module-level root in `services/poll.ts`), `untrack` (8 files across `components/`, `services/`, and `stores/`; heaviest in `services/poll.ts`, `stores/view.ts`, and `RepoSelector.tsx`), and `getOwner` / `runWithOwner` (`App.tsx` only). The 2.0 behaviour of these was not part of the verified research for this snapshot.
 
 ### Risky sites
 
@@ -72,7 +72,7 @@ These are the places where a mechanical rewrite is most likely to change behavio
 **`on()`-heavy effects in `components/dashboard/DashboardPage.tsx`** (5 `on(` calls, 21 `createEffect(` lines in the file). Several effects depend on a small set of triggers and then read many other reactive values untracked inside the callback:
 
 - Jira key detection depends on `[titleFingerprint, jiraAuthed]` and reads the dashboard store, the Jira client, and config untracked. In a split effect only the compute half tracks, so the dependency list must stay exactly those two sources and everything else must be read in the apply half.
-- Three `{ defer: true }` effects (Jira auth transition, post-refresh Jira poll, Jira scope filter change) rely on skipping the first run. These map to the `defer` option on the split effect; confirm its exact options shape before porting (unverified).
+- Four `{ defer: true }` effects (Jira auth transition, post-refresh Jira poll, Jira scope filter change, and the Renovate dashboard body fetch below) rely on skipping the first run. These map to the `defer` option on the split effect; confirm its exact options shape before porting (unverified).
 - The Renovate dashboard body fetch uses a tuple source `[() => coordinator()?.lastRefreshAt(), isGitHubApiOutage]` and an in-flight guard (`_fetchingDashboardBodies`). The compute half must return both values so the apply half sees a consistent snapshot.
 - `lib/field-persistence.ts` uses the `(value, prev)` form of `on()`: `on(options.isReadOnly, (readOnlyNow, wasReadOnly) => ...)`. In 2.0 the compute function receives `prev` (`undefined` on first run), so this needs a rewrite, not a rename.
 

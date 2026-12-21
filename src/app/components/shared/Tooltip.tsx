@@ -101,8 +101,8 @@ function ActiveTooltip(props: ActiveTooltipProps) {
   let triggerEl: HTMLElement | undefined;
 
   // A stationary pointer does not fire pointerenter again on the new trigger, so start the
-  // hover delay here. If the pointer left before this trigger existed, browsers never send the
-  // new trigger a pointerleave, so confirm it is still hovered when the timer fires.
+  // hover delay here. If the pointer left before this trigger existed, the new trigger may never
+  // get a pointerleave, so confirm it is still hovered when the timer fires.
   if (props.initialIntent === "hover") {
     hoverTimer = setTimeout(() => {
       if (triggerEl?.matches(":hover")) setIsHovered(true);

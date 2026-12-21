@@ -1,4 +1,4 @@
-import { createEffect, createSignal, on, type Accessor, type Setter } from "solid-js";
+import { createEffect, createMemo, createSignal, on, type Accessor, type Setter } from "solid-js";
 
 /**
  * Page index for a paginated dashboard tab. Clamps to the last page whenever
@@ -17,7 +17,10 @@ export function createTabPage(
     if (page() > max) setPage(max);
   });
 
-  createEffect(on(customTabId, () => setPage(0), { defer: true }));
+  // `on()` reruns whenever its source notifies, and the custom tab object can be replaced
+  // with the same id (e.g. a config sync from another browser tab); the memo dedupes by id.
+  const tabId = createMemo(customTabId);
+  createEffect(on(tabId, () => setPage(0), { defer: true }));
 
   return [page, setPage];
 }

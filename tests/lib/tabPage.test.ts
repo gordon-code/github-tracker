@@ -62,6 +62,21 @@ describe("createTabPage", () => {
     t.dispose();
   });
 
+  it("keeps the page when the custom tab object is replaced with the same id", () => {
+    let dispose!: () => void;
+    const t = createRoot((d) => {
+      dispose = d;
+      const [count] = createSignal(5);
+      const [tabObj, setTabObj] = createSignal({ id: "tab-a", name: "A" });
+      const [page, setPage] = createTabPage(count, () => tabObj().id);
+      return { page, setPage, setTabObj };
+    });
+    t.setPage(3);
+    t.setTabObj({ id: "tab-a", name: "A renamed" });
+    expect(t.page()).toBe(3);
+    dispose();
+  });
+
   it("returns to the first page when switching from the built-in tab to a custom tab", () => {
     const t = setup(5, undefined);
     t.setPage(2);
