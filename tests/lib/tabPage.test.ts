@@ -1,0 +1,64 @@
+import { describe, it, expect } from "vitest";
+import { createRoot, createSignal } from "solid-js";
+import { createTabPage } from "../../src/app/lib/tabPage";
+
+function setup(initialCount = 5, initialTab?: string) {
+  let dispose!: () => void;
+  const ctx = createRoot((d) => {
+    dispose = d;
+    const [count, setCount] = createSignal(initialCount);
+    const [tab, setTab] = createSignal<string | undefined>(initialTab);
+    const [page, setPage] = createTabPage(count, tab);
+    return { page, setPage, setCount, setTab };
+  });
+  return { ...ctx, dispose };
+}
+
+describe("createTabPage", () => {
+  it("starts on the first page and follows setPage", () => {
+    const t = setup();
+    expect(t.page()).toBe(0);
+    t.setPage(2);
+    expect(t.page()).toBe(2);
+    t.dispose();
+  });
+
+  it("clamps to the last page when the page count shrinks", () => {
+    const t = setup(5);
+    t.setPage(4);
+    t.setCount(2);
+    expect(t.page()).toBe(1);
+    t.dispose();
+  });
+
+  it("keeps the page when the page count grows", () => {
+    const t = setup(3);
+    t.setPage(2);
+    t.setCount(6);
+    expect(t.page()).toBe(2);
+    t.dispose();
+  });
+
+  it("does not reset on mount", () => {
+    const t = setup(5, "tab-a");
+    t.setPage(3);
+    expect(t.page()).toBe(3);
+    t.dispose();
+  });
+
+  it("returns to the first page when the custom tab changes", () => {
+    const t = setup(5, "tab-a");
+    t.setPage(3);
+    t.setTab("tab-b");
+    expect(t.page()).toBe(0);
+    t.dispose();
+  });
+
+  it("returns to the first page when switching from the built-in tab to a custom tab", () => {
+    const t = setup(5, undefined);
+    t.setPage(2);
+    t.setTab("tab-a");
+    expect(t.page()).toBe(0);
+    t.dispose();
+  });
+});

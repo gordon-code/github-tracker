@@ -522,8 +522,9 @@ let _clientToken: string | null = null;
 // Rate-limit detail cache state (see fetchRateLimitDetails). Declared before
 // syncClientWithToken() first runs so the identity-change reset can touch it.
 let _lastFetchTime = 0;
-let _lastFetchResult: { core: RateLimitInfo; graphql: RateLimitInfo } | null = null;
-let _inflightFetch: Promise<{ core: RateLimitInfo; graphql: RateLimitInfo } | null> | null = null;
+type RateLimitDetails = { core: RateLimitInfo; graphql: RateLimitInfo };
+let _lastFetchResult: RateLimitDetails | null = null;
+let _inflightFetch: Promise<RateLimitDetails | null> | null = null;
 // Bumped on every client identity change so a request started under the previous
 // token neither clears the new in-flight slot nor publishes its result.
 let _rateLimitGeneration = 0;
@@ -587,7 +588,7 @@ export function initClientWatcher(): void {
  * GET /rate_limit is free — not counted against rate limits by GitHub.
  * Returns null if client unavailable or request fails.
  */
-export async function fetchRateLimitDetails(clientOverride?: GitHubOctokitInstance): Promise<{ core: RateLimitInfo; graphql: RateLimitInfo } | null> {
+export async function fetchRateLimitDetails(clientOverride?: GitHubOctokitInstance): Promise<RateLimitDetails | null> {
   // Detect a token change first so a cached result or in-flight request from the
   // previous identity is dropped before it can be served.
   syncClientWithToken();

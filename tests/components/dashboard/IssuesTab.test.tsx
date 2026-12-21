@@ -970,6 +970,7 @@ describe("IssuesTab — cv-auto on expanded group bodies", () => {
     const body = expanded.querySelector(".cv-auto");
     expect(body).not.toBeNull();
     expect(body?.getAttribute("role")).toBe("list");
+    expect(body?.classList.contains("compact:[--cv-intrinsic-size:128px]")).toBe(true);
     expect(expanded.classList.contains("cv-auto")).toBe(false);
     expect(collapsed.querySelector(".cv-auto")).toBeNull();
     expect(container.querySelectorAll(".cv-auto")).toHaveLength(1);

@@ -203,6 +203,37 @@ describe("fetchRateLimitDetails — in-flight de-duplication", () => {
     expect(cached!.core.remaining).toBe(1000);
   });
 
+  it("keeps the new identity's in-flight request when a stale request settles", async () => {
+    const tokenRef: { value: string | null } = { value: "inflight-token-g" };
+    const gateA = deferredResponse();
+    const gateB = deferredResponse();
+    const mockFetch = vi.fn()
+      .mockReturnValueOnce(gateA.promise)
+      .mockReturnValueOnce(gateB.promise);
+    vi.stubGlobal("fetch", mockFetch);
+    const { fetchRateLimitDetails: freshFetch } = await freshModule(tokenRef);
+
+    const oldIdentity = freshFetch();
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+
+    tokenRef.value = "inflight-token-h";
+    const newIdentity = freshFetch();
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+    // The previous token's request settles while the new one is still pending.
+    gateA.resolve(makeSuccessResponse(25, 35));
+    await oldIdentity;
+
+    // A later caller under the new token joins its pending request instead of starting another.
+    const joiner = freshFetch();
+    gateB.resolve(makeSuccessResponse(1000, 1100));
+    const [b, joined] = await Promise.all([newIdentity, joiner]);
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(b!.core.remaining).toBe(1000);
+    expect(joined!.core.remaining).toBe(1000);
+  });
+
   it("drops the cached result on sign-out so a different token refetches", async () => {
     const tokenRef: { value: string | null } = { value: "inflight-token-e" };
     const mockFetch = vi.fn()

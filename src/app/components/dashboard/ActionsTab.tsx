@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createMemo, For, Show } from "solid-js";
 import { createStore } from "solid-js/store";
 import { config } from "../../stores/config";
 import type { WorkflowRun } from "../../services/api";
@@ -17,6 +17,7 @@ import RepoLockControls from "../shared/RepoLockControls";
 import RepoGitHubLink from "../shared/RepoGitHubLink";
 import EmptyLockedRepoRow from "../shared/EmptyLockedRepoRow";
 import { orderRepoGroups, ensureLockedRepoGroups, computePageLayout, slicePageGroups, groupKeys, indexGroups, arraysShallowEqual } from "../../lib/grouping";
+import { createTabPage } from "../../lib/tabPage";
 import { createReorderHighlight } from "../../lib/reorderHighlight";
 import { createFlashDetection } from "../../lib/flashDetection";
 
@@ -110,7 +111,6 @@ function sortWorkflowsByStatus(workflows: WorkflowGroup[]): WorkflowGroup[] {
 const ACTIONS_FILTER_DEFAULTS = ActionsFiltersSchema.parse({});
 
 export default function ActionsTab(props: ActionsTabProps) {
-  const [page, setPage] = createSignal(0);
   const [expandedWorkflows, setExpandedWorkflows] = createStore<Record<string, boolean>>({});
 
   const tabKey = () => props.customTabId ?? "actions";
@@ -201,21 +201,13 @@ export default function ActionsTab(props: ActionsTabProps) {
   const countWorkflows = (group: RepoGroup) => group.workflows.length;
   const pageLayout = createMemo(() => computePageLayout(visibleRepoGroups(), config.itemsPerPage, countWorkflows));
   const pageCount = createMemo(() => pageLayout().pageCount);
+  const [page, setPage] = createTabPage(pageCount, () => props.customTabId);
   const pageGroups = createMemo(() =>
     slicePageGroups(visibleRepoGroups(), pageLayout().boundaries, pageCount(), page())
   );
   const totalWorkflows = createMemo(() => visibleRepoGroups().reduce((n, g) => n + countWorkflows(g), 0));
   const repoGroupKeys = createMemo(() => groupKeys(pageGroups()), undefined, { equals: arraysShallowEqual });
   const repoGroupIndex = createMemo(() => indexGroups(pageGroups()));
-
-  createEffect(() => {
-    const max = pageCount() - 1;
-    if (page() > max) setPage(max);
-  });
-
-  // Switching between two custom tabs of this type reuses this instance, so each
-  // tab starts on its first page.
-  createEffect(on(() => props.customTabId, () => setPage(0), { defer: true }));
 
   createEffect(() => {
     const names = activeRepoNames();

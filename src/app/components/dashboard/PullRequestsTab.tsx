@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createMemo, For, Show } from "solid-js";
 import { config, type TrackedUser } from "../../stores/config";
 import { viewState, ignoreItem, unignoreItem, toggleExpandedRepo, setAllExpanded, isRepoExpanded, pruneExpandedRepos, pruneLockedRepos, trackItem, untrackItem, PullRequestFiltersSchema } from "../../stores/view";
 import { createTabFilterHandlers, mergeActiveFilters } from "../../lib/tabFilters";
@@ -22,6 +22,7 @@ import RoleBadge from "../shared/RoleBadge";
 import SkeletonRows from "../shared/SkeletonRows";
 import RepoGroupHeader from "../shared/RepoGroupHeader";
 import { groupByRepo, computePageLayout, slicePageGroups, orderRepoGroups, ensureLockedRepoGroups, isUserInvolved, groupKeys, indexGroups, arraysShallowEqual } from "../../lib/grouping";
+import { createTabPage } from "../../lib/tabPage";
 import { createReorderHighlight } from "../../lib/reorderHighlight";
 import { createFlashDetection } from "../../lib/flashDetection";
 import RepoLockControls from "../shared/RepoLockControls";
@@ -88,8 +89,6 @@ function reviewDecisionOrder(decision: PullRequest["reviewDecision"]): number {
 }
 
 export default function PullRequestsTab(props: PullRequestsTabProps) {
-  const [page, setPage] = createSignal(0);
-
   const tabKey = () => props.customTabId ?? "pullRequests";
 
   const trackedUserMap = createMemo(() =>
@@ -277,20 +276,12 @@ export default function PullRequestsTab(props: PullRequestsTabProps) {
   });
   const pageLayout = createMemo(() => computePageLayout(repoGroups(), config.itemsPerPage));
   const pageCount = createMemo(() => pageLayout().pageCount);
+  const [page, setPage] = createTabPage(pageCount, () => props.customTabId);
   const pageGroups = createMemo(() =>
     slicePageGroups(repoGroups(), pageLayout().boundaries, pageCount(), page())
   );
   const pageGroupKeys = createMemo(() => groupKeys(pageGroups()), undefined, { equals: arraysShallowEqual });
   const groupIndex = createMemo(() => indexGroups(pageGroups()));
-
-  createEffect(() => {
-    const max = pageCount() - 1;
-    if (page() > max) setPage(max);
-  });
-
-  // Switching between two custom tabs of this type reuses this instance, so each
-  // tab starts on its first page.
-  createEffect(on(() => props.customTabId, () => setPage(0), { defer: true }));
 
   const activeRepoNames = createMemo(() =>
     props.configRepoNames ?? [...new Set(props.pullRequests.map((pr) => pr.repoFullName))]
