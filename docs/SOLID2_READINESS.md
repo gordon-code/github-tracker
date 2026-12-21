@@ -4,7 +4,9 @@ This document tracks what it would take to move GitHub Tracker from SolidJS 1.9 
 
 **Decision: no-go for now.** Solid 2.0 is stable and most of the ecosystem has shipped stable releases, but a few blockers remain (see [Dependency blockers](#dependency-blockers)). No migration work has started and nothing in `src/` has been changed for Solid 2.
 
-## Status snapshot (2026-12-20)
+## Status snapshot
+
+_Last updated: 2026-12-20._
 
 Solid 2.0 final shipped on 2026-11-17 ("The Long Hold"). The 2.0 release candidates started on 2026-08-13 with `v2.0.0-rc.0`, which froze the API.
 
@@ -43,7 +45,7 @@ Counts come from `scripts/solid2-inventory.sh` over `src/` (`*.ts` and `*.tsx`) 
 | `createResource` | 2 | 1 | `createMemo` returning a promise, wrapped in `<Loading>` | Only `OrgSelector.tsx` (one import, one call). `.loading` becomes `<Loading>` or `isPending()`; `.error` becomes `<Errored>`; `refetch` becomes `refresh()`. |
 | `startTransition` / `useTransition` | 0 | 0 | `<Loading>`, `isPending()`, optimistic primitives | Not used. |
 | `batch(` | 7 | 2 | Removed: writes batch in a microtask by default | `DashboardPage.tsx` (6) wraps groups of store writes (three keyed `reconcile` writes, sometimes alongside a plain store patch or signal setters); `stores/config.ts` (1). Do not replace with `flush()`; that forces synchronous work. Use `flush()` only where state must be observed synchronously (typically tests). |
-| `on(` | 16 | 11 | Move dependencies into the compute half of a split `createEffect`; `defer` option for the old `{ defer: true }` | See [risky sites](#risky-sites). Sanity range for this count is roughly 9 to 20 lines; a sudden jump to hundreds would mean the boundary class in the script is broken and is matching method calls or identifiers such as `button(`. |
+| `on(` | 14 | 9 | Move dependencies into the compute half of a split `createEffect`; `defer` option for the old `{ defer: true }` | See [risky sites](#risky-sites). Sanity range for this count is roughly 9 to 20 lines; a sudden jump to hundreds would mean the boundary class in the script is broken and is matching method calls or identifiers such as `button(`. |
 | `produce(` | 47 | 4 | Pass the draft callback directly to the store setter | `stores/view.ts` (31), `stores/config.ts` (7), `PersonalSummaryStrip.tsx` (5), `DashboardPage.tsx` (4). Includes at least one comment match. See [risky sites](#risky-sites). |
 | `createComputed` | 0 | 0 | `createMemo`, split `createEffect`, or function-form `createSignal(fn)` | Not used. |
 | `createMutable` | 0 | 0 | `createStore` with draft setters | Not used. |
@@ -56,7 +58,7 @@ Counts come from `scripts/solid2-inventory.sh` over `src/` (`*.ts` and `*.tsx`) 
 | `mergeProps` | 0 | 0 | `merge(...sources)` | Not used. Note: an explicit `undefined` overrides in `merge`, unlike `mergeProps`. |
 | `splitProps` | 0 | 0 | `omit(props, "a", "b")` | Not used. `omit` returns only the remainder, not a tuple. |
 | `.Provider` | 0 | 0 | The context object is itself the component | Not used. |
-| `createEffect(` | 78 | 27 | Split form `createEffect(compute, apply)` | Heaviest sites: `DashboardPage.tsx` (21), `services/poll.ts` (9), `IssuesTab.tsx` (6), `PullRequestsTab.tsx` (6), `App.tsx` (5). Every effect needs a compute and apply split; see [risky sites](#risky-sites). |
+| `createEffect(` | 74 | 28 | Split form `createEffect(compute, apply)` | Heaviest sites: `DashboardPage.tsx` (21), `services/poll.ts` (9), `App.tsx` (5), `IssuesTab.tsx` (4), `PullRequestsTab.tsx` (4), `JiraAssignedTab.tsx` (4). Every effect needs a compute and apply split; see [risky sites](#risky-sites). |
 | `classList=` | 4 | 2 | Object or array `class` | `ToastContainer.tsx` and `RepoSelector.tsx`. Not part of the original removed-API list but listed in the v2.0.0-rc.0 release notes. |
 | `from "solid-js/web"` | 1 | 1 | `from "@solidjs/web"` | `index.tsx` (`render`). Adds `@solidjs/web` as a dependency. |
 | `from "solid-js/store"` | 5 | 5 | `from "solid-js"` | The store moved into core. Import-only change. |
@@ -124,7 +126,7 @@ Do each step on its own branch so a regression bisects cleanly, and keep `pnpm t
 
 1. **Tooling and compiler.** Move to `@solidjs/vite-plugin` 3 (rename from `vite-plugin-solid`), add `@solidjs/web`, bump `solid-js`, `@solidjs/router`, and `@kobalte/core` together (they share the `solid-js ^2` peer). Update the `solid-js/web` import and check that the CSP-hash and Cloudflare Vite plugins still work with the new compiler. Run `solid-migration-assistant` here for a first report.
 2. **Stores.** Update `solid-js/store` imports to `solid-js`; drop `produce(` wrappers in `stores/view.ts`, `stores/config.ts`, `PersonalSummaryStrip.tsx`, and `DashboardPage.tsx`; rework `reconcile(...)` calls to the draft form; remove `batch(`. Re-run the unit tests that assert immediately after store writes.
-3. **Effects and `on()`.** Convert every `createEffect(` to the split compute/apply form, starting with the 16 `on(` call sites (see [risky sites](#risky-sites)). Replace `onMount` with `onSettled`. Audit effects that read reactive values after an early return.
+3. **Effects and `on()`.** Convert every `createEffect(` to the split compute/apply form, starting with the 14 `on(` call sites (see [risky sites](#risky-sites)). Replace `onMount` with `onSettled`. Audit effects that read reactive values after an early return.
 4. **Async and resources.** Replace `createResource` in `OrgSelector.tsx` with an async memo under `<Loading>`; rename `<Suspense>` to `<Loading>` and `ErrorBoundary` to `<Errored>`; re-verify the stale-chunk reload path.
 5. **Components.** `<Index>` to `<For keyed={false}>`; `classList=` to `class`; Kobalte 0.13 to 2.x component API changes; Sentry facade onto `@sentry/solid/solid2`.
 6. **Tests.** Move to the stable `@solidjs/testing-library` 1.x, replace any assertions that depend on synchronous store or signal reads after a write (use `flush()` there), and revisit the happy-dom `createResource` workaround.
@@ -139,4 +141,4 @@ The script is read-only, scans `src/` only, and works with both GNU and BSD (mac
 
 `on(`, `batch(`, and `produce(` use the POSIX ERE boundary class `(^|[^.[:alnum:]_$])` so they do not match method calls or identifiers that merely end in those names (`button(`, `.on(`, `$on(`). `\w` is not a valid class escape inside a POSIX bracket expression, which is why the class is spelled out. If the `on(` count ever jumps into the hundreds, the boundary class has regressed.
 
-Because the doc is curated, after re-running the script update the counts in the [API inventory](#api-inventory) table and the date in the [status snapshot](#status-snapshot-2026-12-20) by hand, and re-check the version table against npm and the linked release pages.
+Because the doc is curated, after re-running the script update the counts in the [API inventory](#api-inventory) table and the "Last updated" date in the [status snapshot](#status-snapshot) by hand, and re-check the version table against npm and the linked release pages.

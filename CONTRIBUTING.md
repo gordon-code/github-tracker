@@ -46,6 +46,7 @@ pnpm lint              # Type-aware lint check (oxlint — root + mcp/)
 pnpm lint:fix          # Auto-fix safe lint findings (oxlint)
 pnpm run screenshot    # Capture dashboard screenshot (saves to docs/)
 pnpm bundle:report     # Build and print client bundle sizes + top-20 entry modules (deploy-safe)
+pnpm solid2:inventory  # Print per-API counts and file lists of Solid 1.x APIs that change in Solid 2 (see docs/SOLID2_READINESS.md)
 pnpm csp:update        # Rebuild without CSP check and update SHA-256 script hashes in public/_headers
 pnpm mcp:serve         # Start the MCP server (requires GITHUB_TOKEN)
 ```
