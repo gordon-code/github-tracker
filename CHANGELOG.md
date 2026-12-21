@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.3.0...github-tracker@0.4.0) (2026-12-21)
+
+
+### Features
+
+* **notifications:** add background polling with leader election and notification hardening ([#212](https://github.com/gordon-code/github-tracker/issues/212)) ([331ec24](https://github.com/gordon-code/github-tracker/commit/331ec2435df5b28e9da215f16aa0f73fc3386074))
+
+
+### Performance
+
+* lazy tooltips, content-visibility, Actions pagination, Solid 2 inventory ([#214](https://github.com/gordon-code/github-tracker/issues/214)) ([709713d](https://github.com/gordon-code/github-tracker/commit/709713de349137203b2ecb6cb1f0960278d4ff0b))
+
 ## [0.3.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.2.0...github-tracker@0.3.0) (2026-12-20)
 
 
