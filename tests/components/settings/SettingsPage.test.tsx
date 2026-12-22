@@ -860,7 +860,7 @@ describe("SettingsPage — replace token", () => {
 
     // Reopen and verify input was cleared
     await user.click(screen.getByRole("button", { name: "Replace" }));
-    const reopenedInput = screen.getByLabelText(/new personal access token/i) as HTMLInputElement;
+    const reopenedInput = screen.getByLabelText<HTMLInputElement>(/new personal access token/i);
     expect(reopenedInput.value).toBe("");
   });
 
@@ -1762,8 +1762,8 @@ describe("SettingsPage — Data: Export with encrypted credentials", () => {
     await waitFor(() => screen.getByRole("button", { name: "Preparing..." }));
     const preparingBtn = screen.getByRole("button", { name: "Preparing..." });
     expect(preparingBtn.getAttribute("aria-busy")).toBe("true");
-    const cancelBtn = screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
-    const configOnlyBtn = screen.getByRole("button", { name: "Export config only" }) as HTMLButtonElement;
+    const cancelBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Cancel" });
+    const configOnlyBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Export config only" });
     expect(cancelBtn.disabled).toBe(true);
     expect(configOnlyBtn.disabled).toBe(true);
 
@@ -1950,7 +1950,7 @@ describe("SettingsPage — Data: Import with encrypted credentials", () => {
     renderSettings();
     selectCredFile();
     await waitFor(() => screen.getByLabelText(/one-time code/i));
-    const codeField = screen.getByLabelText(/one-time code/i) as HTMLInputElement;
+    const codeField = screen.getByLabelText<HTMLInputElement>(/one-time code/i);
     fireEvent.input(codeField, { target: { value: CODE } });
     const form = codeField.closest("form")!;
     // Two submits fired before the first unseal resolves — guard must dedupe.
@@ -1979,7 +1979,7 @@ describe("SettingsPage — Data: Import with encrypted credentials", () => {
     await user.click(screen.getByRole("button", { name: "Submit" }));
     await waitFor(() => screen.getByText(/sign you in as/i));
 
-    const continueBtn = screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement;
+    const continueBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Continue" });
     fireEvent.click(continueBtn);
     // Force a second dispatch past the (already-applied) disabled attribute to
     // exercise the in-function re-entry guard directly.
@@ -2252,7 +2252,7 @@ describe("SettingsPage — PAT expiration reminder", () => {
     localStorage.setItem(PAT_EXPIRY_DISMISSED_KEY, "2026-11-26:1d");
     renderSettings();
 
-    const dateInput = screen.getByLabelText("PAT expiration date") as HTMLInputElement;
+    const dateInput = screen.getByLabelText<HTMLInputElement>("PAT expiration date");
     fireEvent.change(dateInput, { target: { value: "2026-12-01" } });
 
     expect(config.patExpiresAt).toBe("2026-12-01");
@@ -2330,7 +2330,7 @@ describe("SettingsPage — PAT expiration reminder", () => {
     renderSettings();
 
     // Trigger an active notification first so _activePatExpiryKey is set
-    const dateInput = screen.getByLabelText("PAT expiration date") as HTMLInputElement;
+    const dateInput = screen.getByLabelText<HTMLInputElement>("PAT expiration date");
     fireEvent.change(dateInput, { target: { value: "2026-11-28" } });
     localStorage.setItem(PAT_EXPIRY_DISMISSED_KEY, "2026-11-28:3d");
     vi.mocked(errorsLib.dismissNotificationBySource).mockClear();
@@ -2584,7 +2584,7 @@ describe("SettingsPage — read-only while the stored-data schema is stale", () 
       value: { permission: "granted", requestPermission: vi.fn() },
     });
     renderSettings();
-    const bgSelect = screen.getByRole("button", { name: /background refresh/i }) as HTMLButtonElement;
+    const bgSelect = screen.getByRole<HTMLButtonElement>("button", { name: /background refresh/i });
     expect(bgSelect.disabled).toBe(false);
 
     _setSchemaStaleForTests(true);

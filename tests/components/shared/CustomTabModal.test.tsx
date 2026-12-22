@@ -191,7 +191,7 @@ describe("CustomTabModal — create mode", () => {
 
   it("defaults to 'issues' base type", () => {
     renderModal(true);
-    const typeSelect = screen.getByRole("combobox", { name: /type/i }) as HTMLSelectElement;
+    const typeSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: /type/i });
     expect(typeSelect.value).toBe("issues");
   });
 });
@@ -209,13 +209,13 @@ describe("CustomTabModal — edit mode", () => {
 
   it("pre-populates name from editingTab", () => {
     renderModal(true, makeTab({ name: "Existing Tab" }));
-    const input = screen.getByRole("textbox") as HTMLInputElement;
+    const input = screen.getByRole<HTMLInputElement>("textbox");
     expect(input.value).toBe("Existing Tab");
   });
 
   it("pre-populates base type from editingTab", () => {
     renderModal(true, makeTab({ baseType: "pullRequests" }));
-    const typeSelect = screen.getByRole("combobox", { name: /type/i }) as HTMLSelectElement;
+    const typeSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: /type/i });
     expect(typeSelect.value).toBe("pullRequests");
   });
 
@@ -525,14 +525,14 @@ describe("CustomTabModal — enableActions prop", () => {
 
   it("shows Actions option in type select when enableActions is true", () => {
     renderModalWithActions(true);
-    const typeSelect = screen.getByRole("combobox", { name: /type/i }) as HTMLSelectElement;
+    const typeSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: /type/i });
     const values = Array.from(typeSelect.options).map((o) => o.value);
     expect(values).toContain("actions");
   });
 
   it("hides Actions option in type select when enableActions is false", () => {
     renderModalWithActions(false);
-    const typeSelect = screen.getByRole("combobox", { name: /type/i }) as HTMLSelectElement;
+    const typeSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: /type/i });
     const values = Array.from(typeSelect.options).map((o) => o.value);
     expect(values).not.toContain("actions");
   });
@@ -546,14 +546,14 @@ describe("CustomTabModal — enableActions prop", () => {
         availableRepos={[]}
       />
     ));
-    const typeSelect = screen.getByRole("combobox", { name: /type/i }) as HTMLSelectElement;
+    const typeSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: /type/i });
     const values = Array.from(typeSelect.options).map((o) => o.value);
     expect(values).toContain("actions");
   });
 
   it("still shows Issues and Pull Requests options when enableActions is false", () => {
     renderModalWithActions(false);
-    const typeSelect = screen.getByRole("combobox", { name: /type/i }) as HTMLSelectElement;
+    const typeSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: /type/i });
     const values = Array.from(typeSelect.options).map((o) => o.value);
     expect(values).toContain("issues");
     expect(values).toContain("pullRequests");

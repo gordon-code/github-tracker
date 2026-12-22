@@ -69,7 +69,7 @@ describe("RepoLockControls", () => {
     render(() => (
       <RepoLockControls repoFullName="owner/repo" tabKey="issues" />
     ));
-    const upBtn = screen.getByLabelText("Move owner/repo up") as HTMLButtonElement;
+    const upBtn = screen.getByLabelText<HTMLButtonElement>("Move owner/repo up");
     expect(upBtn.disabled).toBe(true);
   });
 
@@ -78,7 +78,7 @@ describe("RepoLockControls", () => {
     render(() => (
       <RepoLockControls repoFullName="owner/repo" tabKey="issues" />
     ));
-    const downBtn = screen.getByLabelText("Move owner/repo down") as HTMLButtonElement;
+    const downBtn = screen.getByLabelText<HTMLButtonElement>("Move owner/repo down");
     expect(downBtn.disabled).toBe(true);
   });
 

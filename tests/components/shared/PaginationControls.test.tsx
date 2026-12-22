@@ -90,7 +90,7 @@ describe("PaginationControls", () => {
         onNext={vi.fn()}
       />
     ));
-    const prevBtn = screen.getByLabelText("Previous page") as HTMLButtonElement;
+    const prevBtn = screen.getByLabelText<HTMLButtonElement>("Previous page");
     expect(prevBtn.disabled).toBe(true);
   });
 
@@ -105,7 +105,7 @@ describe("PaginationControls", () => {
         onNext={vi.fn()}
       />
     ));
-    const nextBtn = screen.getByLabelText("Next page") as HTMLButtonElement;
+    const nextBtn = screen.getByLabelText<HTMLButtonElement>("Next page");
     expect(nextBtn.disabled).toBe(true);
   });
 

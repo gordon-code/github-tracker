@@ -4458,7 +4458,7 @@ describe("DashboardPage — PR approval integration", () => {
     expect(authStore.expireToken).not.toHaveBeenCalled();
     expect(screen.getByText("Review needed")).toBeTruthy();
 
-    const btnAfter = screen.getByLabelText("Approve #42 Fix race condition") as HTMLButtonElement;
+    const btnAfter = screen.getByLabelText<HTMLButtonElement>("Approve #42 Fix race condition");
     expect(btnAfter.disabled).toBe(false);
     expect(btnAfter.textContent).toBe("Approve");
   });
@@ -5551,7 +5551,7 @@ describe("DashboardPage — Mark PR ready integration", () => {
     });
 
     expect(authStore.expireToken).not.toHaveBeenCalled();
-    const btnAfter = screen.getByLabelText("Mark #77 Ship draft feature ready for review") as HTMLButtonElement;
+    const btnAfter = screen.getByLabelText<HTMLButtonElement>("Mark #77 Ship draft feature ready for review");
     expect(btnAfter.disabled).toBe(false);
     expect(btnAfter.textContent).toBe("Draft");
   });
@@ -5840,7 +5840,7 @@ describe("DashboardPage — PR mutation enrichment cache eviction", () => {
     // Handler finished: in-flight state cleared (button re-enabled) and the PR is still a draft
     // because the swapped-client early return skips the store update.
     await waitFor(() => {
-      const btn = screen.getByLabelText("Mark #77 Ship draft feature ready for review") as HTMLButtonElement;
+      const btn = screen.getByLabelText<HTMLButtonElement>("Mark #77 Ship draft feature ready for review");
       expect(btn.disabled).toBe(false);
     });
     expect(evictSpy).not.toHaveBeenCalled();
@@ -5865,7 +5865,7 @@ describe("DashboardPage — PR mutation enrichment cache eviction", () => {
     await waitFor(() => expect(graphqlMock).toHaveBeenCalledOnce());
     // Handler finished: in-flight state cleared, and the review decision was not updated
     await waitFor(() => {
-      const btn = screen.getByLabelText("Approve #42 Fix race condition") as HTMLButtonElement;
+      const btn = screen.getByLabelText<HTMLButtonElement>("Approve #42 Fix race condition");
       expect(btn.disabled).toBe(false);
     });
     expect(screen.getByText("Review needed")).toBeTruthy();

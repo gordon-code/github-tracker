@@ -98,6 +98,7 @@ A few things to know:
 - `createResource` error state is unreliable in happy-dom; use manual signals with `onMount` + async functions instead
 - Kobalte Select uses `aria-labelledby`, which overrides `aria-label` — query by regex in tests
 - If you're testing auth state, call `vi.resetModules()` and use dynamic imports — `auth.ts` reads localStorage at module scope
+- `vi.resetModules()` does not reset Solid itself: `tests/solid-singleton.ts` pins one Solid runtime per test file so statically imported `render` and `createSignal` keep working with re-imported components
 
 ## Branch and commit conventions
 

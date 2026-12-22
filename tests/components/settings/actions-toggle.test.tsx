@@ -151,7 +151,7 @@ afterEach(() => {
 describe("Actions enable toggle", () => {
   it("renders checked by default (enableActions defaults to true)", () => {
     renderSettings();
-    const toggle = screen.getByRole("switch", { name: /show actions tab/i }) as HTMLInputElement;
+    const toggle = screen.getByRole<HTMLInputElement>("switch", { name: /show actions tab/i });
     expect(toggle.checked).toBe(true);
   });
 
@@ -227,7 +227,7 @@ describe("Actions settings controls disabled state", () => {
   it("max workflows and max runs inputs are disabled when enableActions is false", () => {
     updateConfig({ enableActions: false });
     renderSettings();
-    const spinbuttons = screen.getAllByRole("spinbutton") as HTMLInputElement[];
+    const spinbuttons = screen.getAllByRole<HTMLInputElement>("spinbutton");
     const actionsInputs = spinbuttons.filter((el) => el.classList.contains("opacity-50"));
     expect(actionsInputs.length).toBeGreaterThanOrEqual(2);
     actionsInputs.forEach((input) => expect(input.disabled).toBe(true));
@@ -235,7 +235,7 @@ describe("Actions settings controls disabled state", () => {
 
   it("max workflows and max runs inputs are enabled when enableActions is true", () => {
     renderSettings();
-    const spinbuttons = screen.getAllByRole("spinbutton") as HTMLInputElement[];
+    const spinbuttons = screen.getAllByRole<HTMLInputElement>("spinbutton");
     const enabledInputs = spinbuttons.filter((el) => !el.disabled);
     expect(enabledInputs.length).toBeGreaterThanOrEqual(2);
   });
@@ -243,7 +243,7 @@ describe("Actions settings controls disabled state", () => {
   it("workflow runs notification toggle is disabled when Actions is off", () => {
     updateConfig({ enableActions: false });
     renderSettings();
-    const toggle = screen.getByRole("switch", { name: /workflow runs notifications/i }) as HTMLInputElement;
+    const toggle = screen.getByRole<HTMLInputElement>("switch", { name: /workflow runs notifications/i });
     expect(toggle.disabled).toBe(true);
   });
 

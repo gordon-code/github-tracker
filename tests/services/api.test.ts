@@ -70,8 +70,7 @@ function makeOctokit(
     request: vi.fn(requestImpl),
     graphql: vi.fn(graphqlImpl ?? (async () => ({}))),
     paginate: {
-      iterator: vi.fn((route: string, params?: unknown) => {
-        void params; // captured for test assertions
+      iterator: vi.fn((route: string, _params?: unknown) => {
         // For tests that need paginate.iterator, return a single page
         const data =
           route === "GET /user/orgs"
