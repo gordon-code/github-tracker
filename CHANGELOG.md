@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.0...github-tracker@0.4.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ci:** unblock dependency updates for Vite, Vitest and oxlint ([#215](https://github.com/gordon-code/github-tracker/issues/215)) ([ba91f0c](https://github.com/gordon-code/github-tracker/commit/ba91f0c5784f37da4ff53d7f9b0e84dcd2e5c604))
+
 ## [0.4.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.3.0...github-tracker@0.4.0) (2026-12-21)
 
 
