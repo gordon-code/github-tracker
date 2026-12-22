@@ -204,12 +204,9 @@ const indexCssAsset = files.find((f) => /^index-[^/]+\.css$/.test(f.name));
 const staticCssAsset = files.find((f) => /^static-pages-[^/]+\.css$/.test(f.name));
 const bootGzipBytes = bootAssets.reduce((s, f) => s + f.gzipBytes, 0);
 
+// index-*.js has no budget of its own: the bundler decides how boot code is split across
+// chunks, so boot size is capped by the combined budget and the ratchet below.
 const sizeBudgets = [
-  {
-    name: "Entry JS (index-*.js)",
-    actual: entryAsset ? entryAsset.gzipBytes : null,
-    max: 35 * 1024,
-  },
   {
     name: "Combined Initial Boot JS",
     actual: bootAssets.length > 0 ? bootGzipBytes : null,
