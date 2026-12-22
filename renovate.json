@@ -7,6 +7,12 @@
     {
       "matchPackageNames": ["oxlint", "oxlint-tsgolint"],
       "groupName": "oxlint"
+    },
+    {
+      "description": "Solid 2 is a coordinated migration, not a version bump. Remove this rule when that migration starts: see docs/SOLID2_READINESS.md.",
+      "matchPackageNames": ["solid-js", "@solidjs/router", "@kobalte/core"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
     }
   ]
 }
