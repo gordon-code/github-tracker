@@ -20,7 +20,7 @@ export default defineConfig({
           hookTimeout: 30_000,
           // fetch-guard.ts is browser-project-only (not in tests/setup.ts) so the
           // live-network smoke suite, which shares tests/setup.ts, stays unguarded.
-          setupFiles: ["tests/setup.ts", "tests/fetch-guard.ts"],
+          setupFiles: ["tests/solid-singleton.ts", "tests/setup.ts", "tests/fetch-guard.ts"],
           include: ["tests/**/*.test.ts", "tests/**/*.test.tsx", "tests/**/*.steps.tsx"],
           exclude: ["tests/worker/**", "tests/**/*.smoke.test.ts"],
         },
