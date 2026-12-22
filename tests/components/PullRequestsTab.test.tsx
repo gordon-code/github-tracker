@@ -851,7 +851,7 @@ describe("PullRequestsTab", () => {
       const badges = screen.getAllByTestId("draft-badge");
       expect(badges).toHaveLength(2);
 
-      const ownBtn = screen.getByLabelText("Mark #20 My Draft PR ready for review") as HTMLButtonElement;
+      const ownBtn = screen.getByLabelText<HTMLButtonElement>("Mark #20 My Draft PR ready for review");
       expect(ownBtn.tagName.toLowerCase()).toBe("button");
       expect(ownBtn.textContent).toBe("Draft");
 
@@ -882,7 +882,7 @@ describe("PullRequestsTab", () => {
       const compactBadges = screen.getAllByTestId("draft-badge");
       expect(compactBadges).toHaveLength(2);
 
-      const compactOwnBtn = screen.getByLabelText("Mark #20 My Draft PR ready for review") as HTMLButtonElement;
+      const compactOwnBtn = screen.getByLabelText<HTMLButtonElement>("Mark #20 My Draft PR ready for review");
       expect(compactOwnBtn.tagName.toLowerCase()).toBe("button");
       expect(compactOwnBtn.textContent).toBe("D");
 

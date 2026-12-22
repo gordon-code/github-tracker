@@ -65,13 +65,13 @@ describe("FilterBar", () => {
 
   it("refresh button is enabled by default", () => {
     render(() => <FilterBar {...defaultSortProps} />);
-    const refreshBtn = screen.getByLabelText("Refresh data") as HTMLButtonElement;
+    const refreshBtn = screen.getByLabelText<HTMLButtonElement>("Refresh data");
     expect(refreshBtn.disabled).toBe(false);
   });
 
   it("refresh button is disabled when isRefreshing=true", () => {
     render(() => <FilterBar {...defaultSortProps} isRefreshing={true} />);
-    const refreshBtn = screen.getByLabelText("Refresh data") as HTMLButtonElement;
+    const refreshBtn = screen.getByLabelText<HTMLButtonElement>("Refresh data");
     expect(refreshBtn.disabled).toBe(true);
   });
 

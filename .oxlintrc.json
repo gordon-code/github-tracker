@@ -36,6 +36,12 @@
   },
   "overrides": [
     {
+      "files": ["src/app/**/*.{ts,tsx}"],
+      "rules": {
+        "typescript/no-meaningless-void-operator": "off"
+      }
+    },
+    {
       "files": [
         "src/app/services/api.ts",
         "src/app/services/events.ts",

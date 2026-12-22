@@ -223,7 +223,7 @@ describe("LoginPage — PAT form navigation", () => {
     expect(screen.queryByLabelText(/expiration date/i)).toBeNull();
 
     await user.click(screen.getByText("Use a Personal Access Token"));
-    const expiryInput = screen.getByLabelText(/expiration date/i) as HTMLInputElement;
+    const expiryInput = screen.getByLabelText<HTMLInputElement>(/expiration date/i);
     expect(expiryInput.id).toBe("pat-expiry-input");
     expect(expiryInput.type).toBe("date");
   });
@@ -246,13 +246,13 @@ describe("LoginPage — PAT form navigation", () => {
     const user = userEvent.setup();
     render(() => <LoginPage />);
     await user.click(screen.getByText("Use a Personal Access Token"));
-    const expiryInput = screen.getByLabelText(/expiration date/i) as HTMLInputElement;
+    const expiryInput = screen.getByLabelText<HTMLInputElement>(/expiration date/i);
     fireEvent.input(expiryInput, { target: { value: "2027-06-01" } });
     expect(expiryInput.value).toBe("2027-06-01");
 
     await user.click(screen.getByText("Use OAuth instead"));
     await user.click(screen.getByText("Use a Personal Access Token"));
-    const reopenedInput = screen.getByLabelText(/expiration date/i) as HTMLInputElement;
+    const reopenedInput = screen.getByLabelText<HTMLInputElement>(/expiration date/i);
     expect(reopenedInput.value).toBe("");
   });
 });
@@ -709,7 +709,7 @@ describe("LoginPage — Import from backup", () => {
     await user.click(screen.getByRole("button", { name: "Restore credentials" }));
     await waitFor(() => screen.getByText(/sign you in as/i));
 
-    const continueBtn = screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement;
+    const continueBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Continue" });
     fireEvent.click(continueBtn);
     continueBtn.disabled = false;
     fireEvent.click(continueBtn);

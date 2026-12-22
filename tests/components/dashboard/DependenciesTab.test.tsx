@@ -927,7 +927,7 @@ describe("DependenciesTab — auto-merge badge and Approve action", () => {
     const badges = screen.getAllByTestId("draft-badge");
     expect(badges).toHaveLength(2);
 
-    const ownBtn = screen.getByLabelText("Mark #820 axios: 0.27.2 → 1.0.0 ready for review") as HTMLButtonElement;
+    const ownBtn = screen.getByLabelText<HTMLButtonElement>("Mark #820 axios: 0.27.2 → 1.0.0 ready for review");
     expect(ownBtn.tagName.toLowerCase()).toBe("button");
     expect(ownBtn.textContent).toBe("Draft");
 

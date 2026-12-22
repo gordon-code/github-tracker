@@ -353,7 +353,7 @@ describe("TrackedUsersSection — bot input handling", () => {
     const onSave = vi.fn();
     render(() => <TrackedUsersSection users={[]} onSave={onSave} />);
 
-    const input = screen.getByRole("textbox", { name: /github username/i }) as HTMLInputElement;
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: /github username/i });
     // Use fireEvent.input instead of userEvent.type — userEvent interprets [bot] as a special key sequence
     fireEvent.input(input, { target: { value: "Khepri-Bot[bot]" } });
     fireEvent.click(screen.getByRole("button", { name: /add/i }));

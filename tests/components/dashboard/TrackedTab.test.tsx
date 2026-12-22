@@ -526,7 +526,7 @@ describe("TrackedTab — auto-merge badge and Approve action", () => {
     const badges = screen.getAllByTestId("draft-badge");
     expect(badges).toHaveLength(2);
 
-    const ownBtn = screen.getByLabelText("Mark #930 My Tracked Draft PR ready for review") as HTMLButtonElement;
+    const ownBtn = screen.getByLabelText<HTMLButtonElement>("Mark #930 My Tracked Draft PR ready for review");
     expect(ownBtn.tagName.toLowerCase()).toBe("button");
     expect(ownBtn.textContent).toBe("Draft");
 
@@ -555,7 +555,7 @@ describe("TrackedTab — auto-merge badge and Approve action", () => {
       />
     ));
 
-    const compactOwnBtn = screen.getByLabelText("Mark #930 My Tracked Draft PR ready for review") as HTMLButtonElement;
+    const compactOwnBtn = screen.getByLabelText<HTMLButtonElement>("Mark #930 My Tracked Draft PR ready for review");
     expect(compactOwnBtn.textContent).toBe("D");
     fireEvent.click(compactOwnBtn);
     expect(compactOwnBtn.textContent).toBe("Ready?");

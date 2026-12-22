@@ -646,8 +646,8 @@ describe("SettingsPage Jira section — preserved settings when expired", () => 
     expect(screen.getByLabelText(/Issue key detection/i)).toBeTruthy();
     expect(screen.getByText("Expand issue details")).toBeTruthy();
 
-    const configureFieldsBtn = screen.getByRole("button", { name: /Configure fields/i }) as HTMLButtonElement;
-    const configureScopesBtn = screen.getByRole("button", { name: /Configure filter scopes/i }) as HTMLButtonElement;
+    const configureFieldsBtn = screen.getByRole<HTMLButtonElement>("button", { name: /Configure fields/i });
+    const configureScopesBtn = screen.getByRole<HTMLButtonElement>("button", { name: /Configure filter scopes/i });
     expect(configureFieldsBtn.disabled).toBe(true);
     expect(configureScopesBtn.disabled).toBe(true);
 
@@ -734,8 +734,8 @@ describe("SettingsPage Jira section — Replace API token flow & deep-linking", 
     const panel = document.getElementById("replace-jira-token-panel");
     expect(panel).not.toBeNull();
 
-    const emailInput = screen.getByLabelText("Atlassian account email") as HTMLInputElement;
-    const tokenInput = screen.getByLabelText("New Atlassian API token") as HTMLInputElement;
+    const emailInput = screen.getByLabelText<HTMLInputElement>("Atlassian account email");
+    const tokenInput = screen.getByLabelText<HTMLInputElement>("New Atlassian API token");
     expect(emailInput.value).toBe("initial@example.com");
     expect(tokenInput.value).toBe("");
 
@@ -773,8 +773,8 @@ describe("SettingsPage Jira section — Replace API token flow & deep-linking", 
     const replaceBtn = await waitFor(() => screen.getByRole("button", { name: /^Replace$/i }));
     fireEvent.click(replaceBtn);
 
-    const emailInput = screen.getByLabelText("Atlassian account email") as HTMLInputElement;
-    const tokenInput = screen.getByLabelText("New Atlassian API token") as HTMLInputElement;
+    const emailInput = screen.getByLabelText<HTMLInputElement>("Atlassian account email");
+    const tokenInput = screen.getByLabelText<HTMLInputElement>("New Atlassian API token");
 
     fireEvent.input(emailInput, { target: { value: "rotated@example.com" } });
     fireEvent.input(tokenInput, { target: { value: "new-atlassian-token-456" } });

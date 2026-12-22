@@ -732,8 +732,8 @@ describe("JiraAssignedTab", () => {
       const issues = Array.from({ length: 27 }, (_, i) => makeIssue(`PROJ-${i + 1}`));
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const upFirst = screen.getByRole("button", { name: "Move up: PROJ-1" }) as HTMLButtonElement;
-      const downPageEdge = screen.getByRole("button", { name: "Move down: PROJ-25" }) as HTMLButtonElement;
+      const upFirst = screen.getByRole<HTMLButtonElement>("button", { name: "Move up: PROJ-1" });
+      const downPageEdge = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-25" });
       expect(upFirst.disabled).toBe(true);
       expect(downPageEdge.disabled).toBe(false);
     });
@@ -745,8 +745,8 @@ describe("JiraAssignedTab", () => {
 
       screen.getByRole("button", { name: /next page/i }).click();
 
-      const upPageStart = screen.getByRole("button", { name: "Move up: PROJ-26" }) as HTMLButtonElement;
-      const downLast = screen.getByRole("button", { name: "Move down: PROJ-27" }) as HTMLButtonElement;
+      const upPageStart = screen.getByRole<HTMLButtonElement>("button", { name: "Move up: PROJ-26" });
+      const downLast = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-27" });
       expect(upPageStart.disabled).toBe(false);
       expect(downLast.disabled).toBe(true);
     });
@@ -793,7 +793,7 @@ describe("JiraAssignedTab", () => {
       const issues = [makeIssue("PROJ-1", "PROJ", "new"), makeIssue("PROJ-2", "PROJ", "new")];
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const downBtn = screen.getByRole("button", { name: "Move down: PROJ-1" }) as HTMLButtonElement;
+      const downBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-1" });
       expect(downBtn.disabled).toBe(true);
       expect(downBtn.getAttribute("title")).toBe("Switch to Assigned to me with no filters to reorder");
     });
@@ -803,7 +803,7 @@ describe("JiraAssignedTab", () => {
       const issues = [makeIssue("PROJ-1", "PROJ", "indeterminate", "High"), makeIssue("PROJ-2", "PROJ", "indeterminate", "High")];
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const downBtn = screen.getByRole("button", { name: "Move down: PROJ-1" }) as HTMLButtonElement;
+      const downBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-1" });
       expect(downBtn.disabled).toBe(true);
     });
 
@@ -812,7 +812,7 @@ describe("JiraAssignedTab", () => {
       const issues = [makeIssue("PROJ-1"), makeIssue("PROJ-2")];
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const downBtn = screen.getByRole("button", { name: "Move down: PROJ-1" }) as HTMLButtonElement;
+      const downBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-1" });
       expect(downBtn.disabled).toBe(true);
     });
 
@@ -822,7 +822,7 @@ describe("JiraAssignedTab", () => {
       const issues = [makeIssue("PROJ-1", "PROJ", "indeterminate", "High"), makeIssue("PROJ-2", "PROJ", "indeterminate", "Medium")];
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const downBtn = screen.getByRole("button", { name: "Move down: PROJ-1" }) as HTMLButtonElement;
+      const downBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-1" });
       expect(downBtn.disabled).toBe(true);
       downBtn.click();
 
@@ -837,8 +837,8 @@ describe("JiraAssignedTab", () => {
       const issues = [makeIssue("PROJ-1"), makeIssue("PROJ-2"), makeIssue("PROJ-3")];
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const downBtn = screen.getByRole("button", { name: "Move down: PROJ-2" }) as HTMLButtonElement;
-      const upBtn = screen.getByRole("button", { name: "Move up: PROJ-2" }) as HTMLButtonElement;
+      const downBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-2" });
+      const upBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move up: PROJ-2" });
       expect(downBtn.disabled).toBe(false);
 
       downBtn.click();
@@ -852,7 +852,7 @@ describe("JiraAssignedTab", () => {
       const issues = [makeIssue("PROJ-1"), makeIssue("PROJ-2"), makeIssue("PROJ-3")];
       render(() => <JiraAssignedTab issues={issues} loading={false} siteUrl={SITE_URL} />);
 
-      const downBtn = screen.getByRole("button", { name: "Move down: PROJ-1" }) as HTMLButtonElement;
+      const downBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move down: PROJ-1" });
       downBtn.click();
       downBtn.click();
 
@@ -870,7 +870,7 @@ describe("JiraAssignedTab", () => {
       const keys = rows.map((el) => el.querySelector(".font-mono")?.textContent);
       expect(keys).toEqual(["PROJ-2", "PROJ-1", "PROJ-3"]);
 
-      const upBtn = screen.getByRole("button", { name: "Move up: PROJ-3" }) as HTMLButtonElement;
+      const upBtn = screen.getByRole<HTMLButtonElement>("button", { name: "Move up: PROJ-3" });
       expect(upBtn.disabled).toBe(false);
       upBtn.click();
 

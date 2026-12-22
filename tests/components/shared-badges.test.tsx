@@ -239,7 +239,7 @@ describe("DraftBadge", () => {
       <DraftBadge draft={true} prNumber={42} prTitle="WIP feature" onMarkReady={onMarkReady} />
     ));
 
-    const btn = screen.getByTestId("draft-badge") as HTMLButtonElement;
+    const btn = screen.getByTestId<HTMLButtonElement>("draft-badge");
     expect(btn.tagName.toLowerCase()).toBe("button");
     expect(btn.textContent).toBe("Draft");
     expect(btn.getAttribute("aria-label")).toBe("Mark #42 WIP feature ready for review");
@@ -258,7 +258,7 @@ describe("DraftBadge", () => {
     // Compact mode: starts as "D", expands to "Ready?" on first click, resets to "D" on second click
     const onMarkReadyCompact = vi.fn();
     render(() => <DraftBadge draft={true} compact prNumber={7} onMarkReady={onMarkReadyCompact} />);
-    const compactBtn = screen.getByTestId("draft-badge") as HTMLButtonElement;
+    const compactBtn = screen.getByTestId<HTMLButtonElement>("draft-badge");
     expect(compactBtn.textContent).toBe("D");
     expect(compactBtn.className).toContain("badge-xs");
 
@@ -363,7 +363,7 @@ describe("DraftBadge", () => {
       />
     ));
 
-    const btn = screen.getByTestId("draft-badge") as HTMLButtonElement;
+    const btn = screen.getByTestId<HTMLButtonElement>("draft-badge");
     expect(btn.disabled).toBe(true);
     expect(btn.getAttribute("aria-label")).toBe("Marking #42 WIP feature ready for review");
     expect(btn.querySelector(".loading-spinner")).not.toBeNull();

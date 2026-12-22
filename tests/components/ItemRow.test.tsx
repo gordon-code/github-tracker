@@ -596,7 +596,7 @@ describe("ItemRow", () => {
       const onApprove = vi.fn();
       render(() => <ItemRow {...defaultProps} onApprove={onApprove} isApproving={true} />);
 
-      const btn = screen.getByLabelText("Approving #42 Fix a bug") as HTMLButtonElement;
+      const btn = screen.getByLabelText<HTMLButtonElement>("Approving #42 Fix a bug");
       expect(btn.disabled).toBe(true);
       expect(btn.querySelector(".loading-spinner")).not.toBeNull();
 
