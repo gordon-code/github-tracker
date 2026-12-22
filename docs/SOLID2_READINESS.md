@@ -129,7 +129,7 @@ Do each step on its own branch so a regression bisects cleanly, and keep `pnpm t
 3. **Effects and `on()`.** Convert every `createEffect(` to the split compute/apply form, starting with the 14 `on(` call sites (see [risky sites](#risky-sites)). Replace `onMount` with `onSettled`. Audit effects that read reactive values after an early return.
 4. **Async and resources.** Replace `createResource` in `OrgSelector.tsx` with an async memo under `<Loading>`; rename `<Suspense>` to `<Loading>` and `ErrorBoundary` to `<Errored>`; re-verify the stale-chunk reload path.
 5. **Components.** `<Index>` to `<For keyed={false}>`; `classList=` to `class`; Kobalte 0.13 to 2.x component API changes; Sentry facade onto `@sentry/solid/solid2`.
-6. **Tests.** Move to the stable `@solidjs/testing-library` 1.x, replace any assertions that depend on synchronous store or signal reads after a write (use `flush()` there), and revisit the happy-dom `createResource` workaround.
+6. **Tests.** Move to the stable `@solidjs/testing-library` 1.x, update the entry points pinned in `tests/solid-singleton.ts` and its test, replace any assertions that depend on synchronous store or signal reads after a write (use `flush()` there), and revisit the happy-dom `createResource` workaround.
 
 ## Re-running the inventory
 
