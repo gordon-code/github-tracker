@@ -15,10 +15,10 @@
     "preview": "vite preview",
     "test": "vitest run --config vitest.workspace.ts",
     "test:watch": "vitest --config vitest.workspace.ts",
-    "deploy": "wrangler deploy",
+    "deploy": "cf deploy --prebuilt",
     "typecheck": "tsc --build src/shared/tsconfig.json && tsc --build mcp/tsconfig.json && tsc -p tsconfig.lint.json",
-    "lint": "oxlint --type-aware --tsconfig tsconfig.lint.json --deny-warnings src tests e2e mcp/tests vite.config.ts vitest.config.ts vitest.smoke.config.ts vitest.workspace.ts playwright.config.ts playwright.config.screenshot.ts mcp/tsup.config.ts mcp/vitest.config.ts vite-plugins scripts && oxlint --type-aware --tsconfig mcp/tsconfig.json --deny-warnings mcp/src",
-    "lint:fix": "oxlint --type-aware --tsconfig tsconfig.lint.json --fix src tests e2e mcp/tests vite.config.ts vitest.config.ts vitest.smoke.config.ts vitest.workspace.ts playwright.config.ts playwright.config.screenshot.ts mcp/tsup.config.ts mcp/vitest.config.ts vite-plugins scripts && oxlint --type-aware --tsconfig mcp/tsconfig.json --fix mcp/src",
+    "lint": "oxlint --type-aware --tsconfig tsconfig.lint.json --deny-warnings src tests e2e mcp/tests cloudflare.config.ts vite.config.ts vitest.config.ts vitest.smoke.config.ts vitest.workspace.ts playwright.config.ts playwright.config.screenshot.ts mcp/tsup.config.ts mcp/vitest.config.ts vite-plugins scripts && oxlint --type-aware --tsconfig mcp/tsconfig.json --deny-warnings mcp/src",
+    "lint:fix": "oxlint --type-aware --tsconfig tsconfig.lint.json --fix src tests e2e mcp/tests cloudflare.config.ts vite.config.ts vitest.config.ts vitest.smoke.config.ts vitest.workspace.ts playwright.config.ts playwright.config.screenshot.ts mcp/tsup.config.ts mcp/vitest.config.ts vite-plugins scripts && oxlint --type-aware --tsconfig mcp/tsconfig.json --fix mcp/src",
     "test:e2e": "ports=$(node scripts/free-ports.mjs 2) && set -- $ports && E2E_PORT=$1 E2E_PREVIEW_PORT=$2 playwright test",
     "test:e2e:preview": "port=$(node scripts/free-ports.mjs) && E2E_SERVERS=preview E2E_PREVIEW_PORT=$port playwright test",
     "test:e2e:cross-browser": "port=$(node scripts/free-ports.mjs) && CROSS_BROWSER=1 E2E_SERVERS=dev E2E_PORT=$port playwright test --project=firefox --project=webkit",
@@ -45,7 +45,7 @@
   },
   "devDependencies": {
     "@amiceli/vitest-cucumber": "8.0.1",
-    "@cloudflare/vite-plugin": "1.65.0",
+    "@cloudflare/vite-plugin": "2.0.1",
     "@cloudflare/vitest-plugin": "1.11.1",
     "@fast-check/vitest": "0.6.2",
     "@playwright/test": "1.65.2",
@@ -53,6 +53,7 @@
     "@tailwindcss/vite": "4.3.5",
     "@testing-library/user-event": "14.6.14",
     "@types/node": "26.6.11",
+    "cf": "1.1.0",
     "daisyui": "5.8.3",
     "fake-indexeddb": "6.2.9",
     "happy-dom": "21.0.4",
@@ -63,7 +64,6 @@
     "typescript": "7.0.2",
     "vite": "8.4.2",
     "vite-plugin-solid": "2.11.17",
-    "vitest": "5.1.2",
-    "wrangler": "4.172.1"
+    "vitest": "5.1.2"
   }
 }

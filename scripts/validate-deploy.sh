@@ -1,24 +1,13 @@
 #!/usr/bin/env bash
 # Usage: pnpm validate:deploy
-# Checks build-time env vars (VITE_*) and CF Worker secrets via wrangler.
-# Wrangler authenticates via CLOUDFLARE_API_TOKEN env var (CI) or interactive login (local).
+# Checks build-time env vars (VITE_*) and CF Worker secrets via the Cloudflare CLI (cf).
+# cf authenticates via CLOUDFLARE_API_TOKEN env var (CI) or interactive login (local).
 # SECURITY: This script must NEVER echo, log, or display secret values.
 set -euo pipefail
 
 ERRORS=0
 warn() { printf '[WARN] %s\n' "$1" >&2; }
 fail() { printf '[FAIL] %s\n' "$1" >&2; ERRORS=$((ERRORS+1)); }
-
-# ── Resolve wrangler binary ─────────────────────────────────────────────────
-resolve_wrangler() {
-  if command -v wrangler &>/dev/null; then
-    printf 'wrangler'
-  elif [[ -x "./node_modules/.bin/wrangler" ]]; then
-    printf './node_modules/.bin/wrangler'
-  else
-    return 1
-  fi
-}
 
 # ── Check a VITE_ var: shell env first, then .env / .env.local files ────────
 check_vite_var() {
@@ -38,17 +27,19 @@ check_vite_var VITE_SENTRY_DSN warn "VITE_SENTRY_DSN not set — Sentry disabled
 check_vite_var VITE_TURNSTILE_SITE_KEY warn "VITE_TURNSTILE_SITE_KEY not set — Turnstile disabled"
 check_vite_var VITE_JIRA_CLIENT_ID warn "VITE_JIRA_CLIENT_ID not set — Jira integration disabled"
 
-# ── CF Worker secrets via wrangler ──────────────────────────────────────────
-if ! WRANGLER=$(resolve_wrangler); then
-  fail "wrangler CLI not found — install with: pnpm add -D wrangler"
+# ── CF Worker secrets via cf ────────────────────────────────────────────────
+# Only the project's own copy: `cf` on PATH may be the unrelated Cloud Foundry CLI.
+CF="./node_modules/.bin/cf"
+if [[ ! -x "$CF" ]]; then
+  fail "cf CLI not found — run: pnpm install"
 else
-  if ! SECRETS=$($WRANGLER secret list --format json 2>&1); then
-    fail "wrangler secret list failed — run: wrangler login (or set CLOUDFLARE_API_TOKEN)"
+  if ! SECRETS=$("$CF" workers secrets list 2>&1); then
+    fail "cf workers secrets list failed — run: pnpm exec cf auth login (or set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)"
   else
     has_secret() { echo "$SECRETS" | grep -q "\"name\"[[:space:]]*:[[:space:]]*\"$1\""; }
 
     for s in ALLOWED_ORIGIN GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET SESSION_KEY SEAL_KEY TURNSTILE_SECRET_KEY; do
-      has_secret "$s" || fail "CF Worker secret '$s' not set (run: wrangler secret put $s)"
+      has_secret "$s" || fail "CF Worker secret '$s' not set (run: pnpm exec cf workers secrets update --type secret_text $s)"
     done
     has_secret SENTRY_DSN || warn "CF Worker secret 'SENTRY_DSN' not set — Sentry error tunnel returns 404"
     has_secret SENTRY_SECURITY_TOKEN || warn "CF Worker secret 'SENTRY_SECURITY_TOKEN' not set — only needed if Sentry Allowed Domains is configured"

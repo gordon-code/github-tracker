@@ -1,33 +1,44 @@
 #!/usr/bin/env bash
 # Usage: pnpm bundle:report
-# Builds the application into dist-report/ with rollup-plugin-visualizer enabled
-# for the client environment, prints raw + gzip -9 asset sizes and top-20 entry
-# chunk modules, and preserves .wrangler/deploy/config.json so subsequent
-# wrangler deploy invocations never ship the report build.
+# Builds the application with rollup-plugin-visualizer enabled for the client
+# environment, moves the client files into dist-report/client, and prints raw +
+# gzip -9 asset sizes and top-20 entry chunk modules. The Cloudflare Vite plugin
+# always builds into .cloudflare/output, so any existing build there is set aside
+# and restored on exit: `cf deploy --prebuilt` must never ship the report build.
 set -euo pipefail
 
-WRANGLER_CONFIG=".wrangler/deploy/config.json"
-WRANGLER_BACKUP=".wrangler/deploy/config.json.bak"
-HAD_WRANGLER_CONFIG=0
+OUTPUT_DIR=".cloudflare/output"
+SET_ASIDE_DIR=".cloudflare/bundle-report-set-aside"
+CLIENT_DIR="$OUTPUT_DIR/v1/workers/default/assets"
 
-if [[ -f "$WRANGLER_CONFIG" ]]; then
-  HAD_WRANGLER_CONFIG=1
-  cp "$WRANGLER_CONFIG" "$WRANGLER_BACKUP"
+# This directory exists only while a report runs. Finding it here means an earlier run was killed,
+# so whatever is in OUTPUT_DIR may be a report build and the set-aside build may be outdated.
+# Drop both: `cf deploy --prebuilt` then fails until the next `pnpm build`.
+if [[ -d "$SET_ASIDE_DIR" ]]; then
+  printf 'An earlier bundle report was interrupted; discarding the existing build output.\n' >&2
+  rm -rf "$OUTPUT_DIR" "$SET_ASIDE_DIR"
 fi
 
-cleanup() {
-  if [[ "$HAD_WRANGLER_CONFIG" -eq 1 ]]; then
-    if [[ -f "$WRANGLER_BACKUP" ]]; then
-      mkdir -p "$(dirname "$WRANGLER_CONFIG")"
-      mv "$WRANGLER_BACKUP" "$WRANGLER_CONFIG"
-    fi
-  else
-    rm -f "$WRANGLER_CONFIG" "$WRANGLER_BACKUP"
-  fi
-}
-trap cleanup EXIT
+mkdir -p "$SET_ASIDE_DIR"
+if [[ -d "$OUTPUT_DIR" ]]; then
+  mv "$OUTPUT_DIR" "$SET_ASIDE_DIR/output"
+fi
 
-BUNDLE_REPORT=1 VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build --outDir dist-report
+restore_output() {
+  rm -rf "$OUTPUT_DIR"
+  if [[ -d "$SET_ASIDE_DIR/output" ]]; then
+    mv "$SET_ASIDE_DIR/output" "$OUTPUT_DIR"
+  fi
+  rm -rf "$SET_ASIDE_DIR"
+}
+trap restore_output EXIT
+
+rm -rf dist-report
+# CLOUDFLARE_PREVIEW_BUILD marks the output as a preview build, which `cf deploy` refuses. That
+# covers a vite process that outlives this script and writes its output after the restore.
+BUNDLE_REPORT=1 CLOUDFLARE_PREVIEW_BUILD=true VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build
+mkdir -p dist-report
+mv "$CLIENT_DIR" dist-report/client
 
 node -e '
 const fs = require("node:fs");

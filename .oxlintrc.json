@@ -16,6 +16,7 @@
     "dist-report/**",
     "mcp/dist/**",
     "**/node_modules/**",
+    ".cloudflare/**",
     ".wrangler/**",
     ".claude/**",
     "hack/**",

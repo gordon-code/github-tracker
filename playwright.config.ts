@@ -12,7 +12,7 @@ const crossBrowser = process.env.CROSS_BROWSER === "1";
 
 // Specs named `*.preview.spec.ts` exercise Vite's production preload helper (hashed chunks under
 // /_app/ and the `vite:preloadError` event), which `vite dev` does not have, so they run in the
-// `chromium-preview` project against `pnpm build && vite preview` (the built Worker serving dist/).
+// `chromium-preview` project against `pnpm build && vite preview` (the built Worker serving the client build).
 // Playwright starts every web server whatever `--project` selects, so `E2E_SERVERS=preview`
 // (`pnpm test:e2e:preview`) runs only that project and server, and `E2E_SERVERS=dev` skips the
 // production build and preview server.
@@ -78,7 +78,7 @@ export default defineConfig({
             command: `pnpm build && pnpm exec vite preview --port ${previewPort} --strictPort`,
             url: `http://localhost:${previewPort}`,
             timeout: 180_000,
-            // Never attach to an already-running preview: it would serve an older dist/.
+            // Never attach to an already-running preview: it would serve an older build.
             reuseExistingServer: false,
           },
         ]

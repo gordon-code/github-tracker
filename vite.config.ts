@@ -11,7 +11,8 @@ export default defineConfig({
     ...buildMeta(),
     solid(),
     tailwindcss(),
-    cloudflare(),
+    // The Worker declares its own `Env` interface, so no types are generated from the config.
+    cloudflare({ types: { generate: false } }),
     cspHashes(),
     ...(process.env.BUNDLE_REPORT === "1"
       ? [
@@ -25,9 +26,6 @@ export default defineConfig({
         ]
       : []),
   ],
-  build: {
-    outDir: "dist",
-  },
   environments: {
     client: {
       build: {

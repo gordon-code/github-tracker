@@ -4,6 +4,7 @@ dist-report/
 mcp/dist/
 dist/shared/
 *.tsbuildinfo
+.cloudflare/
 .wrangler/
 .dev.vars
 *.local
