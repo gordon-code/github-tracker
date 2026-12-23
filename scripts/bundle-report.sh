@@ -34,7 +34,9 @@ restore_output() {
 trap restore_output EXIT
 
 rm -rf dist-report
-BUNDLE_REPORT=1 VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build
+# CLOUDFLARE_PREVIEW_BUILD marks the output as a preview build, which `cf deploy` refuses. That
+# covers a vite process that outlives this script and writes its output after the restore.
+BUNDLE_REPORT=1 CLOUDFLARE_PREVIEW_BUILD=true VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build
 mkdir -p dist-report
 mv "$CLIENT_DIR" dist-report/client
 

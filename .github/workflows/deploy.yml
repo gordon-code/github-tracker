@@ -61,8 +61,9 @@ jobs:
             printf 'The built version.json names %s, expected %s\n' "$sha" "$expected" >&2
             exit 1
           fi
-      # In CI, `cf deploy` aborts when the live Worker was changed in the dashboard or through the
-      # API since the last deploy. Reconcile cloudflare.config.ts, or dispatch with `force`.
+      # In CI, `cf deploy` aborts when a dashboard change conflicts with cloudflare.config.ts, or when
+      # the live Worker was last changed through the script API. See "When a CI deploy aborts because
+      # of conflicts" in DEPLOY.md.
       - name: Deploy to Cloudflare Workers
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
