@@ -18,7 +18,7 @@ The dev server starts at `http://localhost:5173`. You'll need a GitHub OAuth app
 1. Add `VITE_JIRA_CLIENT_ID=<your-atlassian-oauth-client-id>` to `.env` — this gates visibility of the Jira section in Settings
 2. Add `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` to `.dev.vars` (copy from `.dev.vars.example`) — these are used by the Cloudflare Worker for OAuth token exchange
 
-In production, provision `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` as Worker secrets via `wrangler secret put`. Never commit them to `.env` or `.dev.vars`.
+In production, provision `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` as Worker secrets via `pnpm exec cf workers secrets update`. Never commit them to `.env` or `.dev.vars`.
 
 The repo uses a pnpm workspace: the root package is the SolidJS SPA; `mcp/` is a separate package (`github-tracker-mcp`) built with tsup. Running `pnpm install` at the root installs both.
 
@@ -36,7 +36,7 @@ Fine-grained PATs need Actions (read), Contents (read), Issues (read), and Pull 
 
 ```bash
 pnpm test              # unit tests (Vitest — root + mcp/)
-pnpm test:e2e          # Playwright E2E tests (chromium against vite dev, plus *.preview.spec.ts against pnpm build && vite preview; rebuilds dist/)
+pnpm test:e2e          # Playwright E2E tests (chromium against vite dev, plus *.preview.spec.ts against pnpm build && vite preview; rebuilds .cloudflare/output/)
 pnpm test:e2e:preview  # Only the *.preview.spec.ts E2E tests (stale-chunk and offline handling on the production build)
 E2E_SERVERS=dev pnpm test:e2e  # Skip the production build and preview server (dev-server specs only)
 pnpm test:e2e:cross-browser  # Only the @cross-browser-tagged E2E tests, on Firefox + WebKit (first run: pnpm exec playwright install firefox webkit)
@@ -57,7 +57,7 @@ To test MCP tools interactively, use the MCP Inspector:
 npx @modelcontextprotocol/inspector tsx mcp/src/index.ts
 ```
 
-`pnpm build` runs build-time CSP hash verification (`vite-plugins/csp-hashes.ts`): the `'sha256-...'` set in `public/_headers` must exactly match the inline executable `<script>` tags emitted in `dist/client/index.html`, and no other emitted HTML page may contain inline executable scripts (only `type="application/ld+json"` data blocks are skipped). After editing any inline script in `index.html`, run `pnpm csp:update` to update `public/_headers` and commit both files together. Never set `CSP_CHECK=off` in CI.
+`pnpm build` runs build-time CSP hash verification (`vite-plugins/csp-hashes.ts`): the `'sha256-...'` set in `public/_headers` must exactly match the inline executable `<script>` tags emitted in the built `index.html`, and no other emitted HTML page may contain inline executable scripts (only `type="application/ld+json"` data blocks are skipped). After editing any inline script in `index.html`, run `pnpm csp:update` to update `public/_headers` and commit both files together. Never set `CSP_CHECK=off` in CI.
 
 `pnpm bundle:report` also enforces a boot-size ratchet: the combined initial boot JS (gzip) may not exceed `combinedBootGzipBytes` in `scripts/bundle-baseline.json` by more than `toleranceBytes`. If a change must grow the boot path, raise the baseline in the same PR and justify it in the PR description; when boot shrinks, lower the baseline to lock in the gain.
 

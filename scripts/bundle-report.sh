@@ -1,33 +1,36 @@
 #!/usr/bin/env bash
 # Usage: pnpm bundle:report
-# Builds the application into dist-report/ with rollup-plugin-visualizer enabled
-# for the client environment, prints raw + gzip -9 asset sizes and top-20 entry
-# chunk modules, and preserves .wrangler/deploy/config.json so subsequent
-# wrangler deploy invocations never ship the report build.
+# Builds the application with rollup-plugin-visualizer enabled for the client
+# environment, moves the client files into dist-report/client, and prints raw +
+# gzip -9 asset sizes and top-20 entry chunk modules. The Cloudflare Vite plugin
+# always builds into .cloudflare/output, so any existing build there is set aside
+# and restored on exit: `cf deploy --prebuilt` must never ship the report build.
 set -euo pipefail
 
-WRANGLER_CONFIG=".wrangler/deploy/config.json"
-WRANGLER_BACKUP=".wrangler/deploy/config.json.bak"
-HAD_WRANGLER_CONFIG=0
+OUTPUT_DIR=".cloudflare/output"
+OUTPUT_BACKUP=".cloudflare/output.bundle-report-backup"
+CLIENT_DIR=".cloudflare/output/v1/workers/default/assets"
 
-if [[ -f "$WRANGLER_CONFIG" ]]; then
-  HAD_WRANGLER_CONFIG=1
-  cp "$WRANGLER_CONFIG" "$WRANGLER_BACKUP"
-fi
-
-cleanup() {
-  if [[ "$HAD_WRANGLER_CONFIG" -eq 1 ]]; then
-    if [[ -f "$WRANGLER_BACKUP" ]]; then
-      mkdir -p "$(dirname "$WRANGLER_CONFIG")"
-      mv "$WRANGLER_BACKUP" "$WRANGLER_CONFIG"
-    fi
-  else
-    rm -f "$WRANGLER_CONFIG" "$WRANGLER_BACKUP"
+# Also recovers the backup left behind by a run that was killed before its trap ran.
+restore_output() {
+  rm -rf "$OUTPUT_DIR"
+  if [[ -d "$OUTPUT_BACKUP" ]]; then
+    mv "$OUTPUT_BACKUP" "$OUTPUT_DIR"
   fi
 }
-trap cleanup EXIT
 
-BUNDLE_REPORT=1 VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build --outDir dist-report
+if [[ -d "$OUTPUT_BACKUP" ]]; then
+  restore_output
+fi
+trap restore_output EXIT
+if [[ -d "$OUTPUT_DIR" ]]; then
+  mv "$OUTPUT_DIR" "$OUTPUT_BACKUP"
+fi
+
+rm -rf dist-report
+BUNDLE_REPORT=1 VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build
+mkdir -p dist-report
+mv "$CLIENT_DIR" dist-report/client
 
 node -e '
 const fs = require("node:fs");

@@ -7,6 +7,12 @@ on:
         required: false
         type: string
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Overwrite changes made to the live Worker outside this repo"
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -50,11 +56,13 @@ jobs:
           EXPECTED_SHA: ${{ steps.rev.outputs.sha }}
         run: |
           expected="${EXPECTED_SHA:0:12}"
-          sha="$(jq -r '.sha // empty' dist/client/version.json)"
+          sha="$(jq -r '.sha // empty' .cloudflare/output/v1/workers/default/assets/version.json)"
           if [[ "$sha" != "$expected" ]]; then
-            printf 'dist/client/version.json names %s, expected %s\n' "$sha" "$expected" >&2
+            printf '.cloudflare/output/v1/workers/default/assets/version.json names %s, expected %s\n' "$sha" "$expected" >&2
             exit 1
           fi
+      # In CI, `cf deploy` aborts when the live Worker was changed in the dashboard or through the
+      # API since the last deploy. Reconcile cloudflare.config.ts, or dispatch with `force`.
       - name: Deploy to Cloudflare Workers
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -62,13 +70,18 @@ jobs:
           LC_ALL: C.UTF-8
           DEPLOY_TAG: ${{ steps.rev.outputs.sha }}
           RAW_MSG: ${{ github.event.head_commit.message }}
+          FORCE: ${{ inputs.force }}
         run: |
           DEPLOY_TAG="${DEPLOY_TAG:0:25}"
           FIRST_LINE="${RAW_MSG%%$'\n'*}"
           DEPLOY_MSG="$(tr -d '\000-\037\177' <<< "$FIRST_LINE")"
           DEPLOY_MSG="${DEPLOY_MSG:0:100}"
           DEPLOY_MSG="${DEPLOY_MSG:-manual deploy ${DEPLOY_TAG}}"
-          pnpm exec wrangler deploy --tag "$DEPLOY_TAG" --message "$DEPLOY_MSG"
+          args=(--prebuilt --tag "$DEPLOY_TAG" --message "$DEPLOY_MSG")
+          if [[ "$FORCE" == "true" ]]; then
+            args+=(--force)
+          fi
+          pnpm exec cf deploy "${args[@]}"
       # Update detection ignores a /version.json that is missing or served as the SPA's HTML
       # fallback, so confirm the live file is JSON and names the build that was just deployed.
       - name: Verify deployed version.json
