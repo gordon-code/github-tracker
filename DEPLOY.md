@@ -276,7 +276,7 @@ In CI (`.github/workflows/deploy.yml`), production deployments are triggered aut
 
 ### When a CI deploy aborts because of conflicts
 
-In CI, `cf deploy` stops before uploading if the live Worker was last changed outside a deploy and would lose settings: after a dashboard change that conflicts with `cloudflare.config.ts`, or after any change made through the script API. It also stops while traffic is split between versions. Secrets already set on the Worker are kept by every deploy.
+In CI, `cf deploy` stops before uploading if the live Worker was last changed outside a deploy and would lose settings: after a dashboard change that conflicts with `cloudflare.config.ts`, or after any change made through the script API (setting a secret with `cf` may count as one). It also stops while traffic is split between versions. Secrets already set on the Worker are kept by every deploy.
 
 1. Compare the Worker's settings in the dashboard with `cloudflare.config.ts` (the job log shows the difference for dashboard changes) and commit anything worth keeping.
 2. Run the **Deploy** workflow manually with **force** enabled, which passes `--force` and overwrites the remaining differences. Pick the release tag as the ref to deploy that release rather than `main`.
@@ -452,13 +452,14 @@ pnpm exec cf workers secrets update --type secret_text TURNSTILE_SECRET_KEY  # F
 
 Secrets cannot be set on a Worker that does not exist yet, and a deploy fails while a secret required by `cloudflare.config.ts` is missing. Upload them together with the first version, from your machine:
 
-1. Outside the repository, create a file in `.env` or JSON format with `ALLOWED_ORIGIN`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_KEY`, `SEAL_KEY`, and `TURNSTILE_SECRET_KEY`. Do **not** include `SESSION_KEY_NEXT` or `SEAL_KEY_NEXT` — these are only needed during key rotation.
-2. Build with your `VITE_*` values set in `.env`, then deploy:
+1. Sign in with `pnpm exec cf auth login`, and put your domain and your own KV namespace ID (see "Cloudflare KV Namespaces" above) in `cloudflare.config.ts`.
+2. Outside the repository, create a file in `.env` or JSON format with `ALLOWED_ORIGIN`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_KEY`, `SEAL_KEY`, and `TURNSTILE_SECRET_KEY`. Do **not** include `SESSION_KEY_NEXT` or `SEAL_KEY_NEXT` — these are only needed during key rotation.
+3. Build with your `VITE_*` values set in `.env`, then deploy:
    ```bash
    pnpm run build
    pnpm exec cf deploy --prebuilt --secrets-file <path-to-file>
    ```
-3. Delete the file. Later deploys, including from CI, keep the secrets.
+4. Delete the file. Later deploys, including from CI, keep the secrets.
 
 ### Key rotation
 
