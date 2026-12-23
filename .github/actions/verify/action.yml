@@ -44,7 +44,7 @@ runs:
     # Firefox/WebKit subset runs in its own `e2e-cross-browser` job in ci.yml.
     # `pnpm test:e2e` runs both Chromium projects: `chromium` against `vite dev`, and
     # `chromium-preview` (e2e/*.preview.spec.ts) against `pnpm build && vite preview`,
-    # whose web server builds dist/ itself. Keeping both in this step covers ci.yml and
+    # whose web server runs the build itself. Keeping both in this step covers ci.yml and
     # the deploy.yml gate alike.
     - name: Run E2E tests (dev server and production preview)
       shell: bash

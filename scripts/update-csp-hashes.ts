@@ -1,5 +1,5 @@
 // Updates public/_headers with exact SHA-256 hashes of inline executable <script> tags
-// in dist/client/index.html while enforcing the same strict validation as the Vite build plugin.
+// in the built index.html while enforcing the same strict validation as the Vite build plugin.
 // Usage: pnpm csp:update (runs `pnpm build:nocsp && node scripts/update-csp-hashes.ts && pnpm build`).
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import {
 } from "../vite-plugins/csp-hashes.ts";
 
 const root = process.cwd();
-const outDir = resolve(root, "dist", "client");
+const outDir = resolve(root, ".cloudflare/output/v1/workers/default/assets");
 const headersPath = resolve(root, "public", "_headers");
 
 const htmlFiles = readHtmlFiles(outDir);

@@ -5,8 +5,8 @@
 // not prove who the user is. API tokens are managed separately via sealed
 // blobs in localStorage.
 //
-// Local dev note: The __Host- prefix requires HTTPS. Use
-// `wrangler dev --local-protocol https` to test session cookies locally.
+// Local dev note: The __Host- prefix requires HTTPS, except on http://localhost in
+// Chrome and Firefox. Safari never stores the cookie from `pnpm dev`.
 // See DEPLOY.md "## Local Development" for details.
 
 import * as Sentry from "@sentry/cloudflare";

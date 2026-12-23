@@ -29,7 +29,7 @@ export default defineConfig({
       defineProject({
         plugins: [
           cloudflareTest({
-            wrangler: { configPath: "./wrangler.toml" },
+            config: "./cloudflare.config.ts",
           }),
         ],
         test: {

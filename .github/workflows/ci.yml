@@ -13,6 +13,9 @@ jobs:
           vite-github-client-id: ${{ vars.VITE_GITHUB_CLIENT_ID }}
           deploy-domain: ${{ vars.DEPLOY_DOMAIN }}
       - run: pnpm build
+      # The Vite plugin writes the deployable output and cf reads it; the two are versioned separately.
+      - name: Check that cf can deploy the build
+        run: pnpm exec cf deploy --prebuilt --dry-run
   # Runs the E2E tests tagged @cross-browser on Firefox and WebKit. Those use Playwright's own
   # browser builds, which the Chromium-only `ci` job never needs to download. CROSS_BROWSER=1
   # leaves out the preview project and its build.

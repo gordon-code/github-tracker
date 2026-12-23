@@ -1,10 +1,11 @@
-// Ensures validate-deploy.sh stays in sync with the TypeScript Env interfaces.
-// If a new Worker secret is added to an Env interface, this test fails until
-// the deploy validation script is updated to check for it.
+// Ensures validate-deploy.sh and cloudflare.config.ts stay in sync with the TypeScript
+// Env interfaces. If a new Worker secret is added to an Env interface, this test fails
+// until the deploy validation script checks for it and the config declares it.
 
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { describe, it, expect } from "vitest";
+import cloudflareConfig from "../cloudflare.config.ts";
 
 const ROOT = resolve(__dirname, "..");
 
@@ -175,5 +176,21 @@ describe("validate-deploy.sh stays in sync with Env interfaces", () => {
   it("Env extends chain is fully covered", () => {
     const uncovered = parents.filter((p) => !envInterfaceFiles[p]);
     expect(uncovered, `Add these to envInterfaceFiles in this test`).toEqual([]);
+  });
+
+  function declaredSecrets(mode: string): string[] {
+    const { env } = cloudflareConfig({ mode, isPreview: false }).worker;
+    return Object.entries(env)
+      .filter(([, binding]) => binding?.type === "secret")
+      .map(([name]) => name)
+      .toSorted();
+  }
+
+  it("cloudflare.config.ts declares every secret in development, so .dev.vars values reach the Worker", () => {
+    expect(declaredSecrets("development")).toEqual([...requiredFields, ...optionalFields].toSorted());
+  });
+
+  it("cloudflare.config.ts declares only required secrets in production, so a deploy never needs optional ones", () => {
+    expect(declaredSecrets("production")).toEqual(requiredFields.toSorted());
   });
 });
