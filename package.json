@@ -45,7 +45,7 @@
   },
   "devDependencies": {
     "@amiceli/vitest-cucumber": "8.0.1",
-    "@cloudflare/vite-plugin": "1.65.0",
+    "@cloudflare/vite-plugin": "2.0.1",
     "@cloudflare/vitest-plugin": "1.11.1",
     "@fast-check/vitest": "0.6.2",
     "@playwright/test": "1.65.2",
