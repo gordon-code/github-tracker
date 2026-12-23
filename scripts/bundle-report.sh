@@ -8,24 +8,30 @@
 set -euo pipefail
 
 OUTPUT_DIR=".cloudflare/output"
-OUTPUT_BACKUP=".cloudflare/output.bundle-report-backup"
-CLIENT_DIR=".cloudflare/output/v1/workers/default/assets"
+SET_ASIDE_DIR=".cloudflare/bundle-report-set-aside"
+CLIENT_DIR="$OUTPUT_DIR/v1/workers/default/assets"
 
-# Also recovers the backup left behind by a run that was killed before its trap ran.
+# This directory exists only while a report runs. Finding it here means an earlier run was killed,
+# so whatever is in OUTPUT_DIR may be a report build and the set-aside build may be outdated.
+# Drop both: `cf deploy --prebuilt` then fails until the next `pnpm build`.
+if [[ -d "$SET_ASIDE_DIR" ]]; then
+  printf 'An earlier bundle report was interrupted; discarding the existing build output.\n' >&2
+  rm -rf "$OUTPUT_DIR" "$SET_ASIDE_DIR"
+fi
+
+mkdir -p "$SET_ASIDE_DIR"
+if [[ -d "$OUTPUT_DIR" ]]; then
+  mv "$OUTPUT_DIR" "$SET_ASIDE_DIR/output"
+fi
+
 restore_output() {
   rm -rf "$OUTPUT_DIR"
-  if [[ -d "$OUTPUT_BACKUP" ]]; then
-    mv "$OUTPUT_BACKUP" "$OUTPUT_DIR"
+  if [[ -d "$SET_ASIDE_DIR/output" ]]; then
+    mv "$SET_ASIDE_DIR/output" "$OUTPUT_DIR"
   fi
+  rm -rf "$SET_ASIDE_DIR"
 }
-
-if [[ -d "$OUTPUT_BACKUP" ]]; then
-  restore_output
-fi
 trap restore_output EXIT
-if [[ -d "$OUTPUT_DIR" ]]; then
-  mv "$OUTPUT_DIR" "$OUTPUT_BACKUP"
-fi
 
 rm -rf dist-report
 BUNDLE_REPORT=1 VITE_SENTRY_DSN=https://public@o0.ingest.sentry.io/0 pnpm exec vite build

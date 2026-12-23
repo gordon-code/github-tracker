@@ -58,7 +58,7 @@ jobs:
           expected="${EXPECTED_SHA:0:12}"
           sha="$(jq -r '.sha // empty' .cloudflare/output/v1/workers/default/assets/version.json)"
           if [[ "$sha" != "$expected" ]]; then
-            printf '.cloudflare/output/v1/workers/default/assets/version.json names %s, expected %s\n' "$sha" "$expected" >&2
+            printf 'The built version.json names %s, expected %s\n' "$sha" "$expected" >&2
             exit 1
           fi
       # In CI, `cf deploy` aborts when the live Worker was changed in the dashboard or through the

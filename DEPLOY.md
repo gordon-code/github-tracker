@@ -73,14 +73,14 @@ PAT instead), and Turnstile is only used by the planned Jira integration.
 4. **Set Cloudflare Worker secrets** — See "First deployment" below: on a new Worker they are uploaded together with the first deploy, which must happen before CI can deploy. **Critical:** `ALLOWED_ORIGIN` must exactly match your deployment URL (e.g., `https://your-domain.example.com`). An incorrect value causes all API requests to fail with CORS errors.
 5. **Provision the credential-nonce KV namespace** — See "Cloudflare KV Namespaces" section below. Required for the encrypted-credential import feature; skipping it makes every encrypted-credential import fail with a 503 (plaintext-config import still works).
 
-**Verify configuration:** Run `pnpm validate:deploy` locally to check that all required
+**Verify configuration:** After the first deployment, run `pnpm validate:deploy` locally to check that all required
 Cloudflare Worker secrets are set. In CI, the deploy workflow runs
 `pnpm validate:deploy` automatically before building.
 
 ### Optional (both deployment paths)
 
 5. **MCP relay** — If deploying to a custom domain, set `MCP_RELAY_ALLOWED_ORIGINS=https://YOUR-DOMAIN` when running the MCP server (`https://gh.gordoncode.dev` is allowed by default)
-6. **Sentry error reporting** — Set `VITE_SENTRY_DSN` (build-time, via GitHub Actions variable) and `SENTRY_DSN` (Worker secret, via `pnpm exec cf workers secrets update`) to the **same** DSN value. The Worker tunnel (`/api/error-reporting`) validates the incoming envelope DSN against `env.SENTRY_DSN` — different values cause all Sentry events to silently return 403. Leave both empty to disable. **Worker-only** — does not work on static deploys.
+6. **Sentry error reporting** — Set `VITE_SENTRY_DSN` (build-time, via GitHub Actions variable) and `SENTRY_DSN` (Worker secret, via `pnpm exec cf workers secrets update --type secret_text`) to the **same** DSN value. The Worker tunnel (`/api/error-reporting`) validates the incoming envelope DSN against `env.SENTRY_DSN` — different values cause all Sentry events to silently return 403. Leave both empty to disable. **Worker-only** — does not work on static deploys.
 7. **Cloudflare Turnstile** — Create a widget and set `VITE_TURNSTILE_SITE_KEY` in `.env`. Only needed for the planned Jira token sealing feature. **Worker-only.**
 8. **WAF smoke tests** — Set `DEPLOY_DOMAIN` as a GitHub Actions variable (e.g., `your-domain.example.com`). CI runs `pnpm test:waf https://$DEPLOY_DOMAIN` automatically. If `DEPLOY_DOMAIN` is not set, the WAF test is skipped, and so is the post-deploy `version.json` verification in `deploy.yml`. Run locally with: `pnpm test:waf https://YOUR-DOMAIN`. **Worker-only.**
 9. **SEO & installability metadata** — Replace `gh.gordoncode.dev` with your domain in:
@@ -156,9 +156,9 @@ These are set via the [Cloudflare CLI](https://developers.cloudflare.com/cf/) (`
 ### Production environment
 
 ```sh
-pnpm exec cf workers secrets update GITHUB_CLIENT_ID
-pnpm exec cf workers secrets update GITHUB_CLIENT_SECRET
-pnpm exec cf workers secrets update ALLOWED_ORIGIN
+pnpm exec cf workers secrets update --type secret_text GITHUB_CLIENT_ID
+pnpm exec cf workers secrets update --type secret_text GITHUB_CLIENT_SECRET
+pnpm exec cf workers secrets update --type secret_text ALLOWED_ORIGIN
 ```
 
 - `GITHUB_CLIENT_ID`: same value as `VITE_GITHUB_CLIENT_ID`
@@ -251,7 +251,7 @@ The two tunnel endpoints (`/api/error-reporting` and `/api/csp-report`) receive 
 
 ## Local Development
 
-Copy `.dev.vars.example` to `.dev.vars` and fill in your values. `pnpm dev` picks up `.dev.vars` automatically. Only secrets declared with `bindings.secret()` in `cloudflare.config.ts` reach the Worker, so declare a new secret there too. `pnpm preview` runs the production build, which leaves out the optional secrets (Jira, Sentry and the `_NEXT` rotation keys).
+Copy `.dev.vars.example` to `.dev.vars` and fill in your values. `pnpm dev` picks up `.dev.vars` automatically. Only secrets declared with `bindings.secret()` in `cloudflare.config.ts` reach the Worker, so declare a new secret there too. The dev server lists every declared secret without a value as "missing" at startup; that is harmless for features you are not using. `pnpm preview` runs the production build, which leaves out the optional secrets (Jira, Sentry and the `_NEXT` rotation keys).
 
 ### Session cookies in local dev
 
@@ -326,7 +326,7 @@ App (`github-tracker`) and MCP server (`github-tracker-mcp`) releases are automa
 If you previously deployed with the GitHub App model (HttpOnly cookie refresh tokens), follow these steps:
 
 1. **Update GitHub Actions variable**: change `VITE_GITHUB_CLIENT_ID` to your OAuth App's Client ID
-2. **Update Cloudflare secrets**: re-run `pnpm exec cf workers secrets update` for `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` with OAuth App values
+2. **Update Cloudflare secrets**: re-run `pnpm exec cf workers secrets update --type secret_text` for `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` with OAuth App values
 3. **Update `ALLOWED_ORIGIN`** if it changed (usually unchanged)
 4. **Redeploy** the Worker: `pnpm run build && pnpm run deploy`
 5. **Existing users** will be logged out on next page load (their refresh cookie is no longer valid; they will be prompted to log in again via the new OAuth App flow)
@@ -436,14 +436,14 @@ openssl rand -base64 32  # Run once per key below
 ### Setting secrets
 
 ```bash
-pnpm exec cf workers secrets update SESSION_KEY           # HKDF input key material for session cookies
-pnpm exec cf workers secrets update SEAL_KEY              # HKDF input key material for sealed tokens
-pnpm exec cf workers secrets update TURNSTILE_SECRET_KEY  # From Cloudflare Turnstile dashboard
+pnpm exec cf workers secrets update --type secret_text SESSION_KEY           # HKDF input key material for session cookies
+pnpm exec cf workers secrets update --type secret_text SEAL_KEY              # HKDF input key material for sealed tokens
+pnpm exec cf workers secrets update --type secret_text TURNSTILE_SECRET_KEY  # From Cloudflare Turnstile dashboard
 ```
 
 - `SESSION_KEY`: HKDF input key material used to derive the HMAC-SHA256 key for signing `__Host-session` cookies. Generate with `openssl rand -base64 32`.
-- `SENTRY_DSN` (Worker secret, set via `pnpm exec cf workers secrets update SENTRY_DSN`): used by both the Sentry tunnel endpoint for DSN validation and the `@sentry/cloudflare` SDK for direct worker-side error capture. Sentry DSNs are public keys — they authorize sending events, not reading them. Must match the `VITE_SENTRY_DSN` build-time env var; a mismatch causes tunnel requests to return 403.
-- `SENTRY_SECURITY_TOKEN` (**optional**, set via `pnpm exec cf workers secrets update SENTRY_SECURITY_TOKEN`): only needed if you have configured "Allowed Domains" in your Sentry project's security settings. The Worker sends this token as the `X-Sentry-Token` HTTP header on outbound requests to Sentry's envelope and CSP report endpoints. Leave unset if Allowed Domains is not configured.
+- `SENTRY_DSN` (Worker secret, set via `pnpm exec cf workers secrets update --type secret_text SENTRY_DSN`): used by both the Sentry tunnel endpoint for DSN validation and the `@sentry/cloudflare` SDK for direct worker-side error capture. Sentry DSNs are public keys — they authorize sending events, not reading them. Must match the `VITE_SENTRY_DSN` build-time env var; a mismatch causes tunnel requests to return 403.
+- `SENTRY_SECURITY_TOKEN` (**optional**, set via `pnpm exec cf workers secrets update --type secret_text SENTRY_SECURITY_TOKEN`): only needed if you have configured "Allowed Domains" in your Sentry project's security settings. The Worker sends this token as the `X-Sentry-Token` HTTP header on outbound requests to Sentry's envelope and CSP report endpoints. Leave unset if Allowed Domains is not configured.
 - `SEAL_KEY`: HKDF input key material used to derive the AES-256-GCM key for encrypting API tokens stored client-side as sealed blobs. Generate with `openssl rand -base64 32`.
 - `TURNSTILE_SECRET_KEY`: From the Cloudflare Turnstile dashboard (Security → Turnstile → your widget → Secret key).
 - `VITE_TURNSTILE_SITE_KEY`: **Build-time env var (public)** — goes in `.env`, not a Worker secret. From the same Turnstile dashboard (Site key).
@@ -469,12 +469,12 @@ Session keys and seal keys have different rotation lifecycles because their toke
 1. Generate a new key and set it as `SESSION_KEY_NEXT`:
    ```bash
    openssl rand -base64 32  # save this value
-   pnpm exec cf workers secrets update SESSION_KEY_NEXT
+   pnpm exec cf workers secrets update --type secret_text SESSION_KEY_NEXT
    ```
 2. The Worker signs new sessions with `SESSION_KEY_NEXT` and verifies with both keys.
 3. After 8 hours (all old sessions expired), promote and clean up:
    ```bash
-   pnpm exec cf workers secrets update SESSION_KEY  # paste the same value from step 1
+   pnpm exec cf workers secrets update --type secret_text SESSION_KEY  # paste the same value from step 1
    pnpm exec cf workers secrets delete SESSION_KEY_NEXT
    ```
 
@@ -483,7 +483,7 @@ Session keys and seal keys have different rotation lifecycles because their toke
 1. Generate a new key and set it as `SEAL_KEY_NEXT`:
    ```bash
    openssl rand -base64 32  # save this value
-   pnpm exec cf workers secrets update SEAL_KEY_NEXT
+   pnpm exec cf workers secrets update --type secret_text SEAL_KEY_NEXT
    ```
 2. The Worker seals new tokens with `SEAL_KEY_NEXT` and unseals with both keys.
 3. **Do not promote until all clients have re-sealed their tokens.** Promoting `SEAL_KEY` and deleting `SEAL_KEY_NEXT` makes tokens sealed with the old key permanently unreadable. If you cannot ensure all clients have re-sealed, keep `SEAL_KEY_NEXT` set indefinitely — the Worker handles both keys with no performance penalty.

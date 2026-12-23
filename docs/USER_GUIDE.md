@@ -703,8 +703,8 @@ Go to **Settings > Jira Cloud Integration > Disconnect**. This clears all stored
 For production deployments, provision these Worker secrets via the Cloudflare CLI (`cf`) — do not put them in `.env` or `.dev.vars`:
 
 ```bash
-pnpm exec cf workers secrets update JIRA_CLIENT_ID
-pnpm exec cf workers secrets update JIRA_CLIENT_SECRET
+pnpm exec cf workers secrets update --type secret_text JIRA_CLIENT_ID
+pnpm exec cf workers secrets update --type secret_text JIRA_CLIENT_SECRET
 ```
 
 Local development uses `.dev.vars` (see `.dev.vars.example`). The Jira Cloud Integration section always appears in Settings. When `VITE_JIRA_CLIENT_ID` is set, both OAuth and API token connection methods are available. When it is absent, only the API token method is shown.

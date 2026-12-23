@@ -39,7 +39,7 @@ else
     has_secret() { echo "$SECRETS" | grep -q "\"name\"[[:space:]]*:[[:space:]]*\"$1\""; }
 
     for s in ALLOWED_ORIGIN GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET SESSION_KEY SEAL_KEY TURNSTILE_SECRET_KEY; do
-      has_secret "$s" || fail "CF Worker secret '$s' not set (run: pnpm exec cf workers secrets update $s)"
+      has_secret "$s" || fail "CF Worker secret '$s' not set (run: pnpm exec cf workers secrets update --type secret_text $s)"
     done
     has_secret SENTRY_DSN || warn "CF Worker secret 'SENTRY_DSN' not set — Sentry error tunnel returns 404"
     has_secret SENTRY_SECURITY_TOKEN || warn "CF Worker secret 'SENTRY_SECURITY_TOKEN' not set — only needed if Sentry Allowed Domains is configured"

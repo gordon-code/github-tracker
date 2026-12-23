@@ -18,7 +18,7 @@ The dev server starts at `http://localhost:5173`. You'll need a GitHub OAuth app
 1. Add `VITE_JIRA_CLIENT_ID=<your-atlassian-oauth-client-id>` to `.env` — this gates visibility of the Jira section in Settings
 2. Add `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` to `.dev.vars` (copy from `.dev.vars.example`) — these are used by the Cloudflare Worker for OAuth token exchange
 
-In production, provision `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` as Worker secrets via `pnpm exec cf workers secrets update`. Never commit them to `.env` or `.dev.vars`.
+In production, provision `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` as Worker secrets via `pnpm exec cf workers secrets update --type secret_text`. Never commit them to `.env` or `.dev.vars`.
 
 The repo uses a pnpm workspace: the root package is the SolidJS SPA; `mcp/` is a separate package (`github-tracker-mcp`) built with tsup. Running `pnpm install` at the root installs both.
 
