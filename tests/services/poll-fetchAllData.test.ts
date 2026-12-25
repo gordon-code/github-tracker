@@ -188,6 +188,14 @@ describe("fetchAllData — secondary rate limit interruption flag", () => {
     expect(result.rateLimitInterrupted).toBeUndefined();
   });
 
+  it("passes through resultsTruncated only when the issue/PR search was truncated", async () => {
+    const { api, fetchAllData } = await setup();
+    expect((await fetchAllData()).resultsTruncated).toBeUndefined();
+
+    vi.mocked(api.fetchIssuesAndPullRequests).mockResolvedValue({ ...emptyIssuesAndPrsResult, resultsTruncated: true });
+    expect((await fetchAllData()).resultsTruncated).toBe(true);
+  });
+
   it("flags only GraphQL when a GraphQL secondary limit trips during the fetch", async () => {
     const { api, rl, fetchAllData } = await setup();
     vi.mocked(api.fetchIssuesAndPullRequests).mockImplementation(async () => {

@@ -67,6 +67,8 @@ export interface DashboardData {
    * covers issues and pull requests; REST covers workflow runs.
    */
   rateLimitInterrupted?: { graphql: boolean; rest: boolean };
+  /** Set when an issue/PR search hit a result limit, so open items may be missing. */
+  resultsTruncated?: boolean;
 }
 
 export interface PollCoordinator {
@@ -424,6 +426,7 @@ export async function fetchAllData(
     workflowRuns: runData?.workflowRuns ?? [],
     errors,
     ...(rateLimitInterrupted.graphql || rateLimitInterrupted.rest ? { rateLimitInterrupted } : {}),
+    ...(issuesAndPrsData?.resultsTruncated ? { resultsTruncated: true } : {}),
   };
 }
 
