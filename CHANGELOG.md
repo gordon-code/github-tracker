@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.2](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.1...github-tracker@0.4.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **deps:** update all non-major dependencies ([#193](https://github.com/gordon-code/github-tracker/issues/193)) ([480b056](https://github.com/gordon-code/github-tracker/commit/480b056384133255b7b74ef700052d21fa9b3552))
+* keeps tracked items on truncated search, times out version check ([#221](https://github.com/gordon-code/github-tracker/issues/221)) ([0ff8e1a](https://github.com/gordon-code/github-tracker/commit/0ff8e1acf2892dc08579b62cd17eaa08fea9a7b3))
+
 ## [0.4.1](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.0...github-tracker@0.4.1) (2026-12-22)
 
 
