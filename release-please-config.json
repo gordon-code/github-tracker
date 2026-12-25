@@ -5,6 +5,7 @@
   "tag-separator": "@",
   "include-component-in-tag": true,
   "separate-pull-requests": true,
+  "always-update": true,
   "bootstrap-sha": "c63711d42eb125da7be9016a0d853a1cf8c6534d",
   "changelog-sections": [
     { "type": "feat", "section": "Features" },
