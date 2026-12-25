@@ -1593,6 +1593,36 @@ describe("DashboardPage — tracked tab", () => {
     expect(viewStore.viewState.trackedItems.map((t) => t.id)).toEqual([998]);
   });
 
+  it("does not prune tracked items while search results are truncated, and prunes again once they are complete", async () => {
+    const data = { issues: [], pullRequests: [], workflowRuns: [], errors: [] };
+    vi.mocked(pollService.fetchAllData).mockResolvedValue({ ...data, resultsTruncated: true });
+    render(() => <DashboardPage />);
+    await capturedFetchAll?.();
+    configStore.updateConfig({
+      enableTracking: true,
+      selectedRepos: [{ owner: "org", name: "repo", fullName: "org/repo" }],
+    });
+    viewStore.updateViewState({
+      trackedItems: [{
+        id: 997,
+        number: 97,
+        type: "issue" as const,
+        source: "github" as const,
+        repoFullName: "org/repo",
+        title: "Beyond the search window",
+        addedAt: Date.now(),
+      }],
+    });
+    await capturedFetchAll?.();
+    expect(viewStore.viewState.trackedItems.map((t) => t.id)).toEqual([997]);
+
+    vi.mocked(pollService.fetchAllData).mockResolvedValue(data);
+    await capturedFetchAll?.();
+    await waitFor(() => {
+      expect(viewStore.viewState.trackedItems).toHaveLength(0);
+    });
+  });
+
   it("preserves tracked items from deselected repos", async () => {
     render(() => <DashboardPage />);
     configStore.updateConfig({

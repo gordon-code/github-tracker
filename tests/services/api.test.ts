@@ -5241,9 +5241,10 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
         (variables as { ids?: string[] }).ids ? { nodes: [] } : involvedResponse(1200),
       );
 
-      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
 
       expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+      expect(result.resultsTruncated).toBe(true);
     });
 
     it("does not warn when the involved search matched 1,000 items or fewer", async () => {
@@ -5251,8 +5252,85 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
         (variables as { ids?: string[] }).ids ? { nodes: [] } : involvedResponse(1000),
       );
 
-      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
 
+      expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
+      expect(result.resultsTruncated).toBeUndefined();
+    });
+
+    it("flags truncated results when a monitored-repo search reaches the 1,000-item cap", async () => {
+      const monitored = [{ owner: "org", name: "monitored", fullName: "org/monitored" }];
+      const pageInfo = { hasNextPage: false, endCursor: null };
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async () => ({
+        issues: {
+          issueCount: 1200,
+          pageInfo,
+          nodes: Array.from({ length: 1000 }, (_, i) => makeIssueNode(10_000 + i, "org/monitored")),
+        },
+        prs: { issueCount: 0, pageInfo, nodes: [] },
+      }));
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, monitored, "octocat", {
+        monitoredRepos: monitored,
+      });
+
+      expect(result.errors).toEqual([]);
+      expect(result.resultsTruncated).toBe(true);
+    });
+
+    /** Serves `counts[chunk]` issues per 20-repo chunk, 50 per page, through the involved or monitored search. */
+    function makePagedOctokit(counts: number[], combinedFails = false) {
+      const empty = { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] };
+      return makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+        const vars = variables as { q?: string; invQ?: string; issueQ?: string; cursor?: string | null };
+        const q = vars.invQ ?? vars.issueQ ?? vars.q ?? "";
+        if (combinedFails && vars.q === undefined) throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+        if (q.includes("review-requested:") || q.includes("is:pr")) return { search: empty };
+        const chunk = Math.floor(Number(/repo-(\d+)/.exec(q)?.[1]) / 20);
+        const start = Number(vars.cursor ?? 0);
+        const end = Math.min(start + 50, counts[chunk], 1000);
+        const page = {
+          issueCount: counts[chunk],
+          pageInfo: { hasNextPage: end < Math.min(counts[chunk], 1000), endCursor: String(end) },
+          nodes: Array.from({ length: end - start }, (_, i) => ({ __typename: "Issue", ...makeIssueNode(10_000 * (chunk + 1) + start + i) })),
+        };
+        if (vars.invQ !== undefined) return { involved: page, prReviewReq: empty };
+        if (vars.issueQ !== undefined) return { issues: page, prs: empty };
+        return { search: page };
+      });
+    }
+
+    it.each([
+      { name: "exactly 1,000 matches", counts: [1000], truncated: undefined },
+      { name: "1,001 matches in one search", counts: [1001], truncated: true },
+      { name: "exactly 1,000 matches across repo groups", counts: [600, 400], truncated: undefined },
+      { name: "more than 1,000 matches across repo groups", counts: [600, 401], truncated: true },
+      { name: "a repo group left over after the cap is reached", counts: [1000, 1], truncated: true },
+    ])("flags truncation only when items were omitted: $name", async ({ counts, truncated }) => {
+      const repos = makeRepos(counts.length * 20);
+      for (const combinedFails of [false, true]) {
+        for (const monitoredRepos of [[], repos]) {
+          resetSearchSplitCache();
+          const result = await fetchIssuesAndPullRequests(
+            makePagedOctokit(counts, combinedFails) as never, repos, "octocat", { monitoredRepos },
+          );
+          expect(result.errors).toEqual([]);
+          expect(result.issues).toHaveLength(1000);
+          expect(result.resultsTruncated).toBe(truncated);
+        }
+      }
+    });
+
+    it("flags truncated results when only the review-requested search matched more than 1,000 items", async () => {
+      const octokit = makeOctokit(async () => ({ data: [], headers: {} }), async (_query, variables) => {
+        if ((variables as { ids?: string[] }).ids) return { nodes: [] };
+        const response = involvedResponse(1);
+        return { ...response, prReviewReq: { ...response.prReviewReq, issueCount: 1200 } };
+      });
+
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat");
+
+      expect(result.resultsTruncated).toBe(true);
       expect(pushNotification).not.toHaveBeenCalledWith("search/window", windowWarning, "warning");
     });
 
@@ -5272,11 +5350,12 @@ describe("combined search 502 / CORS-masked fallback and repo splitting", () => 
         return involvedResponse(1);
       });
 
-      await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat", {
+      const result = await fetchIssuesAndPullRequests(octokit as never, makeRepos(3), "octocat", {
         trackedUsers: [{ login: "renovate[bot]", avatarUrl: "", name: null, type: "bot" }],
       });
 
       expect(pushNotification).toHaveBeenCalledWith("search/window", windowWarning, "warning");
+      expect(result.resultsTruncated).toBe(true);
     });
   });
 });

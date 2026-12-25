@@ -1338,6 +1338,55 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
   });
 
+  it("applyFollowerSnapshot does not prune tracked items when the leader's results were truncated", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    // Module registry still holds the follower's (last created) stores.
+    const { config } = await import("../../../src/app/stores/config");
+    const { viewState, updateViewState } = await import("../../../src/app/stores/view");
+    (config as { enableTracking: boolean }).enableTracking = true;
+    const issue = makeIssue({ id: 811, title: "Tracked", repoFullName: "org/repo" });
+    updateViewState({
+      trackedItems: [{
+        id: 811,
+        number: issue.number,
+        type: "issue",
+        source: "github",
+        repoFullName: "org/repo",
+        title: "Tracked",
+        addedAt: Date.now(),
+      }],
+    });
+    leader.mount();
+    follower.setFetchResult({ issues: [issue], pullRequests: [], workflowRuns: [], errors: [] });
+    follower.mount();
+    await follower.triggerPoll();
+    // Let the follower's own snapshot land first, or it can overwrite the leader's.
+    await vi.waitFor(async () => {
+      expect((await follower.snapshot.loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([811]);
+    });
+
+    leader.setFetchResult({
+      issues: [makeIssue({ id: 812, title: "Other", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+      resultsTruncated: true,
+    });
+    await leader.triggerPoll();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+    expect((await follower.snapshot.loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([812]);
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+    });
+
+    expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);
+  });
+
   it("applyFollowerSnapshot discards a resolved snapshot if promoted to leader while loadSnapshot is suspended", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");

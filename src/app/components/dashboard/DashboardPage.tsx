@@ -154,6 +154,8 @@ const [hasFetchedFresh, setHasFetchedFresh] = createSignal(false);
 export function _resetHasFetchedFresh(value = false) { setHasFetchedFresh(value); }
 
 const [lastFetchHadErrors, setLastFetchHadErrors] = createSignal(false);
+/** True while the loaded issues/PRs come from a truncated search (fetched here or by the leader tab). */
+const [resultsTruncated, setResultsTruncated] = createSignal(false);
 
 // Jira state — module-level to persist across DashboardPage remounts (e.g., Settings → Dashboard navigation)
 const [jiraIssues, setJiraIssues] = createSignal<JiraIssue[]>([]);
@@ -643,6 +645,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
     }
     batch(() => {
       setLastFetchHadErrors(hasErrors);
+      setResultsTruncated(data.resultsTruncated ?? false);
       setHasFetchedFresh(true);
       setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
@@ -698,6 +701,7 @@ function currentSnapshotState(): DashboardSnapshotState {
     pullRequests: unwrap(dashboardData.pullRequests),
     workflowRuns: unwrap(dashboardData.workflowRuns),
     lastRefreshedAt: dashboardData.lastRefreshedAt,
+    ...(resultsTruncated() ? { resultsTruncated: true } : {}),
   };
 }
 
@@ -895,6 +899,7 @@ export default function DashboardPage() {
     const workflowRuns = config.enableActions ? snap.workflowRuns : [];
     realDataCommitted = true;
     batch(() => {
+      setResultsTruncated(snap.resultsTruncated ?? false);
       setDashboardData("issues", reconcile(snap.issues, KEYED));
       setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
@@ -1186,6 +1191,8 @@ export default function DashboardPage() {
     // Never prune when the last fetch had errors (rate limit, network failure, etc.)
     // — the missing items are likely just unfetched, not closed/merged.
     if (lastFetchHadErrors()) return;
+    // Same when a search hit a result limit: the missing items may still be open.
+    if (resultsTruncated()) return;
 
     const polledRepos = new Set([
       ...config.selectedRepos.map((r) => r.fullName),
@@ -1243,6 +1250,7 @@ export default function DashboardPage() {
             return;
           }
           batch(() => {
+            setResultsTruncated(snap.resultsTruncated ?? false);
             setDashboardData("issues", reconcile(snap.issues, KEYED));
             setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
             setDashboardData("workflowRuns", reconcile(config.enableActions ? snap.workflowRuns : [], KEYED));

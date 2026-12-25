@@ -101,6 +101,15 @@ describe("dashboard-snapshot", () => {
     expect(loaded!.lastRefreshedAt).toEqual(new Date("2026-10-30T12:00:00.000Z"));
   });
 
+  it("round-trips the resultsTruncated flag", async () => {
+    const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    await writeSnapshot(makeSampleState({ resultsTruncated: true }), "alice", "immediate");
+    expect((await loadSnapshot("alice"))?.resultsTruncated).toBe(true);
+
+    await writeSnapshot(makeSampleState(), "alice", "immediate");
+    expect((await loadSnapshot("alice"))?.resultsTruncated).toBeFalsy();
+  });
+
   it("returns null on login mismatch", async () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     void writeSnapshot(makeSampleState(), "alice", "immediate");

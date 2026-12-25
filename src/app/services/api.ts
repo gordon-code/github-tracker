@@ -149,6 +149,9 @@ export const SEARCH_REPO_BATCH_SIZE = 20;
 /** GitHub search returns at most the first 1,000 results of any single query. */
 const GITHUB_SEARCH_WINDOW = 1000;
 
+/** Collect one item past the display cap, so a full result can be told apart from a truncated one. */
+const SEARCH_COLLECT_CAP = SEARCH_RESULT_CAP + 1;
+
 // Minimum repo-chunk size for binary splitting a search query that fails with a
 // retryable gateway/network error (e.g., CORS-masked 502/504 GraphQL timeout).
 export const MIN_SEARCH_REPO_SPLIT_SIZE = 10;
@@ -1048,6 +1051,8 @@ export interface FetchIssuesAndPRsResult {
   issues: Issue[];
   pullRequests: PullRequest[];
   errors: ApiError[];
+  /** Set when a search hit a result limit, so open items may be missing without any error. */
+  resultsTruncated?: boolean;
 }
 
 // ── Two-phase: light combined search ──────────────────────────────────────────
@@ -1056,6 +1061,7 @@ interface LightSearchResult {
   issues: Issue[];
   pullRequests: PullRequest[];
   errors: ApiError[];
+  resultsTruncated?: boolean;
 }
 
 /**
@@ -1157,6 +1163,7 @@ async function executeLightCombinedQuery(
   issueCap: number,
   prCap: number,
   source: ApiCallSource,
+  onAnyWindowExceeded: () => void,
 ): Promise<boolean> {
   let response: LightCombinedSearchResponse;
   let isPartial = false;
@@ -1208,6 +1215,7 @@ async function executeLightCombinedQuery(
   }
 
   const searchWindowExceeded = response.involved.issueCount > GITHUB_SEARCH_WINDOW;
+  if (searchWindowExceeded || response.prReviewReq.issueCount > GITHUB_SEARCH_WINDOW) onAnyWindowExceeded();
   if (isPartial) return searchWindowExceeded;
 
   const paginationTasks: Promise<unknown>[] = [];
@@ -1416,6 +1424,8 @@ interface FallbackBatchContext {
   onChunkResolved?: (chunkSize: number) => void;
   /** Called when a mixed (`involved`) search matched more items than GitHub's search window. */
   onSearchWindowExceeded?: () => void;
+  /** Called when any search, of any kind, matched more items than GitHub's search window. */
+  onAnyWindowExceeded: () => void;
 }
 
 type FallbackSearchAlias =
@@ -1530,8 +1540,9 @@ async function runSearchAlias(
       }
       ctx.splitState.anyResolved = true;
       ctx.onChunkResolved?.(repos.length);
-      if (alias.kind === "mixed" && response.search.issueCount > GITHUB_SEARCH_WINDOW) {
-        ctx.onSearchWindowExceeded?.();
+      if (response.search.issueCount > GITHUB_SEARCH_WINDOW) {
+        ctx.onAnyWindowExceeded();
+        if (alias.kind === "mixed") ctx.onSearchWindowExceeded?.();
       }
       for (const node of response.search.nodes) {
         if (alias.currentCount() >= ctx.cap) break;
@@ -1828,6 +1839,7 @@ async function runHintedChunkFallback(
   buildAliases: () => FallbackSearchAlias[],
   reportBatchError: BatchErrorReporter,
   hadBatchError: () => boolean,
+  onAnyWindowExceeded: () => void,
   onSearchWindowExceeded?: () => void,
 ): Promise<boolean> {
   const hintedMaxChunkSize = getTtlEntry(_searchFallbackHints, hintKey);
@@ -1839,12 +1851,13 @@ async function runHintedChunkFallback(
   const ctx: FallbackBatchContext = {
     octokit,
     batchLabel,
-    cap: SEARCH_RESULT_CAP,
+    cap: SEARCH_COLLECT_CAP,
     source,
     splitState,
     hasMultipleChunks: totalTopChunks > 1 || subChunks.length > 1,
     reportBatchError,
     onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+    onAnyWindowExceeded,
     onSearchWindowExceeded,
   };
   const hintSettled = await Promise.allSettled(
@@ -1866,8 +1879,12 @@ function finalizeSearchResult(
   prSource: string,
   issueLabel: string,
   prLabel: string,
-  searchWindowExceeded = false,
+  searchWindowExceeded: boolean,
+  anyWindowExceeded: boolean,
 ): LightSearchResult {
+  const resultsTruncated =
+    anyWindowExceeded || issues.length > SEARCH_RESULT_CAP || prMap.size > SEARCH_RESULT_CAP;
+
   if (searchWindowExceeded) {
     const windowLabel = GITHUB_SEARCH_WINDOW.toLocaleString("en-US");
     console.warn(`[api] ${issueLabel}: a search matched more than ${windowLabel} items`);
@@ -1892,7 +1909,7 @@ function finalizeSearchResult(
 
   const pullRequests = [...prMap.values()];
   if (pullRequests.length >= SEARCH_RESULT_CAP) pullRequests.splice(SEARCH_RESULT_CAP);
-  return { issues, pullRequests, errors };
+  return { issues, pullRequests, errors, ...(resultsTruncated ? { resultsTruncated } : {}) };
 }
 
 /**
@@ -1951,13 +1968,15 @@ async function graphqlLightCombinedSearch(
   const isBotVariant = userLogin.endsWith("[bot]");
   let searchWindowExceeded = false;
   const markSearchWindowExceeded = (): void => { searchWindowExceeded = true; };
+  let anyWindowExceeded = false;
+  const markAnyWindowExceeded = (): void => { anyWindowExceeded = true; };
 
   const buildAliases = (): FallbackSearchAlias[] => {
     const aliases: FallbackSearchAlias[] = [
       {
         kind: "mixed",
         buildQuery: (q) => `is:open archived:false involves:${userLogin} ${q}`,
-        processNode: (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP),
+        processNode: (node) => processMixedNode(node, issueSeen, issues, prMap, nodeIdMap, SEARCH_COLLECT_CAP, SEARCH_COLLECT_CAP),
         currentCount: () => Math.min(issues.length, prMap.size),
       },
     ];
@@ -1995,7 +2014,7 @@ async function graphqlLightCombinedSearch(
       if (
         await runHintedChunkFallback(
           octokit, batchLabel, source, splitState, chunks.length, chunk,
-          hintKey, buildAliases, reportBatchError, () => hadBatchError, markSearchWindowExceeded,
+          hintKey, buildAliases, reportBatchError, () => hadBatchError, markAnyWindowExceeded, markSearchWindowExceeded,
         )
       ) {
         return;
@@ -2011,13 +2030,17 @@ async function graphqlLightCombinedSearch(
         const exceeded = isBotVariant
           ? await executeInvolvedOnlyQuery(
               octokit, invQ, batchLabel,
-              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_COLLECT_CAP, SEARCH_COLLECT_CAP, source,
             )
           : await executeLightCombinedQuery(
               octokit, invQ, prRevQ, batchLabel,
-              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_RESULT_CAP, SEARCH_RESULT_CAP, source,
+              issueSeen, issues, prMap, nodeIdMap, errors, SEARCH_COLLECT_CAP, SEARCH_COLLECT_CAP, source,
+              markAnyWindowExceeded,
             );
-        if (exceeded) markSearchWindowExceeded();
+        if (exceeded) {
+          markSearchWindowExceeded();
+          markAnyWindowExceeded();
+        }
         splitState.anyResolved = true;
       } catch (err) {
         if (isUnauthorizedError(err)) {
@@ -2048,12 +2071,13 @@ async function graphqlLightCombinedSearch(
           const fallbackCtx: FallbackBatchContext = {
             octokit,
             batchLabel,
-            cap: SEARCH_RESULT_CAP,
+            cap: SEARCH_COLLECT_CAP,
             source,
             splitState,
             hasMultipleChunks: chunks.length > 1,
             reportBatchError,
             onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+            onAnyWindowExceeded: markAnyWindowExceeded,
             onSearchWindowExceeded: markSearchWindowExceeded,
           };
           if (isBotVariant) {
@@ -2103,7 +2127,7 @@ async function graphqlLightCombinedSearch(
     issues, prMap, errors,
     "search/issues", "search/prs",
     "Issue search results", "PR search results",
-    searchWindowExceeded,
+    searchWindowExceeded, anyWindowExceeded,
   );
 }
 
@@ -2136,6 +2160,9 @@ async function graphqlUnfilteredSearch(
   const prMap = new Map<number, PullRequest>();
   const nodeIdMap = new Map<number, string>();
   const errors: ApiError[] = [];
+
+  let anyWindowExceeded = false;
+  const markAnyWindowExceeded = (): void => { anyWindowExceeded = true; };
 
   const buildUnfilteredAliases = (): FallbackSearchAlias[] => [
     {
@@ -2172,7 +2199,7 @@ async function graphqlUnfilteredSearch(
       if (
         await runHintedChunkFallback(
           octokit, batchLabel, "unfilteredSearch", splitState, chunks.length, chunk,
-          hintKey, buildUnfilteredAliases, reportBatchError, () => hadBatchError,
+          hintKey, buildUnfilteredAliases, reportBatchError, () => hadBatchError, markAnyWindowExceeded,
         )
       ) {
         return;
@@ -2226,12 +2253,13 @@ async function graphqlUnfilteredSearch(
               {
                 octokit,
                 batchLabel,
-                cap: SEARCH_RESULT_CAP,
+                cap: SEARCH_COLLECT_CAP,
                 source: "unfilteredSearch",
                 splitState,
                 hasMultipleChunks: chunks.length > 1,
                 reportBatchError,
                 onChunkResolved: (size) => { if (size < minResolvedSize) minResolvedSize = size; },
+                onAnyWindowExceeded: markAnyWindowExceeded,
               },
               buildUnfilteredAliases(),
               chunk,
@@ -2248,33 +2276,34 @@ async function graphqlUnfilteredSearch(
           updateGraphqlRateLimit(response.rateLimit);
         }
         splitState.anyResolved = true;
+        if (Math.max(response.issues.issueCount, response.prs.issueCount) > GITHUB_SEARCH_WINDOW) markAnyWindowExceeded();
 
         for (const node of response.issues.nodes) {
-          if (issues.length >= SEARCH_RESULT_CAP) break;
+          if (issues.length >= SEARCH_COLLECT_CAP) break;
           if (!node) continue;
           processIssueNode(node, issueSeen, issues);
         }
         for (const node of response.prs.nodes) {
-          if (prMap.size >= SEARCH_RESULT_CAP) break;
+          if (prMap.size >= SEARCH_COLLECT_CAP) break;
           if (!node) continue;
           processLightPRNode(node, prMap, nodeIdMap);
         }
 
         if (isPartial) return;
 
-        if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < SEARCH_RESULT_CAP) {
+        if (response.issues.pageInfo.hasNextPage && response.issues.pageInfo.endCursor && issues.length < SEARCH_COLLECT_CAP) {
           await paginateGraphQLSearch<GraphQLIssueSearchResponse, GraphQLIssueNode>(
             octokit, ISSUES_SEARCH_QUERY, issueQ, batchLabel, errors,
             (node) => processIssueNode(node, issueSeen, issues),
-            () => issues.length, SEARCH_RESULT_CAP, "unfilteredSearch", response.issues.pageInfo.endCursor,
+            () => issues.length, SEARCH_COLLECT_CAP, "unfilteredSearch", response.issues.pageInfo.endCursor,
           );
         }
 
-        if (response.prs.pageInfo.hasNextPage && response.prs.pageInfo.endCursor && prMap.size < SEARCH_RESULT_CAP) {
+        if (response.prs.pageInfo.hasNextPage && response.prs.pageInfo.endCursor && prMap.size < SEARCH_COLLECT_CAP) {
           await paginateGraphQLSearch<LightPRSearchResponse, GraphQLLightPRNode>(
             octokit, LIGHT_PR_SEARCH_QUERY, prQ, batchLabel, errors,
             (node) => processLightPRNode(node, prMap, nodeIdMap),
-            () => prMap.size, SEARCH_RESULT_CAP, "unfilteredSearch", response.prs.pageInfo.endCursor,
+            () => prMap.size, SEARCH_COLLECT_CAP, "unfilteredSearch", response.prs.pageInfo.endCursor,
           );
         }
       } catch (err) {
@@ -2295,6 +2324,7 @@ async function graphqlUnfilteredSearch(
     issues, prMap, errors,
     "search/unfiltered-issues", "search/unfiltered-prs",
     "Monitored repo issue results", "Monitored repo PR results",
+    false, anyWindowExceeded,
   );
 }
 
@@ -3182,6 +3212,7 @@ export async function fetchIssuesAndPullRequests(
 
   const normalizedLogin = userLogin.toLowerCase();
   const allErrors: ApiError[] = [];
+  let resultsTruncated = false;
 
   // Working maps for merging results
   const issueMap = new Map<number, Issue>();
@@ -3213,6 +3244,7 @@ export async function fetchIssuesAndPullRequests(
   if (normalRepos.length > 0 && userLogin) {
     const lightResult = await graphqlLightCombinedSearch(octokit, normalRepos, userLogin, "lightSearch", normalReposSplitState);
     allErrors.push(...lightResult.errors);
+    if (lightResult.resultsTruncated) resultsTruncated = true;
 
     // Annotate main user's items with surfacedBy BEFORE firing onLightData
     for (const issue of lightResult.issues) {
@@ -3312,6 +3344,7 @@ export async function fetchIssuesAndPullRequests(
   // Merge unfiltered (monitored repo) results BEFORE tracked user merge.
   // Only insert items not already present from the involves: search (preserves surfacedBy).
   allErrors.push(...unfilteredResult.errors);
+  if (unfilteredResult.resultsTruncated) resultsTruncated = true;
   for (const issue of unfilteredResult.issues) {
     if (!issueMap.has(issue.id)) {
       issueMap.set(issue.id, issue); // no surfacedBy — monitored repo item
@@ -3335,6 +3368,7 @@ export async function fetchIssuesAndPullRequests(
       const trackedLogin = spec.login;
       if (result.status === "fulfilled") {
         allErrors.push(...result.value.errors);
+        if (result.value.resultsTruncated) resultsTruncated = true;
         mergeTrackedUserResults(issueMap, prMap, nodeIdMap, result.value, trackedLogin);
         if (spec.botHintKey && spec.botVariant) {
           const entry = botProbeCounts.get(spec.botHintKey) ?? { hadError: false };
@@ -3458,6 +3492,7 @@ export async function fetchIssuesAndPullRequests(
     issues: mergedIssues,
     pullRequests: [...enrichedPRMap.values()],
     errors: [...allErrors, ...backfillErrors],
+    ...(resultsTruncated ? { resultsTruncated } : {}),
   };
 }
 

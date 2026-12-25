@@ -28,6 +28,8 @@ export interface DashboardSnapshotState {
   pullRequests: PullRequest[];
   workflowRuns: WorkflowRun[];
   lastRefreshedAt: Date | null;
+  /** The issues/PRs came from a truncated search, so open items may be missing. */
+  resultsTruncated?: boolean;
 }
 
 export interface DashboardSnapshot extends DashboardSnapshotState {
@@ -157,6 +159,7 @@ export async function loadSnapshot(login: string): Promise<DashboardSnapshot | n
       pullRequests: record.pullRequests as PullRequest[],
       workflowRuns: record.workflowRuns as WorkflowRun[],
       lastRefreshedAt,
+      ...(record.resultsTruncated === true ? { resultsTruncated: true } : {}),
     };
   } catch (err) {
     console.warn("[dashboard-snapshot] Failed to load dashboard snapshot:", err);
@@ -303,6 +306,7 @@ export function writeSnapshot(
     pullRequests: state.pullRequests,
     workflowRuns: state.workflowRuns,
     lastRefreshedAt: state.lastRefreshedAt,
+    ...(state.resultsTruncated ? { resultsTruncated: true } : {}),
   };
   _pendingToken = capturedToken;
 

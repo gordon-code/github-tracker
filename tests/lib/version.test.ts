@@ -229,6 +229,7 @@ describe("version metadata", () => {
       expect(fetchMock).toHaveBeenCalledWith("/version.json", {
         cache: "no-store",
         credentials: "same-origin",
+        signal: expect.any(AbortSignal),
       });
       expect(updateAvailable()).toBeNull();
     });
@@ -432,6 +433,45 @@ describe("version metadata", () => {
       );
       await Promise.all([p1, p2]);
       expect(updateAvailable()?.sha).toBe("fedcba987654");
+    });
+  });
+
+  describe("stalled requests", () => {
+    const remoteInfo = { version: "0.1.1", sha: "fedcba987654", builtAt: "2026-01-02T12:00:00.000Z" };
+
+    /** Never settles on its own; rejects only when the request's signal aborts, like real fetch. */
+    function stallUntilAborted(signal: AbortSignal | null | undefined): Promise<never> {
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("Timed out", "TimeoutError")));
+      });
+    }
+
+    it.each(["headers", "body"])("times out when the response %s stall, so a later check retries", async (stage) => {
+      const timeout = new AbortController();
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+      const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+        if (stage === "headers") return stallUntilAborted(init?.signal);
+        const res = makeJsonResponse(remoteInfo);
+        vi.spyOn(res, "json").mockImplementation(() => stallUntilAborted(init?.signal));
+        return Promise.resolve(res);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      try {
+        const stalled = checkForUpdate();
+        await Promise.resolve();
+        expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+        timeout.abort();
+        await stalled;
+        expect(updateAvailable()).toBeNull();
+
+        fetchMock.mockResolvedValue(makeJsonResponse(remoteInfo));
+        await checkForUpdate();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(updateAvailable()).toEqual(remoteInfo);
+      } finally {
+        timeoutSpy.mockRestore();
+      }
     });
   });
 

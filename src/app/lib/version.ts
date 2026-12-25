@@ -28,6 +28,9 @@ export const VERSION_WATCH_INITIAL_DELAY_MS = 30_000;
 /** Minimum gap between throttled (poll-driven) update checks. */
 export const VERSION_CHECK_MIN_INTERVAL_MS = 60_000;
 
+/** Covers the whole request, including the body, so a stalled response can't block later checks. */
+const VERSION_FETCH_TIMEOUT_MS = 10_000;
+
 const [updateAvailable, setUpdateAvailable] = createSignal<BuildInfo | null>(null);
 export { updateAvailable };
 
@@ -63,6 +66,7 @@ export function checkForUpdate(options: { throttled?: boolean } = {}): Promise<v
       const res = await fetch("/version.json", {
         cache: "no-store",
         credentials: "same-origin",
+        signal: AbortSignal.timeout(VERSION_FETCH_TIMEOUT_MS),
       });
       if (!res.ok) return;
       const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
