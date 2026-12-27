@@ -113,6 +113,33 @@ describe("request body limits", () => {
     expect(res.status).toBe(status);
   });
 
+  it.each([
+    ["/api/proxy/seal", "seal", { token: "t".repeat(4096), purpose: "credential-export-bundle" }, 200],
+    ["/api/proxy/unseal", "unseal", { sealed: "s".repeat(6144), purpose: "credential-export-bundle" }, 401],
+    ["/api/oauth/jira/refresh", "", { sealed_refresh_token: "s".repeat(8192) }, 401],
+  ])("%s accepts its longest valid field", async (path, action, body, status) => {
+    turnstileAction = action;
+    const res = await worker.fetch(makeRequest(path, JSON.stringify(body)), makeEnv());
+    expect(res.status).toBe(status);
+  });
+
+  it.each([
+    ["a small declared length on a large body", "10", 16 * 1024 + 1, 413],
+    ["an invalid declared length on a small body", "abc", 20, 400],
+    ["a negative declared length on a small body", "-1", 20, 400],
+  ])("counts the bytes itself with %s", async (_label, contentLength, size, status) => {
+    const req = makeRequest("/api/oauth/token", "{}".padEnd(size, " "));
+    req.headers.set("Content-Length", contentLength);
+    expect((await worker.fetch(req, makeEnv())).status).toBe(status);
+  });
+
+  it("answers 400 when the body stream fails", async () => {
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const response = worker.fetch(makeRequest("/api/error-reporting", readable), makeEnv());
+    await writable.abort(new Error("connection lost"));
+    expect((await response).status).toBe(400);
+  });
+
   it("keeps the new session cookie on a proxy 413", async () => {
     const res = await worker.fetch(makeRequest("/api/jira/proxy", "a".repeat(64 * 1024 + 1)), makeEnv());
     expect(res.status).toBe(413);
@@ -175,7 +202,8 @@ describe("durable per-IP proxy limit", () => {
     ["2001:db8::1", "2001:db8::ffff:2", "proxy:2001:db8:0:0"],
     ["2001:db8::1", "2001:0DB8:0000:0000:1::", "proxy:2001:db8:0:0"],
     ["::1", "::", "proxy:0:0:0:0"],
-    ["192.0.2.1", "::ffff:192.0.2.1", "proxy:192.0.2.1"],
+    ["192.0.2.1", "::FFFF:192.0.2.1", "proxy:192.0.2.1"],
+    ["64:ff9b::192.0.2.1", "64:ff9b::1", "proxy:64:ff9b:0:0"],
   ])("gives %s and %s the same key", async (a, b, key) => {
     const limit = vi.fn(async (_options: { key: string }) => ({ success: true }));
     const env = makeEnv({ PROXY_IP_RATE_LIMITER: { limit } });
@@ -194,6 +222,19 @@ describe("durable per-IP proxy limit", () => {
     // 400 is the proxy handler rejecting "{}", so the request got past the limiter.
     expect((await worker.fetch(makeRequest("/api/jira/proxy", "{}"), failing)).status).toBe(400);
     expect(findLog(collectLogs(consoleSpy), "ip_rate_limiter_failed")).toBeDefined();
+    expect(failing.PROXY_RATE_LIMITER.limit).toHaveBeenCalledOnce();
+  });
+
+  it("rejects the 61st request in a minute before calling either binding", async () => {
+    const env = makeEnv();
+    const statuses: number[] = [];
+    for (let i = 0; i < 61; i++) {
+      statuses.push((await worker.fetch(makeRequest("/api/jira/proxy", "{}", { ip: "10.6.0.1" }), env)).status);
+    }
+
+    expect(statuses).toEqual([...Array<number>(60).fill(400), 429]);
+    expect(env.PROXY_IP_RATE_LIMITER.limit).toHaveBeenCalledTimes(60);
+    expect(env.PROXY_RATE_LIMITER.limit).toHaveBeenCalledTimes(60);
   });
 });
 

@@ -167,8 +167,9 @@ function getClientIp(request: Request): string | null {
 /** Rate-limit key for a client: IPv6 clients usually hold a whole /64, so its addresses share one key. */
 function ipRateLimitKey(ip: string): string {
   if (!ip.includes(":")) return ip;
-  // An embedded IPv4 address (::ffff:192.0.2.1) identifies one client, not a /64.
-  if (ip.includes(".")) return ip.slice(ip.lastIndexOf(":") + 1);
+  // An IPv4-mapped address identifies one IPv4 client, not a /64.
+  const mapped = /^::ffff:([\d.]+)$/i.exec(ip);
+  if (mapped) return mapped[1];
   const [head = "", tail] = ip.toLowerCase().split("::");
   const headGroups = head.split(":").filter(Boolean);
   const tailGroups = (tail ?? "").split(":").filter(Boolean);
@@ -201,16 +202,23 @@ async function readBodyText(request: Request, maxBytes: number): Promise<BodyRes
   if (!checkContentLength(request, maxBytes)) return tooLarge;
   if (!request.body) return { ok: true, value: "" };
   try {
+    // An explicit reader: when a client disconnects mid-body, `for await` on the stream leaves an
+    // unhandled rejection behind in workerd even though the error is caught here.
+    const reader = (request.body as ReadableStream<Uint8Array>).getReader();
     const decoder = new TextDecoder();
     let bytesRead = 0;
     let text = "";
-    // Leaving the loop early cancels the stream.
-    for await (const chunk of request.body as ReadableStream<Uint8Array>) {
-      bytesRead += chunk.byteLength;
-      if (bytesRead > maxBytes) return tooLarge;
-      text += decoder.decode(chunk, { stream: true });
+    for (;;) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const { done, value } = await reader.read();
+      if (done) return { ok: true, value: text + decoder.decode() };
+      bytesRead += value.byteLength;
+      if (bytesRead > maxBytes) {
+        reader.cancel().catch(() => {});
+        return tooLarge;
+      }
+      text += decoder.decode(value, { stream: true });
     }
-    return { ok: true, value: text + decoder.decode() };
   } catch {
     return { ok: false, code: "invalid_request", status: 400 };
   }
@@ -608,7 +616,7 @@ async function handleSentryTunnel(
 
   const bodyResult = await readBodyText(request, SENTRY_ENVELOPE_MAX_BYTES);
   if (!bodyResult.ok) {
-    const event = bodyResult.status === 413 ? "sentry_tunnel_payload_too_large" : "sentry_tunnel_body_read_failed";
+    const event = bodyResult.code === "payload_too_large" ? "sentry_tunnel_payload_too_large" : "sentry_tunnel_body_read_failed";
     log("warn", event, {}, request);
     return new Response(null, { status: bodyResult.status, headers: SECURITY_HEADERS });
   }
@@ -755,7 +763,7 @@ async function handleCspReport(request: Request, env: Env): Promise<Response> {
 
   const bodyResult = await readBodyText(request, CSP_REPORT_MAX_BYTES);
   if (!bodyResult.ok) {
-    if (bodyResult.status === 413) log("warn", "csp_report_too_large", {}, request);
+    if (bodyResult.code === "payload_too_large") log("warn", "csp_report_too_large", {}, request);
     return new Response(null, { status: bodyResult.status, headers: SECURITY_HEADERS });
   }
   const bodyText = bodyResult.value;
@@ -1341,7 +1349,7 @@ async function handleJiraProxy(
 
   const bodyResult = await readBodyText(request, JIRA_PROXY_MAX_BYTES);
   if (!bodyResult.ok) {
-    if (bodyResult.status === 413) log("warn", "jira_proxy_body_too_large", {}, request);
+    if (bodyResult.code === "payload_too_large") log("warn", "jira_proxy_body_too_large", {}, request);
     return buildProxyResponse(errorResponse(bodyResult.code, bodyResult.status), setCookie);
   }
 
