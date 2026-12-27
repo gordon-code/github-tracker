@@ -213,6 +213,14 @@ export async function ensureJiraTokenValid(): Promise<boolean> {
   // Single-flight guard: concurrent calls share one refresh promise
   if (_refreshingJira !== null) return _refreshingJira;
 
+  const storedAtStart = safeGetStorage(JIRA_AUTH_STORAGE_KEY);
+  // The connection can be replaced or removed while the request is in flight, here or in another
+  // tab whose storage event has not arrived yet. The response then belongs to the old connection.
+  const isSuperseded = (): boolean =>
+    _jiraAuth()?.sealedRefreshToken !== auth.sealedRefreshToken ||
+    safeGetStorage(JIRA_AUTH_STORAGE_KEY) !== storedAtStart;
+  const hasUsableToken = (): boolean => (_jiraAuth()?.expiresAt ?? 0) > Date.now();
+
   _refreshingJira = (async (): Promise<boolean> => {
     try {
       let resp: Response;
@@ -228,6 +236,7 @@ export async function ensureJiraTokenValid(): Promise<boolean> {
       }
 
       if (resp.status === 401) {
+        if (isSuperseded()) return hasUsableToken();
         // Refresh token expired or revoked
         clearJiraAuth();
         pushNotification("jira:refresh", "Jira session expired — please reconnect in Settings.", "warning", false, JIRA_SETTINGS_ACTION);
@@ -239,8 +248,8 @@ export async function ensureJiraTokenValid(): Promise<boolean> {
       const data = (await resp.json()) as { access_token: string; sealed_refresh_token: string; expires_in: number };
       if (!data.access_token || !data.sealed_refresh_token) return false;
 
-      const current = _jiraAuth();
-      if (!current) return false;
+      if (isSuperseded()) return hasUsableToken();
+      const current = _jiraAuth() ?? auth;
 
       const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0
         ? data.expires_in

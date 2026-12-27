@@ -183,4 +183,25 @@ describe("createJiraClient", () => {
 
     await expect(getAccessToken()).rejects.toThrow("Jira auth cleared during token refresh");
   });
+
+  it.each([
+    ["another site", { cloudId: "cloud2", accessToken: "other-tok", sealedRefreshToken: "sealed-2" }],
+    ["an API-token connection", { cloudId: "cloud1", accessToken: "sealed-api-token", sealedRefreshToken: "", email: "u@x.com" }],
+  ])("oauth getAccessToken never hands out the token of %s that replaced the connection", async (_label, replacement) => {
+    mockJiraAuth.mockReturnValue({ cloudId: "cloud1", accessToken: "tok", sealedRefreshToken: "sealed-1" });
+    createJiraClient("oauth");
+    const getAccessToken = vi.mocked(JiraClient).mock.calls[0][1];
+    mockJiraAuth.mockReturnValue(replacement);
+
+    await expect(getAccessToken()).rejects.toThrow("Jira auth cleared during token refresh");
+  });
+
+  it("oauth getAccessToken returns the rotated token of the same connection", async () => {
+    mockJiraAuth.mockReturnValue({ cloudId: "cloud1", accessToken: "tok", sealedRefreshToken: "sealed-1" });
+    createJiraClient("oauth");
+    const getAccessToken = vi.mocked(JiraClient).mock.calls[0][1];
+    mockJiraAuth.mockReturnValue({ cloudId: "cloud1", accessToken: "tok-2", sealedRefreshToken: "sealed-2" });
+
+    await expect(getAccessToken()).resolves.toBe("tok-2");
+  });
 });

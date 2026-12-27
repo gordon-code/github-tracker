@@ -22,7 +22,15 @@ export function createJiraClient(
   return new JiraClient(auth.cloudId, async () => {
     await ensureJiraTokenValid();
     const currentAuth = jiraAuth();
-    if (!currentAuth) throw new Error("Jira auth cleared during token refresh");
+    // The connection may have been removed or replaced meanwhile. This client targets the site it was
+    // built for, and another connection's token sent there would fail and disconnect that connection.
+    if (
+      !currentAuth ||
+      currentAuth.cloudId !== auth.cloudId ||
+      Boolean(currentAuth.sealedRefreshToken) !== Boolean(auth.sealedRefreshToken)
+    ) {
+      throw new Error("Jira auth cleared during token refresh");
+    }
     return currentAuth.accessToken;
   });
 }
