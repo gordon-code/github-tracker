@@ -107,11 +107,13 @@ for (const [provider, stateKey] of [
     const response = await page.goto(`/${provider}/callback?code=secretcode&state=teststate123`);
     expect(response?.headers()["referrer-policy"]).toBe("no-referrer");
     await expect(page).toHaveURL(`/${provider}/callback`);
-    // Sent by the page itself so both providers are covered without a Turnstile site key.
-    await page.evaluate(() => fetch("/api/oauth/token", { method: "POST", body: "{}" }));
+    // Jira's own exchange needs a Turnstile site key, so the test sends that page's request itself.
+    if (provider === "jira") {
+      await page.evaluate(() => fetch("/api/oauth/token", { method: "POST", body: "{}" }));
+    }
+    await expect.poll(() => workerCalls.length).toBe(1);
 
     const origin = new URL(page.url()).origin;
-    expect(workerCalls.length).toBeGreaterThan(0);
     expect(workerCalls.every((call) => call.search === "" && call.origin === origin)).toBe(true);
     expect(referers.filter((referer) => referer.includes("secretcode"))).toEqual([]);
   });

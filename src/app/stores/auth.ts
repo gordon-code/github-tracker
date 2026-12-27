@@ -275,7 +275,8 @@ async function refreshJiraToken(auth: JiraAuthState): Promise<boolean> {
     : null;
 
   // The connection can be replaced, refreshed or removed while the request is in flight, here or in
-  // another tab. The response then belongs to the old connection, whatever it says.
+  // another tab. The response then belongs to the old connection, whatever it says, and the caller
+  // only needs to know whether the current one has a token it can use.
   adoptStoredJiraAuth();
   const current = _jiraAuth();
   if (!current) return false;

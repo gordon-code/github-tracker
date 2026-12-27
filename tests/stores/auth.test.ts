@@ -1793,6 +1793,72 @@ describe("ensureJiraTokenValid", () => {
       expect(mod.jiraAuth()?.accessToken).toBe("account-a-late");
     });
 
+    it("reports an expired replacement connection as unusable", async () => {
+      const { result, respond } = startRefresh();
+      mod.setJiraAuth({ ...newAccount, expiresAt: Date.now() - 1 });
+      respond(refreshed);
+
+      expect(await result).toBe(false);
+      expect(mod.jiraAuth()?.accessToken).toBe(newAccount.accessToken);
+    });
+
+    it("uses the replacement connection when the refresh request itself fails", async () => {
+      setExpiredOAuthJiraAuth();
+      let fail!: (err: Error) => void;
+      vi.stubGlobal("fetch", vi.fn(() => new Promise((_resolve, reject) => { fail = reject; })));
+      const result = mod.ensureJiraTokenValid();
+      mod.setJiraAuth({ ...newAccount, expiresAt: Date.now() + 3600_000 });
+      fail(new TypeError("Failed to fetch"));
+
+      expect(await result).toBe(true);
+    });
+
+    it("treats a corrupt value another tab stored as disconnected", async () => {
+      setExpiredOAuthJiraAuth();
+      localStorageMock.setItem(mod.JIRA_AUTH_STORAGE_KEY, "{{x}}");
+
+      expect(await mod.ensureJiraTokenValid()).toBe(false);
+      expect(mod.jiraAuth()).toBeNull();
+    });
+
+    it("does not bring back a removed connection that storage refused to delete", async () => {
+      setExpiredOAuthJiraAuth();
+      vi.spyOn(localStorageMock, "removeItem").mockImplementation(() => { throw new Error("SecurityError"); });
+      mod.clearJiraAuth();
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+
+      expect(await mod.ensureJiraTokenValid()).toBe(false);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mod.jiraAuth()).toBeNull();
+    });
+
+    it.each([
+      ["a 400", { ok: false, status: 400 }],
+      ["an incomplete body", { ok: true, status: 200, json: async () => ({ access_token: "only" }) }],
+    ])("keeps an unchanged connection after %s", async (_label, resp) => {
+      mockPushNotification.mockClear();
+      const { result, respond } = startRefresh();
+      const before = mod.jiraAuth();
+      respond(resp);
+
+      expect(await result).toBe(false);
+      expect(mod.jiraAuth()).toEqual(before);
+      expect(mockPushNotification).not.toHaveBeenCalled();
+    });
+
+    it("starts a new refresh after an unreadable response", async () => {
+      setExpiredOAuthJiraAuth();
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError("bad JSON")) })
+        .mockResolvedValueOnce(refreshed);
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(mod.ensureJiraTokenValid()).rejects.toThrow("bad JSON");
+      expect(await mod.ensureJiraTokenValid()).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
     it("keeps the connection and refreshes it when storage cannot be read", async () => {
       setExpiredOAuthJiraAuth();
       vi.spyOn(localStorageMock, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });

@@ -232,6 +232,7 @@ describe("OAuthCallback", () => {
 
   it("shows CSRF error when state param does not match sessionStorage", async () => {
     sessionStorage.setItem(OAUTH_STATE_KEY, "expected-state");
+    sessionStorage.setItem(OAUTH_VERIFIER_KEY, "test-verifier");
     setWindowSearch({ code: "fakecode", state: "wrong-state" });
 
     renderCallback();
@@ -239,6 +240,7 @@ describe("OAuthCallback", () => {
     await waitFor(() => {
       screen.getByText(/Invalid OAuth state/i);
     });
+    expect(sessionStorage.getItem(OAUTH_VERIFIER_KEY)).toBeNull();
   });
 
   it("shows CSRF error when sessionStorage has no stored state", async () => {

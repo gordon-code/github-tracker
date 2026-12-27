@@ -20,7 +20,8 @@ let capturedCallbackParams: URLSearchParams | null = null;
 
 /**
  * Moves an OAuth callback's query into memory and drops it from the URL. The entry module calls
- * this before rendering, so nothing the app requests can carry the code.
+ * this before rendering, so nothing the app requests can carry the code. Then loosens the page's
+ * referrer policy, which is only that strict because of the query.
  */
 export function captureOAuthCallbackParams(): void {
   const { pathname, search } = window.location;

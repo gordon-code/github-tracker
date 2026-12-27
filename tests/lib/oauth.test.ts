@@ -138,7 +138,7 @@ describe("oauth helpers", () => {
       document.head.querySelectorAll('meta[name="referrer"]').forEach((el) => el.remove());
     });
 
-    it.each(["/oauth/callback", "/jira/callback"])("captures and clears the %s query", (pathname) => {
+    it.each(["/oauth/callback", "/jira/callback", "/oauth/callback/", "/jira/callback/"])("captures and clears the %s query", (pathname) => {
       visit(pathname, "?code=c&state=s");
       captureOAuthCallbackParams();
       expect(replaceState).toHaveBeenCalledWith(window.history.state, "", pathname);
@@ -151,8 +151,8 @@ describe("oauth helpers", () => {
       expect(takeOAuthCallbackParams().get("code")).toBeNull();
     });
 
-    it("leaves other pages alone", () => {
-      visit("/dashboard", "?tab=prs");
+    it.each(["/dashboard", "/oauth/callbackx", "/oauth/callback/extra", "/app/jira/callback"])("leaves %s alone", (pathname) => {
+      visit(pathname, "?tab=prs");
       captureOAuthCallbackParams();
       expect(replaceState).not.toHaveBeenCalled();
       expect(document.head.querySelector('meta[name="referrer"]')).toBeNull();

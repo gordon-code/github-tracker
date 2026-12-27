@@ -65,6 +65,7 @@ export default function LoginPage() {
   const [loginError, setLoginError] = createSignal<string | null>(null);
 
   async function handleLogin() {
+    setLoginError(null);
     try {
       window.location.href = await buildAuthorizeUrl();
     } catch {
