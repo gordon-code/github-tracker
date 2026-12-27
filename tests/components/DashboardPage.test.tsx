@@ -2400,39 +2400,6 @@ describe("DashboardPage — tabCounts applies filterPreset", () => {
   });
 
   describe("Jira auth guard", () => {
-    it("prunes more than 100 tracked Jira items in batches of 100", async () => {
-      vi.mocked(authStore.isJiraAuthenticated).mockReturnValue(true);
-      vi.mocked(authStore.jiraAuth).mockReturnValue({
-        cloudId: "test-cloud-id",
-        accessToken: "test-access-token",
-        sealedRefreshToken: "sealed",
-        expiresAt: Date.now() + 3600000,
-        siteUrl: "https://test.atlassian.net",
-        siteName: "Test Site",
-      });
-      const jiraClientMod = await import("../../src/app/services/jira-client");
-      const fields = { status: { statusCategory: { key: "new" } } };
-      // Only PROJ-150 is gone
-      const bulkFetch = vi.fn((keys: string[]) =>
-        Promise.resolve({ issues: keys.filter((key) => key !== "PROJ-150").map((key) => ({ key, fields })) }));
-      vi.mocked(jiraClientMod.JiraClient).mockImplementation(function () {
-        return { searchJql: vi.fn().mockResolvedValue({ issues: [] }), bulkFetch, getIssue: vi.fn() } as any;
-      } as any);
-      configStore.updateConfig({ enableTracking: true });
-      configStore.updateJiraConfig({ enabled: true, siteUrl: "https://test.atlassian.net", siteName: "Test Site", authMethod: "oauth" });
-      const keys = Array.from({ length: 150 }, (_, i) => `PROJ-${i + 1}`);
-      viewStore.updateViewState({
-        trackedItems: keys.map((jiraKey, i) => ({
-          id: i + 1, type: "jiraIssue" as const, source: "jira" as const, repoFullName: "", title: jiraKey, addedAt: 1, jiraKey,
-        })),
-      });
-
-      render(() => <DashboardPage />);
-
-      await waitFor(() => expect(viewStore.viewState.trackedItems.length).toBe(149));
-      expect(bulkFetch.mock.calls.map(([batch]) => batch)).toEqual([keys.slice(0, 100), keys.slice(100)]);
-    });
-
     it("does not write Jira issues when auth becomes invalid during fetch", async () => {
       let authenticated = true;
       vi.mocked(authStore.isJiraAuthenticated).mockImplementation(() => authenticated);
@@ -2473,6 +2440,39 @@ describe("DashboardPage — tabCounts applies filterPreset", () => {
 
       expect(screen.queryByText("STALE-1")).toBeNull();
       expect(screen.queryByText("Stale issue from previous user")).toBeNull();
+    });
+
+    it("prunes more than 100 tracked Jira items in batches of 100", async () => {
+      vi.mocked(authStore.isJiraAuthenticated).mockReturnValue(true);
+      vi.mocked(authStore.jiraAuth).mockReturnValue({
+        cloudId: "test-cloud-id",
+        accessToken: "test-access-token",
+        sealedRefreshToken: "sealed",
+        expiresAt: Date.now() + 3600000,
+        siteUrl: "https://test.atlassian.net",
+        siteName: "Test Site",
+      });
+      const jiraClientMod = await import("../../src/app/services/jira-client");
+      const fields = { status: { statusCategory: { key: "new" } } };
+      // Only PROJ-150 is gone
+      const bulkFetch = vi.fn((keys: string[]) =>
+        Promise.resolve({ issues: keys.filter((key) => key !== "PROJ-150").map((key) => ({ key, fields })) }));
+      vi.mocked(jiraClientMod.JiraClient).mockImplementation(function () {
+        return { searchJql: vi.fn().mockResolvedValue({ issues: [] }), bulkFetch, getIssue: vi.fn() } as any;
+      } as any);
+      configStore.updateConfig({ enableTracking: true });
+      configStore.updateJiraConfig({ enabled: true, siteUrl: "https://test.atlassian.net", siteName: "Test Site", authMethod: "oauth" });
+      const keys = Array.from({ length: 150 }, (_, i) => `PROJ-${i + 1}`);
+      viewStore.updateViewState({
+        trackedItems: keys.map((jiraKey, i) => ({
+          id: i + 1, type: "jiraIssue" as const, source: "jira" as const, repoFullName: "", title: jiraKey, addedAt: 1, jiraKey,
+        })),
+      });
+
+      render(() => <DashboardPage />);
+
+      await waitFor(() => expect(viewStore.viewState.trackedItems.length).toBe(149));
+      expect(bulkFetch.mock.calls.map(([batch]) => batch)).toEqual([keys.slice(0, 100), keys.slice(100)]);
     });
   });
 });

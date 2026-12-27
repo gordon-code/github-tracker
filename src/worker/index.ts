@@ -9,11 +9,11 @@ import {
   CREDENTIAL_BUNDLE_EXPIRY_MS,
   SEAL_SALT,
 } from "./crypto";
+import { JIRA_BULK_FETCH_MAX_KEYS } from "../shared/jira-types";
 import { type SessionEnv, ensureSession } from "./session";
 import { type TurnstileEnv, verifyTurnstile, extractTurnstileToken } from "./turnstile";
 import { validateProxyRequest, validateOrigin } from "./validation";
 import { getWorkerSentryOptions } from "./sentry";
-import { JIRA_BULK_FETCH_MAX_KEYS } from "../shared/jira-types";
 
 // Local interface — project does not install @cloudflare/workers-types.
 // Matches the real Cloudflare ExecutionContext (waitUntil + passThroughOnException).
