@@ -87,6 +87,38 @@ test("OAuth callback flow completes and redirects", async ({ page }) => {
   await expect(page).toHaveURL(/\/(dashboard|onboarding)/);
 });
 
+for (const [provider, stateKey] of [
+  ["oauth", "github-tracker:oauth-state"],
+  ["jira", "github-tracker:jira-oauth-state"],
+] as const) {
+  test(`${provider} callback keeps the code out of the URL and every Referer`, { tag: "@cross-browser" }, async ({ page }) => {
+    const referers: string[] = [];
+    const workerCalls: { search: string; origin?: string }[] = [];
+    await page.addInitScript((key) => sessionStorage.setItem(key, "teststate123"), stateKey);
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const headers = await request.allHeaders();
+      if (headers["referer"]) referers.push(headers["referer"]);
+      if (new URL(request.url()).pathname !== "/api/oauth/token") return route.continue();
+      workerCalls.push({ search: new URL(page.url()).search, origin: headers["origin"] });
+      return route.fulfill({ status: 400, json: { error: "token_exchange_failed" } });
+    });
+
+    const response = await page.goto(`/${provider}/callback?code=secretcode&state=teststate123`);
+    expect(response?.headers()["referrer-policy"]).toBe("no-referrer");
+    await expect(page).toHaveURL(`/${provider}/callback`);
+    // Jira's own exchange needs a Turnstile site key, so the test sends that page's request itself.
+    if (provider === "jira") {
+      await page.evaluate(() => fetch("/api/oauth/token", { method: "POST", body: "{}" }));
+    }
+    await expect.poll(() => workerCalls.length).toBe(1);
+
+    const origin = new URL(page.url()).origin;
+    expect(workerCalls.every((call) => call.search === "" && call.origin === origin)).toBe(true);
+    expect(referers.filter((referer) => referer.includes("secretcode"))).toEqual([]);
+  });
+}
+
 // ── Dashboard ────────────────────────────────────────────────────────────────
 
 test("dashboard loads with tab bar visible", async ({ page }) => {

@@ -62,8 +62,16 @@ export default function LoginPage() {
     }
   });
 
-  function handleLogin() {
-    window.location.href = buildAuthorizeUrl();
+  const [loginError, setLoginError] = createSignal<string | null>(null);
+
+  async function handleLogin() {
+    setLoginError(null);
+    try {
+      window.location.href = await buildAuthorizeUrl();
+    } catch {
+      // Web Crypto needs HTTPS or localhost, and sessionStorage can be blocked
+      setLoginError("Could not start sign-in. Check that this page uses HTTPS and that your browser allows site data.");
+    }
   }
 
   async function handlePatSubmit(e: Event) {
@@ -254,6 +262,9 @@ export default function LoginPage() {
                   </svg>
                   Sign in with GitHub
                 </button>
+                <Show when={loginError()}>
+                  <p role="alert" class="text-error text-sm">{loginError()}</p>
+                </Show>
 
                 <div class="divider text-xs text-base-content/40">or</div>
                 <button

@@ -1216,6 +1216,40 @@ describe("commitImportedSettings", () => {
     expect(res.jiraRestored).toBe(true);
   });
 
+  it.each([
+    ["succeeds", { ok: true, json: async () => ({ access_token: "LATE", sealed_refresh_token: "LATE-RT", expires_in: 3600 }) }],
+    ["is refused", { ok: false, status: 401, json: async () => ({}) }],
+  ])("keeps a Jira connection another tab made while the import's refresh %s", async (_label, resp) => {
+    vi.spyOn(authStore, "user").mockReturnValue(identity);
+    vi.spyOn(authStore, "setAuthFromCredential").mockImplementation(() => {});
+    vi.spyOn(configStore, "setConfig").mockImplementation(() => {});
+    const notifySpy = vi.spyOn(errorsLib, "pushNotification").mockImplementation(() => {});
+    const connected = JSON.stringify({
+      accessToken: "NEW", sealedRefreshToken: "NEW-RT", expiresAt: 9999999999999, cloudId: "c2", siteUrl: "https://n.atlassian.net", siteName: "N",
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      localStorage.setItem(authStore.JIRA_AUTH_STORAGE_KEY, connected);
+      return resp;
+    }));
+
+    const res = await commitImportedSettings(
+      {
+        bundle: {
+          github: { token: "gho_x", method: "oauth" },
+          jira: { authMethod: "oauth", sealedRefreshToken: "OLD-SEALED-RT", cloudId: "c", siteUrl: "https://s.atlassian.net", siteName: "S" },
+        },
+        identity,
+      },
+      ConfigSchema.parse({})
+    );
+
+    expect(localStorage.getItem(authStore.JIRA_AUTH_STORAGE_KEY)).toBe(connected);
+    expect(authStore.jiraAuth()?.accessToken).toBe("NEW");
+    expect(res.jiraRestored).toBe(true);
+    expect(notifySpy).not.toHaveBeenCalled();
+    authStore.clearJiraAuth();
+  });
+
   it("Jira oauth refresh failure: warning + jiraRestored:false, no throw, GitHub identity/config not rolled back", async () => {
     vi.spyOn(authStore, "user").mockReturnValue(identity);
     const authSpy = vi.spyOn(authStore, "setAuthFromCredential").mockImplementation(() => {});

@@ -255,6 +255,55 @@ describe("Worker OAuth endpoint", () => {
     expect(body["code"]).toBe(VALID_CODE);
   });
 
+  it.each([
+    ["43 characters", "v".repeat(43)],
+    ["128 characters", "v".repeat(128)],
+    ["every allowed symbol", "Aa0-._~".repeat(7)],
+  ])("POST /api/oauth/token forwards the PKCE code_verifier to GitHub (%s)", async (_label, verifier) => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ access_token: "ghu_tok", token_type: "bearer" }), { status: 200 })
+    );
+    globalThis.fetch = mockFetch;
+
+    const req = makeRequest("POST", "/api/oauth/token", { body: { code: VALID_CODE, code_verifier: verifier } });
+    const res = await worker.fetch(req, makeEnv());
+
+    expect(res.status).toBe(200);
+    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect((JSON.parse(init.body as string) as Record<string, unknown>)["code_verifier"]).toBe(verifier);
+    expect(JSON.stringify(collectLogs(consoleSpy))).not.toContain(verifier);
+  });
+
+  it("POST /api/oauth/token omits code_verifier for a sign-in started without PKCE", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ access_token: "ghu_tok", token_type: "bearer" }), { status: 200 })
+    );
+    globalThis.fetch = mockFetch;
+
+    await worker.fetch(makeRequest("POST", "/api/oauth/token", { body: { code: VALID_CODE } }), makeEnv());
+
+    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).not.toHaveProperty("code_verifier");
+  });
+
+  it.each([
+    ["empty", ""],
+    ["too short", "v".repeat(42)],
+    ["too long", "v".repeat(129)],
+    ["invalid characters", `${"v".repeat(43)}\n`],
+    ["not a string", 1],
+    ["null", null],
+  ])("POST /api/oauth/token rejects a malformed code_verifier (%s)", async (_label, verifier) => {
+    const mockFetch = vi.fn();
+    globalThis.fetch = mockFetch;
+
+    const req = makeRequest("POST", "/api/oauth/token", { body: { code: VALID_CODE, code_verifier: verifier } });
+    const res = await worker.fetch(req, makeEnv());
+
+    expect(res.status).toBe(400);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it("POST /api/oauth/token with GitHub error field returns generic error", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response(

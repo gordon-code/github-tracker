@@ -2400,6 +2400,52 @@ describe("DashboardPage — tabCounts applies filterPreset", () => {
   });
 
   describe("Jira auth guard", () => {
+    const account = (cloudId: string) => ({
+      cloudId,
+      accessToken: `token-${cloudId}`,
+      sealedRefreshToken: "sealed",
+      expiresAt: Date.now() + 3600000,
+      siteUrl: `https://${cloudId}.atlassian.net`,
+      siteName: cloudId,
+    });
+    const jiraIssue = (key: string) => ({
+      key, id: key, self: `https://x.atlassian.net/rest/api/3/issue/${key}`,
+      fields: {
+        summary: `Summary ${key}`,
+        status: { id: "1", name: "To Do", statusCategory: { id: 1, key: "new", name: "To Do" } },
+        priority: null, assignee: null,
+        project: { id: "1", key: "P", name: "P" },
+      },
+    });
+
+    it.each([
+      ["succeeds", () => Promise.resolve({ issues: [jiraIssue("OLD-1")] })],
+      ["reports a changed connection", () => Promise.reject(new Error("Jira auth cleared during token refresh"))],
+    ])("fetches again for a new connection when the old one's request %s", async (_label, oldResponse) => {
+      let current = account("old");
+      vi.mocked(authStore.isJiraAuthenticated).mockReturnValue(true);
+      vi.mocked(authStore.jiraAuth).mockImplementation(() => current);
+      const jiraClientMod = await import("../../src/app/services/jira-client");
+      const searchJql = vi.fn()
+        .mockImplementationOnce(() => {
+          current = account("new");
+          return oldResponse();
+        })
+        .mockResolvedValue({ issues: [jiraIssue("NEW-1")] });
+      vi.mocked(jiraClientMod.JiraClient).mockImplementation(function () {
+        return { searchJql, bulkFetch: vi.fn().mockResolvedValue({ issues: [] }), getIssue: vi.fn() } as any;
+      } as any);
+      configStore.updateJiraConfig({ enabled: true, siteUrl: "https://new.atlassian.net", siteName: "new", authMethod: "oauth" });
+      viewStore.updateViewState({ lastActiveTab: "jiraAssigned" });
+
+      render(() => <DashboardPage />);
+
+      await waitFor(() => expect(searchJql).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.getAllByText(/NEW-1/).length).toBeGreaterThan(0));
+      expect(screen.queryByText(/OLD-1/)).toBeNull();
+      expect(authStore.clearJiraAuth).not.toHaveBeenCalled();
+    });
+
     it("does not write Jira issues when auth becomes invalid during fetch", async () => {
       let authenticated = true;
       vi.mocked(authStore.isJiraAuthenticated).mockImplementation(() => authenticated);
@@ -4042,6 +4088,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       setJiraAuth: vi.fn(),
       clearJiraAuth: mockClearJiraAuth,
       ensureJiraTokenValid: vi.fn().mockResolvedValue(true),
+      adoptStoredJiraAuth: vi.fn(),
       identityEpoch: () => 0,
     }));
 
