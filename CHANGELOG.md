@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.3](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.2...github-tracker@0.4.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **auth:** harden OAuth callback and Jira refresh handling ([#224](https://github.com/gordon-code/github-tracker/issues/224)) ([c4bb129](https://github.com/gordon-code/github-tracker/commit/c4bb129a744f191f431e33ec0537a69cd4bc25b3))
+* **worker:** tighten request size and rate limits ([#225](https://github.com/gordon-code/github-tracker/issues/225)) ([7d3b830](https://github.com/gordon-code/github-tracker/commit/7d3b8302c32ab5b98fd5e236ff14ac1928eb680c))
+
 ## [0.4.2](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.1...github-tracker@0.4.2) (2026-12-25)
 
 
