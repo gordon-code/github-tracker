@@ -87,6 +87,7 @@ export function getWorkerSentryOptions(env: SentryEnv): CloudflareOptions {
       userInfo: false,
       cookies: false,
       httpHeaders: false,
+      // Capturing bodies would also make the SDK buffer them before readBodyText applies its limit.
       httpBodies: [],
     },
     // tracesSampleRate omitted (undefined) — hasSpansEnabled() returns false, no span overhead

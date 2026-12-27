@@ -1,6 +1,9 @@
 // ── Jira Cloud API response types ─────────────────────────────────────────────
 // Shared between jira-client.ts and consuming components.
 
+/** Atlassian and the Worker proxy both reject a bulk fetch of more issues than this. */
+export const JIRA_BULK_FETCH_MAX_KEYS = 100;
+
 export type JiraStatusCategory = "new" | "indeterminate" | "done";
 
 export interface JiraStatus {

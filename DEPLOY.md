@@ -227,9 +227,9 @@ Proxy routes (`/api/proxy/*`, `/api/jira/proxy`) apply two Workers rate limit bi
 | Binding | Key | Limit |
 |---------|-----|-------|
 | `PROXY_IP_RATE_LIMITER` | Client IP (IPv6 grouped by /64) | 60 per 60 seconds |
-| `PROXY_RATE_LIMITER` | Session cookie | 10 per 10 seconds |
+| `PROXY_RATE_LIMITER` | Session cookie; client IP on `/api/oauth/token` | 10 per 10 seconds |
 
-Each Worker isolate also keeps an in-memory limit of 60 requests per minute per exact IP, which rejects bursts before the bindings are called. If either binding is missing, proxy routes return **503**. Each `namespace` must be unique among the rate limits in your Cloudflare account.
+Each Worker isolate also keeps an in-memory limit of 60 requests per minute per exact IP, which rejects bursts before the bindings are called. Cloudflare counts per location and approximately, so treat both as a brake on abuse and not an exact global cap. If either binding is missing, proxy routes return **503**; without `PROXY_RATE_LIMITER`, GitHub sign-in (`/api/oauth/token`) does too. Each `namespace` must be unique among the rate limits in your Cloudflare account.
 
 Every endpoint counts the body's bytes while reading and answers **413** as soon as its limit is passed: 256 KB for `/api/error-reporting`, 64 KB for `/api/csp-report` and `/api/jira/proxy`, and 16 KB for the other endpoints.
 

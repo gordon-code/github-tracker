@@ -199,29 +199,71 @@ describe("lookupKeys", () => {
     await lookupKeys(["PROJ-1"], makeClient({ bulkFetch: vi.fn().mockResolvedValue(makeBulkResult([issue1])) }));
     const limited = makeClient({ bulkFetch: vi.fn().mockRejectedValue(new FreshJiraRateLimitError(60)) });
 
-    const result = await lookupKeys(["PROJ-1", "PROJ-2", "PROJ-3"], limited);
+    const onIncomplete = vi.fn();
+    const result = await lookupKeys(["PROJ-1", "PROJ-2", "PROJ-3"], limited, onIncomplete);
 
     expect(limited.getIssue).not.toHaveBeenCalled();
-    expect(result).toEqual(new Map([["PROJ-1", issue1]]));
+    expect(onIncomplete).toHaveBeenCalledOnce();
+    // null keeps a plain badge on screen until the keys are looked up again
+    expect(result).toEqual(new Map([["PROJ-1", issue1], ["PROJ-2", null], ["PROJ-3", null]]));
 
     const recovered = makeClient({ bulkFetch: vi.fn().mockResolvedValue(makeBulkResult([makeIssue("PROJ-2")])) });
-    await lookupKeys(["PROJ-1", "PROJ-2", "PROJ-3"], recovered);
+    const notCalled = vi.fn();
+    await lookupKeys(["PROJ-1", "PROJ-2", "PROJ-3"], recovered, notCalled);
     expect(recovered.bulkFetch).toHaveBeenCalledWith(["PROJ-2", "PROJ-3"]);
+    expect(notCalled).not.toHaveBeenCalled();
   });
 
-  it("leaves keys uncached when the per-key fallback is rate limited", async () => {
-    const issue1 = makeIssue("PROJ-1");
+  it.each([
+    ["rate limited", () => new FreshJiraRateLimitError(60)],
+    ["cut off by a network error", () => new TypeError("Failed to fetch")],
+  ])("stops the per-key fallback after the first group that is %s", async (_label, makeError) => {
+    const keys = Array.from({ length: 150 }, (_, i) => `PROJ-${i + 1}`);
+    const answered = new Set(keys.slice(0, 15));
     const client = makeClient({
       bulkFetch: vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
-      getIssue: vi.fn()
-        .mockResolvedValueOnce(issue1)
-        .mockRejectedValueOnce(new FreshJiraRateLimitError(60))
-        .mockRejectedValueOnce(new TypeError("Failed to fetch")),
+      getIssue: vi.fn((key: string) => (answered.has(key) ? Promise.resolve(makeIssue(key)) : Promise.reject(makeError()))),
     });
+    const onIncomplete = vi.fn();
 
-    const result = await lookupKeys(["PROJ-1", "PROJ-2", "PROJ-3"], client);
+    const result = await lookupKeys(keys, client, onIncomplete);
 
-    expect(result).toEqual(new Map([["PROJ-1", issue1], ["PROJ-3", null]]));
+    expect(client.bulkFetch).toHaveBeenCalledTimes(1);
+    expect(client.getIssue).toHaveBeenCalledTimes(20);
+    expect(onIncomplete).toHaveBeenCalledOnce();
+    expect([...result].filter(([, issue]) => issue).map(([key]) => key)).toEqual([...answered]);
+
+    const recovered = makeClient({ bulkFetch: vi.fn((batch: string[]) => Promise.resolve(makeBulkResult(batch.map(makeIssue)))) });
+    await lookupKeys(keys, recovered);
+    expect(vi.mocked(recovered.bulkFetch).mock.calls.flatMap(([batch]) => batch)).toEqual(keys.slice(15));
+  });
+
+  it("caches null for a key the per-key fallback is denied", async () => {
+    const client = makeClient({
+      bulkFetch: vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+      getIssue: vi.fn().mockRejectedValue(new FreshJiraApiError(403, null, "Forbidden")),
+    });
+    const onIncomplete = vi.fn();
+    await lookupKeys(["PROJ-1"], client, onIncomplete);
+    await lookupKeys(["PROJ-1"], client, onIncomplete);
+
+    expect(client.bulkFetch).toHaveBeenCalledTimes(1);
+    expect(onIncomplete).not.toHaveBeenCalled();
+  });
+
+  it("discards a lookup that finishes after the cache was cleared", async () => {
+    let respond!: (result: JiraBulkFetchResult) => void;
+    const bulkFetch = vi.fn(() => new Promise<JiraBulkFetchResult>((resolve) => { respond = resolve; }));
+    const pending = lookupKeys(Array.from({ length: 101 }, (_, i) => `PROJ-${i + 1}`), makeClient({ bulkFetch }));
+    clearJiraKeyCache();
+    respond(makeBulkResult([makeIssue("PROJ-1")]));
+
+    expect((await pending).size).toBe(0);
+    expect(bulkFetch).toHaveBeenCalledTimes(1);
+
+    const next = makeClient({ bulkFetch: vi.fn().mockResolvedValue(makeBulkResult([makeIssue("PROJ-1")])) });
+    await lookupKeys(["PROJ-1"], next);
+    expect(next.bulkFetch).toHaveBeenCalledOnce();
   });
 
   it("looks up more than 100 keys in batches and stops at the first rate limit", async () => {
@@ -233,7 +275,7 @@ describe("lookupKeys", () => {
     const result = await lookupKeys(keys, makeClient({ bulkFetch }));
 
     expect(bulkFetch.mock.calls).toEqual([[keys.slice(0, 100)], [keys.slice(100, 200)]]);
-    expect([...result.keys()]).toEqual(keys.slice(0, 100));
+    expect([...result].filter(([, issue]) => issue).map(([key]) => key)).toEqual(keys.slice(0, 100));
   });
 
   it("returns nothing when the connection is lost between batches", async () => {
@@ -247,24 +289,6 @@ describe("lookupKeys", () => {
     expect(result.size).toBe(0);
     expect(mockClearJiraAuth).toHaveBeenCalledTimes(1);
     expect(mockPushNotification).toHaveBeenCalledTimes(1);
-  });
-
-  it("stops after a batch whose per-key fallback is rate limited and retries only the unanswered keys", async () => {
-    const keys = Array.from({ length: 150 }, (_, i) => `PROJ-${i + 1}`);
-    const client = makeClient({
-      bulkFetch: vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
-      getIssue: vi.fn((key: string) =>
-        keys.indexOf(key) < 60 ? Promise.resolve(makeIssue(key)) : Promise.reject(new FreshJiraRateLimitError(60))),
-    });
-
-    const result = await lookupKeys(keys, client);
-
-    expect(client.bulkFetch).toHaveBeenCalledTimes(1);
-    expect([...result.keys()]).toEqual(keys.slice(0, 60));
-
-    const recovered = makeClient({ bulkFetch: vi.fn((batch: string[]) => Promise.resolve(makeBulkResult(batch.map(makeIssue)))) });
-    await lookupKeys(keys, recovered);
-    expect(recovered.bulkFetch).toHaveBeenCalledExactlyOnceWith(keys.slice(60));
   });
 
   it("returns every issue of a lookup larger than the cache", async () => {

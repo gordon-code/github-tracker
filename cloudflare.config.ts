@@ -32,8 +32,8 @@ export default defineConfig(({ mode }) => {
           namespace: "1001",
           simple: { limit: 10, period: 10 },
         }),
-        // Bounds each client IP on proxy routes, whatever session it presents. `namespace` must be
-        // unique among the rate limits in your Cloudflare account.
+        // Limits each client IP on proxy routes (per Cloudflare location), whatever session it presents.
+        // `namespace` must be unique among the rate limits in your Cloudflare account.
         PROXY_IP_RATE_LIMITER: bindings.rateLimit({
           namespace: "1002",
           simple: { limit: 60, period: 60 },

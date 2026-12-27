@@ -13,6 +13,7 @@ import { type SessionEnv, ensureSession } from "./session";
 import { type TurnstileEnv, verifyTurnstile, extractTurnstileToken } from "./turnstile";
 import { validateProxyRequest, validateOrigin } from "./validation";
 import { getWorkerSentryOptions } from "./sentry";
+import { JIRA_BULK_FETCH_MAX_KEYS } from "../shared/jira-types";
 
 // Local interface — project does not install @cloudflare/workers-types.
 // Matches the real Cloudflare ExecutionContext (waitUntil + passThroughOnException).
@@ -1401,7 +1402,7 @@ async function handleJiraProxy(
   if (endpoint === "issue") {
     const issueIdsOrKeys = (params as Record<string, unknown> | null | undefined)?.["issueIdsOrKeys"];
     if (Array.isArray(issueIdsOrKeys)) {
-      if (issueIdsOrKeys.length > 100) {
+      if (issueIdsOrKeys.length > JIRA_BULK_FETCH_MAX_KEYS) {
         log("warn", "jira_proxy_issue_keys_exceeded", { count: issueIdsOrKeys.length, sessionId }, request);
         return buildProxyResponse(errorResponse("invalid_request", 400), setCookie);
       }

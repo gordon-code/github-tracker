@@ -47,7 +47,7 @@ import {
 } from "../../lib/background-poll";
 import { JiraApiError } from "../../services/jira-client";
 import { createJiraClient, mergeCustomFields, jiraJqlForScope } from "../../lib/jira-utils";
-import { JIRA_SETTINGS_ACTION, type JiraIssue } from "../../../shared/jira-types";
+import { JIRA_BULK_FETCH_MAX_KEYS, JIRA_SETTINGS_ACTION, type JiraIssue } from "../../../shared/jira-types";
 import { detectAndLookupJiraKeys } from "../../services/jira-keys";
 import JiraAssignedTab from "./JiraAssignedTab";
 import { updateRelaySnapshot } from "../../lib/mcp-relay";
@@ -999,12 +999,16 @@ export default function DashboardPage() {
             const uncheckedKeys = trackedJiraKeys.filter((k) => !liveKeys.has(k));
             const errorKeys = new Set<string>();
             if (uncheckedKeys.length > 0) {
-              const bulkResult = await client.bulkFetch(uncheckedKeys, ["status"]);
-              for (const issue of bulkResult.issues) {
-                liveKeys.set(issue.key, issue.fields.status.statusCategory.key);
-              }
-              for (const err of bulkResult.errors ?? []) {
-                for (const key of err.issueIdsOrKeys) errorKeys.add(key);
+              for (let i = 0; i < uncheckedKeys.length; i += JIRA_BULK_FETCH_MAX_KEYS) {
+                // A failed batch throws, so nothing is pruned on a partial answer.
+                // oxlint-disable-next-line eslint/no-await-in-loop
+                const bulkResult = await client.bulkFetch(uncheckedKeys.slice(i, i + JIRA_BULK_FETCH_MAX_KEYS), ["status"]);
+                for (const issue of bulkResult.issues) {
+                  liveKeys.set(issue.key, issue.fields.status.statusCategory.key);
+                }
+                for (const err of bulkResult.errors ?? []) {
+                  for (const key of err.issueIdsOrKeys) errorKeys.add(key);
+                }
               }
             }
             for (const jiraKey of trackedJiraKeys) {
@@ -1760,9 +1764,13 @@ export default function DashboardPage() {
 
   const jiraAuthed = createMemo(() => isJiraAuthenticated());
 
-  // Jira key detection runs only when titles change (or Jira auth transitions false -> true) — NOT on every lastRefreshedAt tick.
-  // Guards: jira enabled+detection, authenticated, client ready, and titles actually changed.
-  createEffect(on([titleFingerprint, jiraAuthed], () => {
+  let jiraLookupRun = 0;
+  let jiraLookupIncomplete = false;
+
+  // Guards: jira enabled+detection, authenticated, and client ready.
+  function lookupJiraKeys(): void {
+    const run = ++jiraLookupRun;
+    jiraLookupIncomplete = false;
     if (import.meta.env.DEV) console.info("[jira] key detection guard:", { enabled: config.jira?.enabled, detection: config.jira?.issueKeyDetection, auth: isJiraAuthenticated(), client: !!jiraClient(), refreshed: !!dashboardData.lastRefreshedAt });
     if (!config.jira?.enabled || !config.jira?.issueKeyDetection) return;
     if (!isJiraAuthenticated()) return;
@@ -1775,14 +1783,30 @@ export default function DashboardPage() {
     ];
     void (async () => {
       try {
-        const map = await detectAndLookupJiraKeys(items, client);
+        const map = await detectAndLookupJiraKeys(items, client, () => {
+          if (run === jiraLookupRun) jiraLookupIncomplete = true;
+        });
+        // A newer run, or a Jira disconnect, has replaced this one
+        if (run !== jiraLookupRun) return;
         if (import.meta.env.DEV) console.info("[jira] key detection:", map.size, "keys found", [...map.keys()].slice(0, 10));
         setJiraKeyMap(map);
       } catch (err) {
         handleJiraError(err);
       }
     })();
-  }));
+  }
+
+  // Jira key detection runs only when titles change (or Jira auth transitions false -> true) — NOT on every lastRefreshedAt tick.
+  createEffect(on([titleFingerprint, jiraAuthed], lookupJiraKeys));
+
+  // Look keys up again after a refresh when a rate limit or network error left some unanswered.
+  createEffect(on(
+    () => _coordinator()?.lastRefreshAt(),
+    () => {
+      if (jiraLookupIncomplete) lookupJiraKeys();
+    },
+    { defer: true }
+  ));
 
   // Re-fetch Jira assigned issues when Jira auth transitions false -> true
   createEffect(on(
