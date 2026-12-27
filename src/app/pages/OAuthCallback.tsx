@@ -2,7 +2,13 @@ import { createSignal, onMount, Show } from "solid-js";
 import { captureException } from "../lib/sentry-facade";
 import { useNavigate } from "@solidjs/router";
 import { completeOAuthLogin } from "../stores/auth";
-import { OAUTH_STATE_KEY, OAUTH_RETURN_TO_KEY, sanitizeReturnTo } from "../lib/oauth";
+import {
+  OAUTH_STATE_KEY,
+  OAUTH_RETURN_TO_KEY,
+  OAUTH_VERIFIER_KEY,
+  sanitizeReturnTo,
+  takeOAuthCallbackParams,
+} from "../lib/oauth";
 import LoadingSpinner from "../components/shared/LoadingSpinner";
 
 interface TokenResponse {
@@ -18,13 +24,15 @@ export default function OAuthCallback() {
 
   onMount(async () => {
     document.title = "Signing in — GitHub Tracker";
-    const params = new URLSearchParams(window.location.search);
+    const params = takeOAuthCallbackParams();
     const code = params.get("code");
     const stateFromUrl = params.get("state");
 
-    // Retrieve and immediately clear stored state (single-use)
+    // Retrieve and immediately clear stored state and PKCE verifier (single-use)
     const storedState = sessionStorage.getItem(OAUTH_STATE_KEY);
+    const codeVerifier = sessionStorage.getItem(OAUTH_VERIFIER_KEY);
     sessionStorage.removeItem(OAUTH_STATE_KEY);
+    sessionStorage.removeItem(OAUTH_VERIFIER_KEY);
 
     // Validate state before anything else (CSRF protection)
     if (!stateFromUrl || !storedState || stateFromUrl !== storedState) {
@@ -42,7 +50,7 @@ export default function OAuthCallback() {
       const resp = await fetch("/api/oauth/token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code }),
+        body: JSON.stringify(codeVerifier ? { code, code_verifier: codeVerifier } : { code }),
       });
 
       const data = (await resp.json()) as TokenResponse;

@@ -37,6 +37,7 @@ import {
   isJiraAuthenticated,
   setAuthFromCredential,
   clearIdentityData,
+  adoptStoredJiraAuth,
 } from "../stores/auth";
 import type { GitHubUser, JiraAuthState } from "../stores/auth";
 import { JIRA_SETTINGS_ACTION } from "../../shared/jira-types";
@@ -795,33 +796,29 @@ export async function commitImportedSettings(
   // validateProxyRequest even though /api/oauth/* is not an isProxyPath route, so
   // a bare fetch would 403. Body key is snake_case (endpoint contract), NOT the
   // bundle's camelCase field name.
-  let resp: Response;
+  let data: { access_token: string; sealed_refresh_token: string; expires_in: number } | null = null;
   try {
-    resp = await proxyFetch("/api/oauth/jira/refresh", {
+    const resp = await proxyFetch("/api/oauth/jira/refresh", {
       method: "POST",
       body: JSON.stringify({ sealed_refresh_token: jira.sealedRefreshToken }),
     });
+    if (resp.ok) {
+      data = (await resp.json()) as {
+        access_token: string;
+        sealed_refresh_token: string;
+        expires_in: number;
+      };
+    }
   } catch {
-    return failJiraRestore();
+    // A network error or malformed (but 200) body degrades gracefully like a refused refresh —
+    // GitHub identity/config are already committed, so throwing here would abort a half-applied
+    // import instead of returning jiraRestored:false.
   }
-
-  if (!resp.ok) {
-    return failJiraRestore();
-  }
-
-  let data: { access_token: string; sealed_refresh_token: string; expires_in: number };
-  try {
-    data = (await resp.json()) as {
-      access_token: string;
-      sealed_refresh_token: string;
-      expires_in: number;
-    };
-  } catch {
-    // A malformed (but 200) refresh body degrades gracefully like the failures
-    // above — GitHub identity/config are already committed, so throwing here
-    // would abort a half-applied import instead of returning jiraRestored:false.
-    return failJiraRestore();
-  }
+  // Jira was disconnected above, so a connection that exists now was made during the request, here or
+  // in another tab. It is newer than the imported one: leave it alone.
+  adoptStoredJiraAuth();
+  if (isJiraAuthenticated()) return { jiraRestored: true };
+  if (!data) return failJiraRestore();
   // Clamp expires_in defensively, matching ensureJiraTokenValid's
   // handling of the same endpoint's contract — a non-positive/absent value would
   // otherwise yield a past/NaN expiresAt.

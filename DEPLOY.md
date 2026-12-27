@@ -211,6 +211,14 @@ The OAuth App access token is a permanent credential (no expiry). It is stored i
 - On explicit logout (`clearAuth()`), the token is removed from `localStorage` and all local state is cleared
 - Transient network errors do NOT clear the token (permanent tokens survive connectivity issues)
 
+### OAuth callback handling
+
+`/oauth/callback` and `/jira/callback` receive a short-lived authorization code in the query string. Three measures keep it from being stored or reused:
+
+- `redactQueryString: true` in `cloudflare.config.ts` removes query strings from the request URLs Cloudflare stores in Workers Logs. Keep it on in your own deployment.
+- The Worker serves both pages with `Referrer-Policy: no-referrer`, and the app clears the query before it renders or requests anything. It then switches the page to `strict-origin`, so Turnstile and CSP reports still see the site's origin but never a path or query.
+- GitHub sign-in uses PKCE (`S256`): the code can only be exchanged together with a verifier kept in the tab that started the sign-in. Atlassian does not document PKCE for Jira OAuth (3LO) apps, so the Jira flow relies on the other two measures and its `state` check.
+
 ### CORS
 
 - `Access-Control-Allow-Origin`: exact match against `ALLOWED_ORIGIN` (no wildcards)
@@ -358,7 +366,7 @@ not (http.request.uri.path eq "/" or http.request.uri.path eq "/index.html" or h
 not (
   (
     http.request.method in {"GET" "HEAD"} and (
-      http.request.uri.path in {"/" "/app" "/landing" "/landing.html" "/login" "/oauth/callback" "/onboarding" "/dashboard" "/settings" "/privacy" "/index.html" "/version.json" "/robots.txt" "/sitemap.xml" "/manifest.webmanifest" "/favicon.ico"} or
+      http.request.uri.path in {"/" "/app" "/landing" "/landing.html" "/login" "/oauth/callback" "/jira/callback" "/onboarding" "/dashboard" "/settings" "/privacy" "/index.html" "/version.json" "/robots.txt" "/sitemap.xml" "/manifest.webmanifest" "/favicon.ico"} or
       starts_with(http.request.uri.path, "/_app/") or
       starts_with(http.request.uri.path, "/assets/")
     )

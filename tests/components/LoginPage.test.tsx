@@ -162,7 +162,32 @@ describe("LoginPage — OAuth view (default)", () => {
     const user = userEvent.setup();
     render(() => <LoginPage />);
     await user.click(screen.getByText("Sign in with GitHub"));
-    expect(window.location.href).toContain("https://github.com/login/oauth/authorize");
+    await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
+  });
+
+  it("shows an error when sign-in cannot start", async () => {
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(new Error("unavailable"));
+    const user = userEvent.setup();
+    render(() => <LoginPage />);
+    await user.click(screen.getByText("Sign in with GitHub"));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Could not start sign-in/);
+
+    await user.click(screen.getByText("Sign in with GitHub"));
+    await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the stored state and verifier matched to the last of two quick clicks", async () => {
+    const user = userEvent.setup();
+    render(() => <LoginPage />);
+    await user.dblClick(screen.getByText("Sign in with GitHub"));
+    await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
+
+    const url = new URL(window.location.href);
+    const verifier = sessionStorage.getItem("github-tracker:oauth-code-verifier")!;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    expect(url.searchParams.get("state")).toBe(sessionStorage.getItem("github-tracker:oauth-state"));
+    expect(url.searchParams.get("code_challenge")).toBe(new Uint8Array(digest).toBase64({ alphabet: "base64url", omitPadding: true }));
   });
 });
 

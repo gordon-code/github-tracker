@@ -54,6 +54,7 @@ vi.mock("../../../src/app/stores/auth", () => ({
   setJiraAuth: (...args: unknown[]) => mockSetJiraAuth(...args),
   jiraAuth: () => mockJiraAuth(),
   isJiraAuthenticated: () => mockIsJiraAuthenticated(),
+  adoptStoredJiraAuth: vi.fn(),
   token: () => "fake-token",
   user: () => ({ login: "testuser", name: "Test User", avatar_url: "" }),
   onAuthCleared: vi.fn(),
@@ -160,7 +161,6 @@ const mockBuildJiraAuthorizeUrl = vi.fn(() => "https://auth.atlassian.com/author
 vi.mock("../../../src/app/lib/oauth", () => ({
   buildJiraAuthorizeUrl: () => mockBuildJiraAuthorizeUrl(),
   buildOrgAccessUrl: vi.fn(() => "https://github.com/settings/connections/applications/test"),
-  buildAuthorizeUrl: vi.fn(() => "https://github.com/login/oauth/authorize?mock"),
   generateOAuthState: vi.fn(() => "mock-state"),
   JIRA_OAUTH_STATE_KEY: "github-tracker:jira-oauth-state",
   OAUTH_STATE_KEY: "github-tracker:oauth-state",

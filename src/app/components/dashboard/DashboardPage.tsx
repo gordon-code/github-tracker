@@ -952,6 +952,7 @@ export default function DashboardPage() {
     _inFlightJiraScope = scope;
     lastJiraFetchStartedAt = Date.now();
     setJiraLoading(true);
+    const authAtStart = untrack(jiraAuth);
     try {
       const result = await client.searchJql(
         jiraJqlForScope(scope),
@@ -962,6 +963,12 @@ export default function DashboardPage() {
         if (missing.length > 0) console.info("[jira] issues missing issuetype:", missing.map((i) => `${i.key}: ${JSON.stringify(i.fields.issuetype)}`));
       }
       if (!isJiraAuthenticated()) return;
+      // Another site or account was connected meanwhile: these are not its issues.
+      const authNow = jiraAuth();
+      if (authNow?.cloudId !== authAtStart?.cloudId || authNow?.email !== authAtStart?.email) {
+        _jiraPendingRerun = true;
+        return;
+      }
       const currentScope = viewState.tabFilters.jiraAssigned?.scope ?? "assigned";
       if (currentScope !== scope) {
         _jiraPendingRerun = true;
@@ -1035,7 +1042,11 @@ export default function DashboardPage() {
           pushNotification("jira", "Jira fetch failed — will retry on next refresh", "warning");
         }
       } else {
-        if (err instanceof Error && err.message === "Jira auth cleared during token refresh") return;
+        if (err instanceof Error && err.message === "Jira auth cleared during token refresh") {
+          // Fetch for the connection that replaced it, if there is one (see finally)
+          if (jiraAuth()?.accessToken !== authAtStart?.accessToken) _jiraPendingRerun = true;
+          return;
+        }
         pushNotification("jira", "Jira: unexpected error — will retry on next refresh", "warning");
       }
     } finally {

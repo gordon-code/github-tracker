@@ -109,6 +109,22 @@ describe("JiraCallback", () => {
     screen.getByText(/Connecting Jira/i);
   });
 
+  it("clears the query before loading Turnstile or exchanging the code", async () => {
+    setupValidState();
+    setWindowSearch({ code: "jira-code", state: "valid-jira-state" });
+    const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation(() => {});
+    let clearedBeforeTurnstile = false;
+    vi.mocked(proxyLib.acquireTurnstileToken).mockImplementation(() => {
+      clearedBeforeTurnstile = replaceState.mock.calls.some((call) => call[2] === "/jira/callback");
+      return new Promise(() => {});
+    });
+
+    renderCallback();
+
+    await waitFor(() => expect(proxyLib.acquireTurnstileToken).toHaveBeenCalledOnce());
+    expect(clearedBeforeTurnstile).toBe(true);
+  });
+
   // ── State / CSRF errors ───────────────────────────────────────────────────
 
   it("shows error when state param is missing from URL", async () => {
