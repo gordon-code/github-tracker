@@ -1717,24 +1717,89 @@ describe("ensureJiraTokenValid", () => {
     it.each([
       ["success", refreshed],
       ["401", { ok: false, status: 401 }],
-    ])("a late %s keeps an account another tab stored before its storage event arrives", async (_label, resp) => {
+      ["400", { ok: false, status: 400 }],
+    ])("a late %s switches to an account another tab stored before its storage event arrives", async (_label, resp) => {
       const { result, respond } = startRefresh();
-      const stored = JSON.stringify({ ...newAccount, expiresAt: Date.now() + 3600_000 });
-      localStorageMock.setItem(mod.JIRA_AUTH_STORAGE_KEY, stored);
+      const connected = { ...newAccount, expiresAt: Date.now() + 3600_000 };
+      localStorageMock.setItem(mod.JIRA_AUTH_STORAGE_KEY, JSON.stringify(connected));
       respond(resp);
 
-      await result;
-      expect(localStorageMock.getItem(mod.JIRA_AUTH_STORAGE_KEY)).toBe(stored);
+      expect(await result).toBe(true);
+      expect(mod.jiraAuth()).toEqual(connected);
+      expect(localStorageMock.getItem(mod.JIRA_AUTH_STORAGE_KEY)).toBe(JSON.stringify(connected));
     });
 
-    it("a late success does not restore a connection the user removed", async () => {
+    it.each([
+      ["success", refreshed],
+      ["401", { ok: false, status: 401 }],
+    ])("a late %s changes nothing after the user removed the connection", async (_label, resp) => {
+      mockPushNotification.mockClear();
       const { result, respond } = startRefresh();
       mod.clearJiraAuth();
-      respond(refreshed);
+      respond(resp);
 
       expect(await result).toBe(false);
       expect(mod.jiraAuth()).toBeNull();
       expect(localStorageMock.getItem(mod.JIRA_AUTH_STORAGE_KEY)).toBeNull();
+      expect(mockPushNotification).not.toHaveBeenCalled();
+    });
+
+    it("a late success leaves an API-token connection untouched", async () => {
+      const { result, respond } = startRefresh();
+      const connected = { ...newAccount, sealedRefreshToken: "", email: "b@example.com", expiresAt: Number.MAX_SAFE_INTEGER };
+      mod.setJiraAuth(connected);
+      respond(refreshed);
+
+      expect(await result).toBe(true);
+      expect(mod.jiraAuth()).toEqual(connected);
+    });
+
+    it("uses a token another tab refreshed before this tab started, without a request", async () => {
+      setExpiredOAuthJiraAuth();
+      const rotated = { ...mod.jiraAuth()!, accessToken: "rotated", sealedRefreshToken: "rotated-sealed", expiresAt: Date.now() + 3600_000 };
+      localStorageMock.setItem(mod.JIRA_AUTH_STORAGE_KEY, JSON.stringify(rotated));
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+
+      expect(await mod.ensureJiraTokenValid()).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mod.jiraAuth()).toEqual(rotated);
+    });
+
+    it("treats a connection another tab removed as disconnected", async () => {
+      setExpiredOAuthJiraAuth();
+      localStorageMock.removeItem(mod.JIRA_AUTH_STORAGE_KEY);
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+
+      expect(await mod.ensureJiraTokenValid()).toBe(false);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mod.jiraAuth()).toBeNull();
+    });
+
+    it.each([
+      ["an older connection", true],
+      ["nothing", false],
+    ])("refreshes the in-memory connection when a failed write left %s in storage", async (_label, hasOlder) => {
+      if (hasOlder) mod.setJiraAuth({ ...newAccount, expiresAt: 0 });
+      const setItem = vi.spyOn(localStorageMock, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+      setExpiredOAuthJiraAuth();
+      setItem.mockRestore();
+      const fetchMock = vi.fn().mockResolvedValue(refreshed);
+      vi.stubGlobal("fetch", fetchMock);
+
+      expect(await mod.ensureJiraTokenValid()).toBe(true);
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ sealed_refresh_token: "sealed-refresh" });
+      expect(mod.jiraAuth()?.accessToken).toBe("account-a-late");
+    });
+
+    it("keeps the connection and refreshes it when storage cannot be read", async () => {
+      setExpiredOAuthJiraAuth();
+      vi.spyOn(localStorageMock, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(refreshed));
+
+      expect(await mod.ensureJiraTokenValid()).toBe(true);
+      expect(mod.jiraAuth()?.accessToken).toBe("account-a-late");
     });
   });
 

@@ -130,6 +130,43 @@ const [_jiraAuth, _setJiraAuth] = createSignal<JiraAuthState | null>(
   })()
 );
 
+// The stored Jira connection as this tab last read or wrote it. Storage differs from it only after
+// another tab wrote; a failed write here leaves it alone, so an older stored value is not mistaken
+// for a newer one.
+let _knownJiraBlob = safeGetStorage(JIRA_AUTH_STORAGE_KEY);
+
+function applyJiraBlob(raw: string | null): void {
+  _knownJiraBlob = raw;
+  let parsed: JiraAuthState | null = null;
+  try {
+    const result = JiraAuthStateSchema.safeParse(raw ? JSON.parse(raw) : null);
+    if (result.success) parsed = result.data;
+  } catch {
+    // Malformed JSON — treat as disconnected
+  }
+  _setJiraAuth(parsed);
+}
+
+/** Picks up a connection another tab stored whose storage event has not reached this tab yet. */
+function adoptStoredJiraAuth(): void {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(JIRA_AUTH_STORAGE_KEY);
+  } catch {
+    return;
+  }
+  if (raw !== _knownJiraBlob) applyJiraBlob(raw);
+}
+
+function removeStoredJiraAuth(): void {
+  try {
+    localStorage.removeItem(JIRA_AUTH_STORAGE_KEY);
+    _knownJiraBlob = null;
+  } catch {
+    // Storage unavailable
+  }
+}
+
 export const jiraAuth = _jiraAuth;
 
 export function isJiraAuthenticated(): boolean {
@@ -137,8 +174,10 @@ export function isJiraAuthenticated(): boolean {
 }
 
 export function setJiraAuth(state: JiraAuthState): void {
+  const blob = JSON.stringify(state);
   try {
-    localStorage.setItem(JIRA_AUTH_STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(JIRA_AUTH_STORAGE_KEY, blob);
+    _knownJiraBlob = blob;
   } catch {
     pushNotification("localStorage:jira-auth", "Jira auth write failed — storage may be full. Auth exists in memory only this session.", "warning");
   }
@@ -147,7 +186,7 @@ export function setJiraAuth(state: JiraAuthState): void {
 
 export function clearJiraAuth(): void {
   const prev = _jiraAuth();
-  localStorage.removeItem(JIRA_AUTH_STORAGE_KEY);
+  removeStoredJiraAuth();
   _setJiraAuth(null);
   if (
     config.jira?.enabled &&
@@ -168,14 +207,14 @@ export function clearJiraAuth(): void {
 }
 
 export function clearJiraConfigFull(): void {
-  localStorage.removeItem(JIRA_AUTH_STORAGE_KEY);
+  removeStoredJiraAuth();
   _setJiraAuth(null);
   updateConfig({ jira: JiraConfigSchema.parse({}) });
   clearJiraKeyCache();
 }
 
 function wipeJiraAuthForIdentityReset(): void {
-  safeRemoveStorage(JIRA_AUTH_STORAGE_KEY);
+  removeStoredJiraAuth();
   _setJiraAuth(null);
   clearJiraKeyCache();
 }
@@ -199,6 +238,7 @@ function classifyIncomingIdentity(incomingLogin: string): "same" | "mismatch" | 
 let _refreshingJira: Promise<boolean> | null = null;
 
 export async function ensureJiraTokenValid(): Promise<boolean> {
+  adoptStoredJiraAuth();
   const auth = _jiraAuth();
   if (!auth) return false;
 
@@ -213,60 +253,52 @@ export async function ensureJiraTokenValid(): Promise<boolean> {
   // Single-flight guard: concurrent calls share one refresh promise
   if (_refreshingJira !== null) return _refreshingJira;
 
-  const storedAtStart = safeGetStorage(JIRA_AUTH_STORAGE_KEY);
-  // The connection can be replaced or removed while the request is in flight, here or in another
-  // tab whose storage event has not arrived yet. The response then belongs to the old connection.
-  const isSuperseded = (): boolean =>
-    _jiraAuth()?.sealedRefreshToken !== auth.sealedRefreshToken ||
-    safeGetStorage(JIRA_AUTH_STORAGE_KEY) !== storedAtStart;
-  const hasUsableToken = (): boolean => (_jiraAuth()?.expiresAt ?? 0) > Date.now();
-
-  _refreshingJira = (async (): Promise<boolean> => {
-    try {
-      let resp: Response;
-      try {
-        resp = await fetch("/api/oauth/jira/refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-          body: JSON.stringify({ sealed_refresh_token: auth.sealedRefreshToken }),
-        });
-      } catch {
-        // Network error — preserve tokens, transient failure
-        return false;
-      }
-
-      if (resp.status === 401) {
-        if (isSuperseded()) return hasUsableToken();
-        // Refresh token expired or revoked
-        clearJiraAuth();
-        pushNotification("jira:refresh", "Jira session expired — please reconnect in Settings.", "warning", false, JIRA_SETTINGS_ACTION);
-        return false;
-      }
-
-      if (!resp.ok) return false;
-
-      const data = (await resp.json()) as { access_token: string; sealed_refresh_token: string; expires_in: number };
-      if (!data.access_token || !data.sealed_refresh_token) return false;
-
-      if (isSuperseded()) return hasUsableToken();
-      const current = _jiraAuth() ?? auth;
-
-      const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0
-        ? data.expires_in
-        : 3600;
-      setJiraAuth({
-        ...current,
-        accessToken: data.access_token,
-        sealedRefreshToken: data.sealed_refresh_token,
-        expiresAt: Date.now() + expiresIn * 1000,
-      });
-      return true;
-    } finally {
-      _refreshingJira = null;
-    }
-  })();
-
+  _refreshingJira = refreshJiraToken(auth).finally(() => {
+    _refreshingJira = null;
+  });
   return _refreshingJira;
+}
+
+async function refreshJiraToken(auth: JiraAuthState): Promise<boolean> {
+  let resp: Response | null = null;
+  try {
+    resp = await fetch("/api/oauth/jira/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify({ sealed_refresh_token: auth.sealedRefreshToken }),
+    });
+  } catch {
+    // Network error — preserve tokens, transient failure
+  }
+  const data = resp?.ok
+    ? ((await resp.json()) as { access_token: string; sealed_refresh_token: string; expires_in: number })
+    : null;
+
+  // The connection can be replaced, refreshed or removed while the request is in flight, here or in
+  // another tab. The response then belongs to the old connection, whatever it says.
+  adoptStoredJiraAuth();
+  const current = _jiraAuth();
+  if (!current) return false;
+  if (current.sealedRefreshToken !== auth.sealedRefreshToken) return current.expiresAt > Date.now();
+
+  if (resp?.status === 401) {
+    // Refresh token expired or revoked
+    clearJiraAuth();
+    pushNotification("jira:refresh", "Jira session expired — please reconnect in Settings.", "warning", false, JIRA_SETTINGS_ACTION);
+    return false;
+  }
+  if (!data?.access_token || !data.sealed_refresh_token) return false;
+
+  const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0
+    ? data.expires_in
+    : 3600;
+  setJiraAuth({
+    ...current,
+    accessToken: data.access_token,
+    sealedRefreshToken: data.sealed_refresh_token,
+    expiresAt: Date.now() + expiresIn * 1000,
+  });
+  return true;
 }
 
 // ── Token verification & outage suspension state ─────────────────────────────
@@ -967,19 +999,7 @@ function handleAuthStorage(e: StorageEvent): void {
       }
     })();
   }
-  if (e.key === JIRA_AUTH_STORAGE_KEY) {
-    try {
-      const raw = e.newValue;
-      if (!raw) {
-        _setJiraAuth(null);
-        return;
-      }
-      const parsed = JiraAuthStateSchema.safeParse(JSON.parse(raw) as unknown);
-      _setJiraAuth(parsed.success ? parsed.data : null);
-    } catch {
-      _setJiraAuth(null);
-    }
-  }
+  if (e.key === JIRA_AUTH_STORAGE_KEY) applyJiraBlob(e.newValue);
 }
 
 if (typeof window !== "undefined") {

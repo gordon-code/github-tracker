@@ -160,7 +160,6 @@ const mockBuildJiraAuthorizeUrl = vi.fn(() => "https://auth.atlassian.com/author
 vi.mock("../../../src/app/lib/oauth", () => ({
   buildJiraAuthorizeUrl: () => mockBuildJiraAuthorizeUrl(),
   buildOrgAccessUrl: vi.fn(() => "https://github.com/settings/connections/applications/test"),
-  buildAuthorizeUrl: vi.fn(() => "https://github.com/login/oauth/authorize?mock"),
   generateOAuthState: vi.fn(() => "mock-state"),
   JIRA_OAUTH_STATE_KEY: "github-tracker:jira-oauth-state",
   OAUTH_STATE_KEY: "github-tracker:oauth-state",

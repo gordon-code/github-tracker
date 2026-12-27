@@ -254,12 +254,15 @@ describe("Worker OAuth endpoint", () => {
     expect(body["code"]).toBe(VALID_CODE);
   });
 
-  it("POST /api/oauth/token forwards the PKCE code_verifier to GitHub", async () => {
+  it.each([
+    ["43 characters", "v".repeat(43)],
+    ["128 characters", "v".repeat(128)],
+    ["every allowed symbol", "Aa0-._~".repeat(7)],
+  ])("POST /api/oauth/token forwards the PKCE code_verifier to GitHub (%s)", async (_label, verifier) => {
     const mockFetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ access_token: "ghu_tok", token_type: "bearer" }), { status: 200 })
     );
     globalThis.fetch = mockFetch;
-    const verifier = "v".repeat(43);
 
     const req = makeRequest("POST", "/api/oauth/token", { body: { code: VALID_CODE, code_verifier: verifier } });
     const res = await worker.fetch(req, makeEnv());
@@ -283,6 +286,7 @@ describe("Worker OAuth endpoint", () => {
   });
 
   it.each([
+    ["empty", ""],
     ["too short", "v".repeat(42)],
     ["too long", "v".repeat(129)],
     ["invalid characters", `${"v".repeat(43)}\n`],

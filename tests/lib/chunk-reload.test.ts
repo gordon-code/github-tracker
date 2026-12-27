@@ -408,6 +408,14 @@ describe("chunk-reload", () => {
     expect(renderIdx).toBeGreaterThan(installIdx);
   });
 
+  it("index.tsx clears an OAuth callback query before error capture, rendering and Sentry", () => {
+    const source = readFileSync(resolve(process.cwd(), "src/app/index.tsx"), "utf8");
+    const order = ["captureOAuthCallbackParams();", "installEarlyErrorCapture();", "render(", "startSentryLoad();"]
+      .map((call) => source.indexOf(call));
+    expect(order[0]).toBeGreaterThan(-1);
+    expect(order).toEqual(order.toSorted((x, y) => x - y));
+  });
+
   it("routes every lazy-loaded component in src/app through lazyWithReload", () => {
     const appDir = resolve(process.cwd(), "src/app");
     const offenders = readdirSync(appDir, { encoding: "utf8", recursive: true })

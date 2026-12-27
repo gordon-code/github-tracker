@@ -150,6 +150,12 @@ describe("Referrer-Policy on SPA documents", () => {
     },
   );
 
+  it("sends no-referrer on HEAD requests for a callback page", async () => {
+    const req = new Request("https://gh.gordoncode.dev/oauth/callback", { method: "HEAD" });
+    const resp = await worker.fetch(req, makeEnv({ ASSETS: assets }));
+    expect(resp.headers.get("Referrer-Policy")).toBe("no-referrer");
+  });
+
   it("leaves the policy of other SPA routes unchanged", async () => {
     const resp = await worker.fetch(new Request("https://gh.gordoncode.dev/dashboard"), makeEnv({ ASSETS: assets }));
     expect(resp.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");

@@ -24,6 +24,7 @@ export function createJiraClient(
     const currentAuth = jiraAuth();
     // The connection may have been removed or replaced meanwhile. This client targets the site it was
     // built for, and another connection's token sent there would fail and disconnect that connection.
+    // Only OAuth connections have a sealed refresh token, so the last check catches a change of mode.
     if (
       !currentAuth ||
       currentAuth.cloudId !== auth.cloudId ||

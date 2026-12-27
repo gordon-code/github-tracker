@@ -1,3 +1,5 @@
+import { OAUTH_CALLBACK_PATH_RE } from "../../shared/oauth-callback";
+
 export const OAUTH_STATE_KEY = "github-tracker:oauth-state";
 export const OAUTH_RETURN_TO_KEY = "github-tracker:oauth-return-to";
 export const OAUTH_VERIFIER_KEY = "github-tracker:oauth-code-verifier";
@@ -14,7 +16,6 @@ export function generateOAuthState(): string {
   return toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 }
 
-const CALLBACK_PATH_RE = /^\/(?:oauth|jira)\/callback\/?$/;
 let capturedCallbackParams: URLSearchParams | null = null;
 
 /**
@@ -23,7 +24,7 @@ let capturedCallbackParams: URLSearchParams | null = null;
  */
 export function captureOAuthCallbackParams(): void {
   const { pathname, search } = window.location;
-  if (!CALLBACK_PATH_RE.test(pathname)) return;
+  if (!OAUTH_CALLBACK_PATH_RE.test(pathname)) return;
   capturedCallbackParams = new URLSearchParams(search);
   window.history.replaceState(window.history.state, "", pathname);
   // The document arrives with `no-referrer`. With the query gone, send the bare origin again:

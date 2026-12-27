@@ -164,6 +164,14 @@ describe("LoginPage — OAuth view (default)", () => {
     await user.click(screen.getByText("Sign in with GitHub"));
     await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
   });
+
+  it("shows an error when sign-in cannot start", async () => {
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(new Error("unavailable"));
+    const user = userEvent.setup();
+    render(() => <LoginPage />);
+    await user.click(screen.getByText("Sign in with GitHub"));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Could not start sign-in/);
+  });
 });
 
 describe("LoginPage — PAT form navigation", () => {

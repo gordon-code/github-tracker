@@ -13,6 +13,7 @@ import { type SessionEnv, ensureSession } from "./session";
 import { type TurnstileEnv, verifyTurnstile, extractTurnstileToken } from "./turnstile";
 import { validateProxyRequest, validateOrigin } from "./validation";
 import { getWorkerSentryOptions } from "./sentry";
+import { OAUTH_CALLBACK_PATH_RE } from "../shared/oauth-callback";
 
 // Local interface — project does not install @cloudflare/workers-types.
 // Matches the real Cloudflare ExecutionContext (waitUntil + passThroughOnException).
@@ -1564,9 +1565,6 @@ function buildProxyResponse(response: Response, setCookie: string | undefined): 
   headers.set("Set-Cookie", setCookie);
   return new Response(response.body, { status: response.status, headers });
 }
-
-// SPA routes that receive an OAuth code in their query string.
-const OAUTH_CALLBACK_PATH_RE = /^\/(?:oauth|jira)\/callback\/?$/;
 
 export default Sentry.withSentry(
   (env: Env) => getWorkerSentryOptions(env),
