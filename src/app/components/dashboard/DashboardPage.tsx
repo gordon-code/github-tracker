@@ -1766,6 +1766,8 @@ export default function DashboardPage() {
 
   let jiraLookupRun = 0;
   let jiraLookupIncomplete = false;
+  // jiraKeyMap outlives this component, so a lookup still running after it unmounts must not write to it
+  onCleanup(() => { jiraLookupRun++; });
 
   // Guards: jira enabled+detection, authenticated, and client ready.
   function lookupJiraKeys(): void {

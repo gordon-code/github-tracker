@@ -4344,7 +4344,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       issueKeyDetection: true,
     });
 
-    render(() => <freshDash.default />);
+    const { unmount } = render(() => <freshDash.default />);
 
     // Wait for initial GitHub poll to populate dashboardData.issues and lastRefreshedAt
     await waitFor(() => {
@@ -4382,6 +4382,22 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
     expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(2);
     setRefreshedAt(new Date(3));
     expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(2);
+
+    // A lookup that outlives the page leaves the next page's badges alone
+    let finishLate!: (map: Map<string, null>) => void;
+    mockDetectAndLookupJiraKeys.mockImplementationOnce(() => new Promise((resolve) => { finishLate = resolve; }));
+    (mockDetectAndLookupJiraKeys.mock.calls[1][2] as () => void)();
+    setRefreshedAt(new Date(4));
+    expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(3);
+    unmount();
+    mockDetectAndLookupJiraKeys.mockResolvedValue(new Map([["PROJ-42", null]]));
+    (await import("../../src/app/stores/view")).setAllExpanded("issues", true);
+    render(() => <freshDash.default />);
+    const badge = await screen.findByText("PROJ-42");
+    finishLate(new Map());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(badge.isConnected).toBe(true);
   });
 });
 

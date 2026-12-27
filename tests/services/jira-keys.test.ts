@@ -214,8 +214,22 @@ describe("lookupKeys", () => {
     expect(notCalled).not.toHaveBeenCalled();
   });
 
+  it("retries keys later when Jira is down", async () => {
+    const down = makeClient({ bulkFetch: vi.fn().mockRejectedValue(new FreshJiraApiError(502, null, "Bad gateway")) });
+    const onIncomplete = vi.fn();
+    const result = await lookupKeys(["PROJ-1"], down, onIncomplete);
+
+    expect(result.get("PROJ-1")).toBeNull();
+    expect(onIncomplete).toHaveBeenCalledOnce();
+    expect(down.getIssue).not.toHaveBeenCalled();
+
+    await lookupKeys(["PROJ-1"], down);
+    expect(down.bulkFetch).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ["rate limited", () => new FreshJiraRateLimitError(60)],
+    ["answered with a server error", () => new FreshJiraApiError(502, null, "Bad gateway")],
     ["cut off by a network error", () => new TypeError("Failed to fetch")],
   ])("stops the per-key fallback after the first group that is %s", async (_label, makeError) => {
     const keys = Array.from({ length: 150 }, (_, i) => `PROJ-${i + 1}`);

@@ -37,7 +37,12 @@ interface BatchResult {
   entries: KeyEntry[];
 }
 
-/** Looks keys up one by one in small groups, stopping once a group hits a rate limit or network error. */
+/** True when Jira refused the lookup itself, as opposed to a rate limit, outage or network error. */
+function isFinalError(err: unknown): boolean {
+  return err instanceof JiraApiError && err.status !== 401 && err.status < 500;
+}
+
+/** Looks keys up one by one in small groups, stopping once a group has a key without a final answer. */
 async function fetchIndividually(batch: string[], client: IJiraClient): Promise<BatchResult> {
   const entries: KeyEntry[] = [];
   for (let i = 0; i < batch.length; i += FALLBACK_GROUP_SIZE) {
@@ -47,7 +52,7 @@ async function fetchIndividually(batch: string[], client: IJiraClient): Promise<
     let unanswered = false;
     settled.forEach((r, j) => {
       if (r.status === "fulfilled") entries.push([group[j], r.value]);
-      else if (r.reason instanceof JiraApiError) entries.push([group[j], null]);
+      else if (isFinalError(r.reason)) entries.push([group[j], null]);
       else unanswered = true;
     });
     if (unanswered) return { outcome: "retry-later", entries };
@@ -72,6 +77,7 @@ async function fetchBatch(batch: string[], client: IJiraClient): Promise<BatchRe
         pushNotification("jira", "Jira session expired — please reconnect in Settings", "warning", false, JIRA_SETTINGS_ACTION);
         return { outcome: "auth-lost", entries: [] };
       }
+      if (!isFinalError(err)) return { outcome: "retry-later", entries: [] };
       return { outcome: "done", entries: batch.map((key): KeyEntry => [key, null]) };
     }
     if (err instanceof Error && err.message === "Jira auth cleared during token refresh") {
@@ -84,7 +90,7 @@ async function fetchBatch(batch: string[], client: IJiraClient): Promise<BatchRe
 
 /**
  * Resolves keys to issues, or null when an issue is not found or inaccessible. Keys that could not be
- * looked up yet (rate limit or network error) are also null in the result but stay uncached, and
+ * looked up yet (rate limit, outage or network error) are also null in the result but stay uncached, and
  * `onIncomplete` is called so the caller can look them up again later.
  */
 export async function lookupKeys(
