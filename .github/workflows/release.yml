@@ -63,6 +63,20 @@ jobs:
       - run: pnpm --filter github-tracker-mcp run build
       - run: pnpm --filter github-tracker-mcp test
       - run: cd mcp && pnpm pack
+      # Unpacked under mcp/ so the server finds its dependencies in mcp/node_modules.
+      - name: Check that the packed server starts
+        working-directory: mcp
+        run: |
+          mkdir packed
+          tar -xzf github-tracker-mcp-*.tgz -C packed
+          bin="$(jq -r '.bin["github-tracker-mcp"]' packed/package/package.json)"
+          request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          # The server keeps running after it replies, so `timeout` stops it.
+          reply="$(timeout 10 node "packed/package/$bin" <<< "$request" || true)"
+          if ! jq -e '.result.serverInfo.name == "github-tracker"' <<< "$reply"; then
+            printf 'The packed server did not answer an initialize request\n' >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: github-tracker-mcp
@@ -109,8 +123,15 @@ jobs:
             printf 'Unexpected package contents: %q\n' "$unexpected" >&2
             exit 1
           fi
-          if ! jq -e '"\(.name)@\(.version)" == env.MCP_TAG and (has("publishConfig") | not)' package/package.json; then
-            printf 'package.json must describe %s and must not set publishConfig\n' "$MCP_TAG" >&2
+          if [[ ! -f package/dist/index.js || ! -s package/dist/index.js ]]; then
+            printf 'dist/index.js is missing, empty or not a file\n' >&2
+            exit 1
+          fi
+          # -s reads every JSON value in the file, so more than one is an error.
+          if ! jq -es 'length == 1 and (.[0] | "\(.name)@\(.version)" == env.MCP_TAG
+            and .bin == {"github-tracker-mcp": "./dist/index.js"}
+            and (has("publishConfig") | not))' package/package.json; then
+            printf 'package.json must be one JSON object that describes %s, runs ./dist/index.js, and has no publishConfig\n' "$MCP_TAG" >&2
             exit 1
           fi
       - name: Publish to npm
