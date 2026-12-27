@@ -9,6 +9,7 @@ import {
   CREDENTIAL_BUNDLE_EXPIRY_MS,
   SEAL_SALT,
 } from "./crypto";
+import { JIRA_BULK_FETCH_MAX_KEYS } from "../shared/jira-types";
 import { type SessionEnv, ensureSession } from "./session";
 import { type TurnstileEnv, verifyTurnstile, extractTurnstileToken } from "./turnstile";
 import { validateProxyRequest, validateOrigin } from "./validation";
@@ -42,7 +43,8 @@ export interface Env extends CryptoEnv, SessionEnv, TurnstileEnv {
   ALLOWED_ORIGIN: string;
   SENTRY_DSN?: string; // e.g. "https://key@o123456.ingest.sentry.io/7890123"
   SENTRY_SECURITY_TOKEN?: string; // Optional: Sentry security token for Allowed Domains validation
-  PROXY_RATE_LIMITER: RateLimiter; // Workers Rate Limiting Binding
+  PROXY_RATE_LIMITER: RateLimiter; // Workers Rate Limiting Binding (per session or token exchange)
+  PROXY_IP_RATE_LIMITER: RateLimiter; // Workers Rate Limiting Binding (per client IP on proxy routes)
   // Single-use nonce store for /api/proxy/unseal. Optional at the type level so
   // existing hand-built test Env fixtures (which never exercise unseal) remain
   // valid; a genuinely missing binding is caught at runtime and surfaced as 503.
@@ -152,7 +154,9 @@ const jiraRefreshRateLimiter = createIpRateLimiter(30, 60_000); // jira token re
 const jiraTenantInfoLimiter = createIpRateLimiter(10, 60_000); // jira tenant info lookup: 10/min
 const sentryRateLimiter = createIpRateLimiter(15, 60_000);    // sentry tunnel: 15/min
 const cspRateLimiter = createIpRateLimiter(15, 60_000);       // csp report: 15/min
-const proxyPreGateLimiter = createIpRateLimiter(60, 60_000);  // proxy pre-gate: complements CF binding
+// proxy pre-gate: same limit as PROXY_IP_RATE_LIMITER, but per isolate and without a binding call. Rejects
+// bursts first and still applies when a binding errors.
+const proxyPreGateLimiter = createIpRateLimiter(60, 60_000);
 const unsealRateLimiter = createIpRateLimiter(5, 60_000);    // credential unseal: 5/min (pre-auth oracle — tighter than proxy pre-gate)
 
 // CF-Connecting-IP is set by Cloudflare's proxy layer in production and by
@@ -162,14 +166,74 @@ function getClientIp(request: Request): string | null {
   return request.headers.get("CF-Connecting-IP");
 }
 
-// Content-Length pre-check helper — optimization only, not a security boundary.
-// Absent, non-integer, or negative Content-Length passes through (post-read check is authoritative).
+/** Rate-limit key for a client: IPv6 clients usually hold a whole /64, so its addresses share one key. */
+function ipRateLimitKey(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  // An IPv4-mapped address identifies one IPv4 client, not a /64.
+  const mapped = /^::ffff:([\d.]+)$/i.exec(ip);
+  if (mapped) return mapped[1];
+  const [head = "", tail] = ip.toLowerCase().split("::");
+  const headGroups = head.split(":").filter(Boolean);
+  const tailGroups = (tail ?? "").split(":").filter(Boolean);
+  const zeros = Array<string>(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill("0");
+  return [...headGroups, ...zeros, ...tailGroups]
+    .slice(0, 4)
+    .map((group) => group.replace(/^0+(?=.)/, ""))
+    .join(":");
+}
+
+// Content-Length pre-check for readBodyText — optimization only, not a security boundary.
+// Absent, non-integer, or negative Content-Length passes through to the byte count.
 function checkContentLength(request: Request, maxBytes: number): boolean {
   const cl = request.headers.get("Content-Length");
   if (cl === null) return true;
   const parsed = Number(cl);
   if (!Number.isInteger(parsed) || parsed < 0) return true;
   return parsed <= maxBytes;
+}
+
+// Largest JSON body the token, seal and tenant-info endpoints accept. Their longest field, a sealed
+// refresh token, is capped at 8192 characters.
+const JSON_BODY_MAX_BYTES = 16 * 1024;
+
+type BodyResult<T> = { ok: true; value: T } | { ok: false; code: "invalid_request" | "payload_too_large"; status: number };
+
+/** Reads the request body as text, cancelling the stream as soon as it exceeds `maxBytes`. */
+async function readBodyText(request: Request, maxBytes: number): Promise<BodyResult<string>> {
+  const tooLarge = { ok: false, code: "payload_too_large", status: 413 } as const;
+  if (!checkContentLength(request, maxBytes)) return tooLarge;
+  if (!request.body) return { ok: true, value: "" };
+  try {
+    // An explicit reader: when a client disconnects mid-body, `for await` on the stream leaves an
+    // unhandled rejection behind in workerd even though the error is caught here.
+    const reader = (request.body as ReadableStream<Uint8Array>).getReader();
+    const decoder = new TextDecoder();
+    let bytesRead = 0;
+    let text = "";
+    for (;;) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const { done, value } = await reader.read();
+      if (done) return { ok: true, value: text + decoder.decode() };
+      bytesRead += value.byteLength;
+      if (bytesRead > maxBytes) {
+        reader.cancel().catch(() => {});
+        return tooLarge;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    return { ok: false, code: "invalid_request", status: 400 };
+  }
+}
+
+async function readJsonBody(request: Request): Promise<BodyResult<unknown>> {
+  const body = await readBodyText(request, JSON_BODY_MAX_BYTES);
+  if (!body.ok) return body;
+  try {
+    return { ok: true, value: JSON.parse(body.value) as unknown };
+  } catch {
+    return { ok: false, code: "invalid_request", status: 400 };
+  }
 }
 
 // Must check requestOrigin === allowedOrigin before reflecting.
@@ -285,12 +349,9 @@ async function handleProxySeal(request: Request, env: Env, sessionId: string): P
     return errorResponse("turnstile_failed", 403);
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse("invalid_request", 400);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return errorResponse(parsedBody.code, parsedBody.status);
+  const body = parsedBody.value;
 
   if (typeof body !== "object" || body === null) {
     return errorResponse("invalid_request", 400);
@@ -409,12 +470,9 @@ async function handleProxyUnseal(request: Request, env: Env): Promise<Response> 
     return errorResponse("turnstile_failed", 403);
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse("invalid_request", 400);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return errorResponse(parsedBody.code, parsedBody.status);
+  const body = parsedBody.value;
   if (typeof body !== "object" || body === null) {
     return errorResponse("invalid_request", 400);
   }
@@ -541,22 +599,15 @@ async function handleSentryTunnel(
   if (!ip) {
     return new Response(null, { status: 400, headers: SECURITY_HEADERS });
   }
-  if (!sentryRateLimiter.check(ip)) {
-    log("warn", "sentry_tunnel_rate_limited", {}, request);
-    return new Response(null, { status: 429, headers: { "Retry-After": "60", ...SECURITY_HEADERS } });
-  }
-
+  // Origin first: another site must not be able to spend a visitor's report budget.
   const originResult = validateOrigin(request, env.ALLOWED_ORIGIN);
   if (!originResult.ok) {
     log("warn", "sentry_tunnel_origin_rejected", { origin: request.headers.get("Origin") }, request);
     return new Response(null, { status: 403, headers: SECURITY_HEADERS });
   }
-
-  if (!checkContentLength(request, SENTRY_ENVELOPE_MAX_BYTES)) {
-    log("warn", "sentry_tunnel_content_length_exceeded", {
-      content_length: request.headers.get("Content-Length"),
-    }, request);
-    return new Response(null, { status: 413, headers: SECURITY_HEADERS });
+  if (!sentryRateLimiter.check(ip)) {
+    log("warn", "sentry_tunnel_rate_limited", {}, request);
+    return new Response(null, { status: 429, headers: { "Retry-After": "60", ...SECURITY_HEADERS } });
   }
 
   const allowedDsn = getOrCacheDsn(env);
@@ -565,18 +616,13 @@ async function handleSentryTunnel(
     return new Response(null, { status: 404, headers: SECURITY_HEADERS });
   }
 
-  let body: string;
-  try {
-    body = await request.text();
-  } catch {
-    log("warn", "sentry_tunnel_body_read_failed", {}, request);
-    return new Response(null, { status: 400, headers: SECURITY_HEADERS });
+  const bodyResult = await readBodyText(request, SENTRY_ENVELOPE_MAX_BYTES);
+  if (!bodyResult.ok) {
+    const event = bodyResult.code === "payload_too_large" ? "sentry_tunnel_payload_too_large" : "sentry_tunnel_body_read_failed";
+    log("warn", event, {}, request);
+    return new Response(null, { status: bodyResult.status, headers: SECURITY_HEADERS });
   }
-
-  if (body.length > SENTRY_ENVELOPE_MAX_BYTES) {
-    log("warn", "sentry_tunnel_payload_too_large", { body_length: body.length }, request);
-    return new Response(null, { status: 413, headers: SECURITY_HEADERS });
-  }
+  const body = bodyResult.value;
 
   // Sentry envelope format: first line is JSON header with dsn field
   const firstNewline = body.indexOf("\n");
@@ -585,9 +631,11 @@ async function handleSentryTunnel(
     return new Response(null, { status: 400, headers: SECURITY_HEADERS });
   }
 
-  let envelopeHeader: { dsn?: string };
+  let envelopeHeader: { dsn?: unknown };
   try {
-    envelopeHeader = JSON.parse(body.substring(0, firstNewline));
+    const parsedHeader = JSON.parse(body.substring(0, firstNewline)) as unknown;
+    if (typeof parsedHeader !== "object" || parsedHeader === null) throw new Error("not an object");
+    envelopeHeader = parsedHeader;
   } catch {
     log("warn", "sentry_tunnel_header_parse_failed", {}, request);
     return new Response(null, { status: 400, headers: SECURITY_HEADERS });
@@ -697,24 +745,17 @@ async function handleCspReport(request: Request, env: Env): Promise<Response> {
   if (!ip) {
     return new Response(null, { status: 400, headers: SECURITY_HEADERS });
   }
-  if (!cspRateLimiter.check(ip)) {
-    log("warn", "csp_report_rate_limited", {}, request);
-    return new Response(null, { status: 429, headers: { "Retry-After": "60", ...SECURITY_HEADERS } });
-  }
-
   // Same-origin CSP reports (report-uri /api/csp-report) always include Origin.
   // Reject missing Origin — only non-browser clients (curl, scripts) omit it.
+  // Checked before the rate limit so another site cannot spend a visitor's report budget.
   const origin = request.headers.get("Origin");
   if (origin !== env.ALLOWED_ORIGIN) {
     log("warn", "csp_report_origin_rejected", { origin }, request);
     return new Response(null, { status: 403, headers: SECURITY_HEADERS });
   }
-
-  if (!checkContentLength(request, CSP_REPORT_MAX_BYTES)) {
-    log("warn", "csp_report_content_length_exceeded", {
-      content_length: request.headers.get("Content-Length"),
-    }, request);
-    return new Response(null, { status: 413, headers: SECURITY_HEADERS });
+  if (!cspRateLimiter.check(ip)) {
+    log("warn", "csp_report_rate_limited", {}, request);
+    return new Response(null, { status: 429, headers: { "Retry-After": "60", ...SECURITY_HEADERS } });
   }
 
   const allowedDsn = getOrCacheDsn(env);
@@ -722,17 +763,12 @@ async function handleCspReport(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 404, headers: SECURITY_HEADERS });
   }
 
-  let bodyText: string;
-  try {
-    bodyText = await request.text();
-  } catch {
-    return new Response(null, { status: 400, headers: SECURITY_HEADERS });
+  const bodyResult = await readBodyText(request, CSP_REPORT_MAX_BYTES);
+  if (!bodyResult.ok) {
+    if (bodyResult.code === "payload_too_large") log("warn", "csp_report_too_large", {}, request);
+    return new Response(null, { status: bodyResult.status, headers: SECURITY_HEADERS });
   }
-
-  if (bodyText.length > CSP_REPORT_MAX_BYTES) {
-    log("warn", "csp_report_too_large", { body_length: bodyText.length }, request);
-    return new Response(null, { status: 413, headers: SECURITY_HEADERS });
-  }
+  const bodyText = bodyResult.value;
 
   const contentType = request.headers.get("Content-Type") ?? "";
   let scrubbedPayloads: Array<Record<string, unknown>> = [];
@@ -862,15 +898,12 @@ async function handleTokenExchange(
     return errorResponse("invalid_request", 400, cors);
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch (err) {
-    log("warn", "token_exchange_json_parse_failed", {
-      error: err instanceof Error ? err.message : "unknown",
-    }, request);
-    return errorResponse("invalid_request", 400, cors);
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) {
+    log("warn", "token_exchange_body_rejected", { code: parsedBody.code }, request);
+    return errorResponse(parsedBody.code, parsedBody.status, cors);
   }
+  const body = parsedBody.value;
 
   if (
     typeof body !== "object" ||
@@ -1025,12 +1058,9 @@ async function handleJiraTokenExchange(
     return errorResponse("turnstile_failed", 403, cors);
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse("invalid_request", 400, cors);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return errorResponse(parsedBody.code, parsedBody.status, cors);
+  const body = parsedBody.value;
 
   if (typeof body !== "object" || body === null) {
     return errorResponse("invalid_request", 400, cors);
@@ -1134,12 +1164,9 @@ async function handleJiraTokenRefresh(
     });
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse("invalid_request", 400, cors);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return errorResponse(parsedBody.code, parsedBody.status, cors);
+  const body = parsedBody.value;
 
   if (typeof body !== "object" || body === null) {
     return errorResponse("invalid_request", 400, cors);
@@ -1250,12 +1277,9 @@ async function handleJiraTenantInfo(
     });
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse("invalid_request", 400, cors);
-  }
+  const parsedBody = await readJsonBody(request);
+  if (!parsedBody.ok) return errorResponse(parsedBody.code, parsedBody.status, cors);
+  const body = parsedBody.value;
 
   const siteUrl = (body as Record<string, unknown>)?.["siteUrl"];
   if (typeof siteUrl !== "string" || siteUrl.length === 0 || siteUrl.length > 200) {
@@ -1339,30 +1363,15 @@ async function handleJiraProxy(
     return errorResponse("method_not_allowed", 405);
   }
 
-  // Content-Length pre-check (optimization; post-read check is authoritative)
-  if (!checkContentLength(request, JIRA_PROXY_MAX_BYTES)) {
-    log("warn", "jira_proxy_content_length_exceeded", {
-      content_length: request.headers.get("Content-Length"),
-    }, request);
-    return buildProxyResponse(errorResponse("payload_too_large", 413), setCookie);
-  }
-
-  let bodyText: string;
-  try {
-    bodyText = await request.text();
-  } catch {
-    return buildProxyResponse(errorResponse("invalid_request", 400), setCookie);
-  }
-
-  // Authoritative size check post-read
-  if (bodyText.length > JIRA_PROXY_MAX_BYTES) {
-    log("warn", "jira_proxy_body_too_large", { body_length: bodyText.length }, request);
-    return buildProxyResponse(errorResponse("payload_too_large", 413), setCookie);
+  const bodyResult = await readBodyText(request, JIRA_PROXY_MAX_BYTES);
+  if (!bodyResult.ok) {
+    if (bodyResult.code === "payload_too_large") log("warn", "jira_proxy_body_too_large", {}, request);
+    return buildProxyResponse(errorResponse(bodyResult.code, bodyResult.status), setCookie);
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(bodyText);
+    parsed = JSON.parse(bodyResult.value);
   } catch {
     return buildProxyResponse(errorResponse("invalid_request", 400), setCookie);
   }
@@ -1408,7 +1417,7 @@ async function handleJiraProxy(
   if (endpoint === "issue") {
     const issueIdsOrKeys = (params as Record<string, unknown> | null | undefined)?.["issueIdsOrKeys"];
     if (Array.isArray(issueIdsOrKeys)) {
-      if (issueIdsOrKeys.length > 100) {
+      if (issueIdsOrKeys.length > JIRA_BULK_FETCH_MAX_KEYS) {
         log("warn", "jira_proxy_issue_keys_exceeded", { count: issueIdsOrKeys.length, sessionId }, request);
         return buildProxyResponse(errorResponse("invalid_request", 400), setCookie);
       }
@@ -1653,6 +1662,29 @@ export default Sentry.withSentry(
             status: 429,
             headers: { "Content-Type": "application/json", "Retry-After": "60", ...SECURITY_HEADERS },
           });
+        }
+
+        // Step 2.6: Durable per-IP limit. A caller gets a fresh session by dropping its cookie, so the
+        // session limit below only spreads load within a browser and cannot bound a client on its own.
+        // Same failure policy as the session limit: missing binding → 503, transient error → allow.
+        if (typeof env.PROXY_IP_RATE_LIMITER?.limit !== "function") {
+          log("error", "ip_rate_limiter_binding_missing", {}, request);
+          return errorResponse("internal_error", 503);
+        }
+        try {
+          const { success } = await env.PROXY_IP_RATE_LIMITER.limit({ key: `proxy:${ipRateLimitKey(proxyIp)}` });
+          if (!success) {
+            log("warn", "proxy_ip_rate_limited_durable", { pathname: url.pathname }, request);
+            return new Response(JSON.stringify({ error: "rate_limited" }), {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "60", ...SECURITY_HEADERS },
+            });
+          }
+        } catch (err) {
+          log("error", "ip_rate_limiter_failed", {
+            error: err instanceof Error ? err.message : "unknown",
+          }, request);
+          Sentry.captureException(err, { tags: { source: "worker-ip-rate-limiter" } });
         }
 
         // Step 3: Session middleware — ensureSession never throws

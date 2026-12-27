@@ -2487,6 +2487,39 @@ describe("DashboardPage — tabCounts applies filterPreset", () => {
       expect(screen.queryByText("STALE-1")).toBeNull();
       expect(screen.queryByText("Stale issue from previous user")).toBeNull();
     });
+
+    it("prunes more than 100 tracked Jira items in batches of 100", async () => {
+      vi.mocked(authStore.isJiraAuthenticated).mockReturnValue(true);
+      vi.mocked(authStore.jiraAuth).mockReturnValue({
+        cloudId: "test-cloud-id",
+        accessToken: "test-access-token",
+        sealedRefreshToken: "sealed",
+        expiresAt: Date.now() + 3600000,
+        siteUrl: "https://test.atlassian.net",
+        siteName: "Test Site",
+      });
+      const jiraClientMod = await import("../../src/app/services/jira-client");
+      const fields = { status: { statusCategory: { key: "new" } } };
+      // Only PROJ-150 is gone
+      const bulkFetch = vi.fn((keys: string[]) =>
+        Promise.resolve({ issues: keys.filter((key) => key !== "PROJ-150").map((key) => ({ key, fields })) }));
+      vi.mocked(jiraClientMod.JiraClient).mockImplementation(function () {
+        return { searchJql: vi.fn().mockResolvedValue({ issues: [] }), bulkFetch, getIssue: vi.fn() } as any;
+      } as any);
+      configStore.updateConfig({ enableTracking: true });
+      configStore.updateJiraConfig({ enabled: true, siteUrl: "https://test.atlassian.net", siteName: "Test Site", authMethod: "oauth" });
+      const keys = Array.from({ length: 150 }, (_, i) => `PROJ-${i + 1}`);
+      viewStore.updateViewState({
+        trackedItems: keys.map((jiraKey, i) => ({
+          id: i + 1, type: "jiraIssue" as const, source: "jira" as const, repoFullName: "", title: jiraKey, addedAt: 1, jiraKey,
+        })),
+      });
+
+      render(() => <DashboardPage />);
+
+      await waitFor(() => expect(viewStore.viewState.trackedItems.length).toBe(149));
+      expect(bulkFetch.mock.calls.map(([batch]) => batch)).toEqual([keys.slice(0, 100), keys.slice(100)]);
+    });
   });
 });
 
@@ -4267,6 +4300,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
     authClearCallbacks.length = 0;
 
     const [authedSig, setAuthedSig] = createSignal(false);
+    const [refreshedAt, setRefreshedAt] = createSignal<Date | null>(null);
     const [jiraAuthSig, setJiraAuthSig] = createSignal<{
       cloudId: string;
       accessToken: string;
@@ -4333,7 +4367,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       createPollCoordinator: vi.fn().mockImplementation(
         (_getInterval: unknown, fetchAll: () => Promise<DashboardData>) => {
           void fetchAll().catch(() => {});
-          return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
+          return { isRefreshing: () => false, lastRefreshAt: refreshedAt, manualRefresh: vi.fn(), markExternalRefresh: vi.fn(), destroy: vi.fn() };
         }
       ),
       createHotPollCoordinator: vi.fn().mockImplementation(() => ({ destroy: vi.fn() })),
@@ -4357,7 +4391,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       issueKeyDetection: true,
     });
 
-    render(() => <freshDash.default />);
+    const { unmount } = render(() => <freshDash.default />);
 
     // Wait for initial GitHub poll to populate dashboardData.issues and lastRefreshedAt
     await waitFor(() => {
@@ -4383,6 +4417,34 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(1);
     });
     expect(screen.queryByText("Expired")).toBeNull();
+
+    // A complete lookup is not repeated by a refresh that changes no titles
+    setRefreshedAt(new Date(1));
+    expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(1);
+
+    // One that was cut short is repeated on the next refresh, until it completes
+    const onIncomplete = mockDetectAndLookupJiraKeys.mock.calls[0][2] as () => void;
+    onIncomplete();
+    setRefreshedAt(new Date(2));
+    expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(2);
+    setRefreshedAt(new Date(3));
+    expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(2);
+
+    // A lookup that outlives the page leaves the next page's badges alone
+    let finishLate!: (map: Map<string, null>) => void;
+    mockDetectAndLookupJiraKeys.mockImplementationOnce(() => new Promise((resolve) => { finishLate = resolve; }));
+    (mockDetectAndLookupJiraKeys.mock.calls[1][2] as () => void)();
+    setRefreshedAt(new Date(4));
+    expect(mockDetectAndLookupJiraKeys).toHaveBeenCalledTimes(3);
+    unmount();
+    mockDetectAndLookupJiraKeys.mockResolvedValue(new Map([["PROJ-42", null]]));
+    (await import("../../src/app/stores/view")).setAllExpanded("issues", true);
+    render(() => <freshDash.default />);
+    const badge = await screen.findByText("PROJ-42");
+    finishLate(new Map());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(badge.isConnected).toBe(true);
   });
 });
 

@@ -226,7 +226,20 @@ The OAuth App access token is a permanent credential (no expiry). It is stored i
 
 ### Tunnel Endpoint Security
 
-The two tunnel endpoints (`/api/error-reporting` and `/api/csp-report`) receive untrusted browser data and forward it to Sentry. They are hardened with layered fail-fast guards (IP rate limit → Origin check → DSN validation). See `hack/docs/security-runbook.md` for the full threat model, per-endpoint rate limit values, Origin check behavior, CSP field sanitization details, Content-Length pre-check semantics, and fan-out amplification analysis.
+The two tunnel endpoints (`/api/error-reporting` and `/api/csp-report`) receive untrusted browser data and forward it to Sentry. They are hardened with layered fail-fast guards (Origin check → IP rate limit → size-limited body read → DSN validation). See `hack/docs/security-runbook.md` for the full threat model, per-endpoint rate limit values, Origin check behavior, CSP field sanitization details, Content-Length pre-check semantics, and fan-out amplification analysis.
+
+### Proxy rate limits and body sizes
+
+Proxy routes (`/api/proxy/*`, `/api/jira/proxy`) apply two Workers rate limit bindings, both declared in `cloudflare.config.ts` and created by the deploy:
+
+| Binding | Key | Limit |
+|---------|-----|-------|
+| `PROXY_IP_RATE_LIMITER` | Client IP (IPv6 grouped by /64) | 60 per 60 seconds |
+| `PROXY_RATE_LIMITER` | Session cookie; client IP on `/api/oauth/token` | 10 per 10 seconds |
+
+Each Worker isolate also keeps an in-memory limit of 60 requests per minute per exact IP, which rejects bursts before the bindings are called. Cloudflare counts per location and approximately, so treat both as a brake on abuse and not an exact global cap. If either binding is missing, proxy routes return **503**; without `PROXY_RATE_LIMITER`, GitHub sign-in (`/api/oauth/token`) does too. Each `namespace` must be unique among the rate limits in your Cloudflare account.
+
+Every endpoint counts the body's bytes while reading and answers **413** as soon as its limit is passed: 256 KB for `/api/error-reporting`, 64 KB for `/api/csp-report` and `/api/jira/proxy`, and 16 KB for the other endpoints.
 
 ### Static landing & privacy pages and `/app` entry route
 
@@ -415,7 +428,7 @@ not (http.request.uri.path eq "/api/error-reporting")
 
 ### Rate Limiting Rules
 
-> **Note:** Cloudflare Free plan supports 1 unmanaged WAF rate limiting rule with a 10-second period (`60 requests per 10 seconds`) and a 10-second mitigation timeout (`Block for 10 seconds` on Free plan; `Block for 60 seconds` or longer on Pro and above). The Workers Rate Limiting Binding provides additional per-session rate limiting inside the Worker.
+> **Note:** Cloudflare Free plan supports 1 unmanaged WAF rate limiting rule with a 10-second period (`60 requests per 10 seconds`) and a 10-second mitigation timeout (`Block for 10 seconds` on Free plan; `Block for 60 seconds` or longer on Pro and above). The Worker adds its own per-IP and per-session limits on proxy routes (see [Proxy rate limits and body sizes](#proxy-rate-limits-and-body-sizes)).
 
 **Rule name:** Rate limit API proxy endpoints
 **Where:** Security → WAF → Rate Limiting Rules

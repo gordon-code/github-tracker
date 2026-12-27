@@ -32,6 +32,12 @@ export default defineConfig(({ mode }) => {
           namespace: "1001",
           simple: { limit: 10, period: 10 },
         }),
+        // Limits each client IP on proxy routes (per Cloudflare location), whatever session it presents.
+        // `namespace` must be unique among the rate limits in your Cloudflare account.
+        PROXY_IP_RATE_LIMITER: bindings.rateLimit({
+          namespace: "1002",
+          simple: { limit: 60, period: 60 },
+        }),
         // Single-use nonce store for /api/proxy/unseal — blocks unseal-then-reseal expiry
         // renewal of a credential-export bundle. Holds only opaque nonce values (never
         // plaintext, ciphertext, or tokens), TTL bounded by the bundle's own expiry window.
