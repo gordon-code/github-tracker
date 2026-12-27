@@ -236,6 +236,16 @@ describe("lookupKeys", () => {
     expect([...result.keys()]).toEqual(keys.slice(0, 100));
   });
 
+  it("returns every issue of a lookup larger than the cache", async () => {
+    const keys = Array.from({ length: 600 }, (_, i) => `PROJ-${i + 1}`);
+    const bulkFetch = vi.fn((batch: string[]) => Promise.resolve(makeBulkResult(batch.map(makeIssue))));
+
+    const result = await lookupKeys(keys, makeClient({ bulkFetch }));
+
+    expect([...result.keys()]).toEqual(keys);
+    expect([...result.values()].every(Boolean)).toBe(true);
+  });
+
   it("keeps results of other batches when one batch is rejected", async () => {
     const keys = Array.from({ length: 101 }, (_, i) => `PROJ-${i + 1}`);
     const bulkFetch = vi.fn()

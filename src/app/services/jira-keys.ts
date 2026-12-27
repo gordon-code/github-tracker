@@ -26,48 +26,48 @@ function evictToFit(incoming: number): void {
   }
 }
 
-function cacheKeys(entries: Array<[string, JiraIssue | null]>): void {
-  evictToFit(entries.length);
-  for (const [key, issue] of entries) _jiraKeyCache.set(key, issue);
+type KeyEntry = [string, JiraIssue | null];
+
+interface BatchResult {
+  outcome: "done" | "rate-limited" | "auth-lost";
+  /** Keys with an answer: the issue, or null when it is not found or inaccessible. */
+  entries: KeyEntry[];
 }
 
-/**
- * Fetches one batch of keys into the cache. Returns "rate-limited" when Jira or the proxy asked us
- * to slow down; those keys stay uncached so a later lookup retries them.
- */
-async function fetchBatch(batch: string[], client: IJiraClient): Promise<"done" | "rate-limited" | "auth-lost"> {
+/** Rate-limited keys are left out of `entries`, so they stay uncached and a later lookup retries them. */
+async function fetchBatch(batch: string[], client: IJiraClient): Promise<BatchResult> {
   try {
-    const result = await client.bulkFetch(batch);
-    const byKey = new Map(result.issues.map((i) => [i.key, i]));
-    // Keys reported as errors or left out of the response are not found or inaccessible
-    const errored = new Set((result.errors ?? []).flatMap((e) => e.issueIdsOrKeys));
-    cacheKeys(batch.map((key) => [key, errored.has(key) ? null : (byKey.get(key) ?? null)]));
-    return "done";
+    const { issues, errors } = await client.bulkFetch(batch);
+    const byKey = new Map(issues.map((i) => [i.key, i]));
+    const errored = new Set((errors ?? []).flatMap((e) => e.issueIdsOrKeys));
+    return {
+      outcome: "done",
+      entries: batch.map((key): KeyEntry => [key, errored.has(key) ? null : (byKey.get(key) ?? null)]),
+    };
   } catch (err) {
-    if (err instanceof JiraRateLimitError) return "rate-limited";
+    if (err instanceof JiraRateLimitError) return { outcome: "rate-limited", entries: [] };
     if (err instanceof JiraApiError) {
       if (err.status === 401) {
         clearJiraAuth();
         pushNotification("jira", "Jira session expired — please reconnect in Settings", "warning", false, JIRA_SETTINGS_ACTION);
-        return "auth-lost";
+        return { outcome: "auth-lost", entries: [] };
       }
-      // Cache null for all keys in the failed batch — don't throw, return partial map
-      cacheKeys(batch.map((key) => [key, null]));
-      return "done";
+      return { outcome: "done", entries: batch.map((key): KeyEntry => [key, null]) };
     }
-    if (err instanceof Error && err.message === "Jira auth cleared during token refresh") return "auth-lost";
+    if (err instanceof Error && err.message === "Jira auth cleared during token refresh") {
+      return { outcome: "auth-lost", entries: [] };
+    }
     // Network error — fall back to concurrent individual getIssue calls
     // (CORS for POST to api.atlassian.com with OAuth Bearer is verified working)
     const settled = await Promise.allSettled(batch.map((k) => client.getIssue(k)));
-    const entries: Array<[string, JiraIssue | null]> = [];
-    let rateLimited = false;
+    const entries: KeyEntry[] = [];
+    let outcome: BatchResult["outcome"] = "done";
     settled.forEach((r, i) => {
       if (r.status === "fulfilled") entries.push([batch[i], r.value]);
-      else if (r.reason instanceof JiraRateLimitError) rateLimited = true;
+      else if (r.reason instanceof JiraRateLimitError) outcome = "rate-limited";
       else entries.push([batch[i], null]);
     });
-    cacheKeys(entries);
-    return rateLimited ? "rate-limited" : "done";
+    return { outcome, entries };
   }
 }
 
@@ -75,21 +75,24 @@ export async function lookupKeys(
   keys: string[],
   client: IJiraClient
 ): Promise<Map<string, JiraIssue | null>> {
-  if (keys.length === 0) return new Map<string, JiraIssue | null>();
-
-  const uncached = keys.filter((k) => !_jiraKeyCache.has(k));
+  const result = new Map<string, JiraIssue | null>();
+  const uncached: string[] = [];
+  for (const key of keys) {
+    if (_jiraKeyCache.has(key)) result.set(key, _jiraKeyCache.get(key) ?? null);
+    else uncached.push(key);
+  }
 
   for (let i = 0; i < uncached.length; i += BULK_FETCH_MAX_KEYS) {
     // One batch at a time: a rate limit on one must stop the rest.
     // oxlint-disable-next-line eslint/no-await-in-loop
-    const outcome = await fetchBatch(uncached.slice(i, i + BULK_FETCH_MAX_KEYS), client);
+    const { outcome, entries } = await fetchBatch(uncached.slice(i, i + BULK_FETCH_MAX_KEYS), client);
     if (outcome === "auth-lost") return new Map<string, JiraIssue | null>();
+    evictToFit(entries.length);
+    for (const [key, issue] of entries) {
+      _jiraKeyCache.set(key, issue);
+      result.set(key, issue);
+    }
     if (outcome === "rate-limited") break;
-  }
-
-  const result = new Map<string, JiraIssue | null>();
-  for (const k of keys) {
-    if (_jiraKeyCache.has(k)) result.set(k, _jiraKeyCache.get(k)!);
   }
   return result;
 }
