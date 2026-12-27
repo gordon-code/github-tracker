@@ -55,6 +55,8 @@ export default defineConfig(({ mode }) => {
       observability: {
         enabled: true,
         headSamplingRate: 1,
+        // OAuth callback URLs reach the Worker with the authorization code in the query string.
+        redactQueryString: true,
         logs: {
           enabled: true,
           headSamplingRate: 1,

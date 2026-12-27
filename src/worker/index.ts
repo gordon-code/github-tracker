@@ -795,6 +795,8 @@ async function handleCspReport(request: Request, env: Env): Promise<Response> {
 // GitHub's code format is undocumented and has changed historically — validate
 // loosely here; GitHub's server validates the actual code.
 const VALID_CODE_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+// PKCE code_verifier format (RFC 7636 section 4.1).
+const VALID_CODE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 
 async function handleTokenExchange(
   request: Request,
@@ -895,6 +897,17 @@ async function handleTokenExchange(
     return errorResponse("invalid_request", 400, cors);
   }
 
+  // Optional: a sign-in started by an older build has no verifier. GitHub itself rejects a missing
+  // or wrong verifier whenever the authorization request carried a challenge.
+  const codeVerifier = (body as Record<string, unknown>)["code_verifier"];
+  if (
+    codeVerifier !== undefined &&
+    (typeof codeVerifier !== "string" || !VALID_CODE_VERIFIER_RE.test(codeVerifier))
+  ) {
+    log("warn", "token_exchange_invalid_code_verifier", {}, request);
+    return errorResponse("invalid_request", 400, cors);
+  }
+
   log("info", "github_oauth_request_sent", {}, request);
 
   let githubData: Record<string, unknown>;
@@ -912,6 +925,7 @@ async function handleTokenExchange(
           client_id: env.GITHUB_CLIENT_ID,
           client_secret: env.GITHUB_CLIENT_SECRET,
           code,
+          code_verifier: codeVerifier,
         }),
         redirect: "manual",
       }
@@ -1551,6 +1565,9 @@ function buildProxyResponse(response: Response, setCookie: string | undefined): 
   return new Response(response.body, { status: response.status, headers });
 }
 
+// SPA routes that receive an OAuth code in their query string.
+const OAUTH_CALLBACK_PATH_RE = /^\/(?:oauth|jira)\/callback\/?$/;
+
 export default Sentry.withSentry(
   (env: Env) => getWorkerSentryOptions(env),
   {
@@ -1759,7 +1776,12 @@ export default Sentry.withSentry(
         assetResponse.status === 404 &&
         (request.method === "GET" || request.method === "HEAD")
       ) {
-        return env.ASSETS.fetch(new Request(new URL("/", url), request));
+        const spaResponse = await env.ASSETS.fetch(new Request(new URL("/", url), request));
+        if (!OAUTH_CALLBACK_PATH_RE.test(url.pathname)) return spaResponse;
+        // Asset requests start before the app can clear the query, so no Referer may carry it.
+        const headers = new Headers(spaResponse.headers);
+        headers.set("Referrer-Policy", "no-referrer");
+        return new Response(spaResponse.body, { status: spaResponse.status, headers });
       }
       return assetResponse;
     },

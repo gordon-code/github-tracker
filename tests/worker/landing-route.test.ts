@@ -128,3 +128,30 @@ describe("Worker landing page and /landing redirect routing", () => {
     expect(forwardedReq.method).toBe("POST");
   });
 });
+
+describe("Referrer-Policy on SPA documents", () => {
+  const assets = {
+    fetch: async (request: Request) =>
+      new URL(request.url).pathname === "/"
+        ? new Response("spa", { headers: { "Referrer-Policy": "strict-origin-when-cross-origin", "X-Frame-Options": "DENY" } })
+        : new Response(null, { status: 404 }),
+  };
+
+  it.each(["/oauth/callback", "/jira/callback", "/oauth/callback/", "/jira/callback/"])(
+    "serves %s with no-referrer and keeps the other asset headers",
+    async (pathname) => {
+      const req = new Request(`https://gh.gordoncode.dev${pathname}?code=test-code&state=test-state`);
+      const resp = await worker.fetch(req, makeEnv({ ASSETS: assets }));
+
+      expect(resp.status).toBe(200);
+      expect(await resp.text()).toBe("spa");
+      expect(resp.headers.get("Referrer-Policy")).toBe("no-referrer");
+      expect(resp.headers.get("X-Frame-Options")).toBe("DENY");
+    },
+  );
+
+  it("leaves the policy of other SPA routes unchanged", async () => {
+    const resp = await worker.fetch(new Request("https://gh.gordoncode.dev/dashboard"), makeEnv({ ASSETS: assets }));
+    expect(resp.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
+  });
+});

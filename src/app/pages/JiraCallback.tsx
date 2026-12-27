@@ -4,7 +4,7 @@ import { useNavigate } from "@solidjs/router";
 import * as z from "zod/mini";
 import { setJiraAuth } from "../stores/auth";
 import { updateJiraConfig } from "../stores/config";
-import { JIRA_OAUTH_STATE_KEY } from "../lib/oauth";
+import { JIRA_OAUTH_STATE_KEY, takeOAuthCallbackParams } from "../lib/oauth";
 import { acquireTurnstileToken } from "../lib/proxy";
 import { JiraClient } from "../services/jira-client";
 import type { JiraAccessibleResource } from "../../shared/jira-types";
@@ -76,7 +76,7 @@ export default function JiraCallback() {
 
   onMount(async () => {
     document.title = "Connecting Jira — GitHub Tracker";
-    const params = new URLSearchParams(window.location.search);
+    const params = takeOAuthCallbackParams();
     const code = params.get("code");
     const stateFromUrl = params.get("state");
 

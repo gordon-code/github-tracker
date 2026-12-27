@@ -20,7 +20,7 @@ vi.mock("../../src/app/stores/auth", () => ({
 
 import * as authStore from "../../src/app/stores/auth";
 import OAuthCallback from "../../src/app/pages/OAuthCallback";
-import { OAUTH_STATE_KEY, OAUTH_RETURN_TO_KEY } from "../../src/app/lib/oauth";
+import { OAUTH_STATE_KEY, OAUTH_RETURN_TO_KEY, OAUTH_VERIFIER_KEY } from "../../src/app/lib/oauth";
 
 /** Render OAuthCallback inside a proper router context (useNavigate requires a Route). */
 function renderCallback() {
@@ -103,6 +103,29 @@ describe("OAuthCallback", () => {
         })
       );
     });
+  });
+
+  it("sends the stored PKCE verifier once and clears the query before the exchange", async () => {
+    setupValidState();
+    sessionStorage.setItem(OAUTH_VERIFIER_KEY, "test-verifier");
+    setWindowSearch({ code: "fakecode", state: "teststate" });
+    const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation(() => {});
+    let clearedBeforeExchange = false;
+    const mockFetch = vi.fn((_url: string, _init: RequestInit) => {
+      clearedBeforeExchange = replaceState.mock.calls.some((call) => call[2] === "/oauth/callback");
+      return new Promise(() => {});
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    renderCallback();
+
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledOnce());
+    expect(clearedBeforeExchange).toBe(true);
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body as string)).toEqual({
+      code: "fakecode",
+      code_verifier: "test-verifier",
+    });
+    expect(sessionStorage.getItem(OAUTH_VERIFIER_KEY)).toBeNull();
   });
 
   it("on success delegates access_token to completeOAuthLogin", async () => {

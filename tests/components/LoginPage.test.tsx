@@ -162,7 +162,7 @@ describe("LoginPage — OAuth view (default)", () => {
     const user = userEvent.setup();
     render(() => <LoginPage />);
     await user.click(screen.getByText("Sign in with GitHub"));
-    expect(window.location.href).toContain("https://github.com/login/oauth/authorize");
+    await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
   });
 });
 

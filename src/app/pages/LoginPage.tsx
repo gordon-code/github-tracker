@@ -62,8 +62,8 @@ export default function LoginPage() {
     }
   });
 
-  function handleLogin() {
-    window.location.href = buildAuthorizeUrl();
+  async function handleLogin() {
+    window.location.href = await buildAuthorizeUrl();
   }
 
   async function handlePatSubmit(e: Event) {

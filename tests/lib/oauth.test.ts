@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { MockInstance } from "vitest";
+import { createHash } from "node:crypto";
 import {
+  captureOAuthCallbackParams,
+  takeOAuthCallbackParams,
   generateOAuthState,
   buildAuthorizeUrl,
   buildJiraAuthorizeUrl,
@@ -7,6 +11,7 @@ import {
   sanitizeReturnTo,
   OAUTH_STATE_KEY,
   OAUTH_RETURN_TO_KEY,
+  OAUTH_VERIFIER_KEY,
   JIRA_OAUTH_STATE_KEY,
 } from "../../src/app/lib/oauth";
 
@@ -45,58 +50,112 @@ describe("oauth helpers", () => {
   });
 
   describe("buildAuthorizeUrl", () => {
-    it("stores state in sessionStorage under OAUTH_STATE_KEY", () => {
-      buildAuthorizeUrl();
+    it("stores state in sessionStorage under OAUTH_STATE_KEY", async () => {
+      await buildAuthorizeUrl();
       expect(sessionStorage.getItem(OAUTH_STATE_KEY)).toBeTruthy();
     });
 
-    it("stores returnTo in sessionStorage when provided", () => {
-      buildAuthorizeUrl({ returnTo: "/settings" });
+    it("stores returnTo in sessionStorage when provided", async () => {
+      await buildAuthorizeUrl({ returnTo: "/settings" });
       expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBe("/settings");
     });
 
-    it("does not set OAUTH_RETURN_TO_KEY when returnTo not provided", () => {
-      buildAuthorizeUrl();
+    it("does not set OAUTH_RETURN_TO_KEY when returnTo not provided", async () => {
+      await buildAuthorizeUrl();
       expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBeNull();
     });
 
-    it("clears a pre-existing OAUTH_RETURN_TO_KEY when returnTo not provided", () => {
+    it("clears a pre-existing OAUTH_RETURN_TO_KEY when returnTo not provided", async () => {
       sessionStorage.setItem(OAUTH_RETURN_TO_KEY, "/settings");
-      buildAuthorizeUrl();
+      await buildAuthorizeUrl();
       expect(sessionStorage.getItem(OAUTH_RETURN_TO_KEY)).toBeNull();
     });
 
-    it("URL contains client_id param", () => {
-      const url = new URL(buildAuthorizeUrl());
+    it("URL contains client_id param", async () => {
+      const url = new URL(await buildAuthorizeUrl());
       expect(url.searchParams.get("client_id")).toBe("test-client-id");
     });
 
-    it("URL contains redirect_uri param with /oauth/callback", () => {
-      const url = new URL(buildAuthorizeUrl());
+    it("URL contains redirect_uri param with /oauth/callback", async () => {
+      const url = new URL(await buildAuthorizeUrl());
       expect(url.searchParams.get("redirect_uri")).toContain("/oauth/callback");
     });
 
-    it("URL contains scope param", () => {
-      const url = new URL(buildAuthorizeUrl());
+    it("URL contains scope param", async () => {
+      const url = new URL(await buildAuthorizeUrl());
       expect(url.searchParams.get("scope")).toBeTruthy();
     });
 
-    it("scope value is 'repo read:org'", () => {
-      const url = new URL(buildAuthorizeUrl());
+    it("scope value is 'repo read:org'", async () => {
+      const url = new URL(await buildAuthorizeUrl());
       expect(url.searchParams.get("scope")).toBe("repo read:org");
     });
 
-    it("URL contains state param matching sessionStorage", () => {
-      const url = new URL(buildAuthorizeUrl());
+    it("URL contains state param matching sessionStorage", async () => {
+      const url = new URL(await buildAuthorizeUrl());
       const urlState = url.searchParams.get("state");
       const storedState = sessionStorage.getItem(OAUTH_STATE_KEY);
       expect(urlState).toBeTruthy();
       expect(urlState).toBe(storedState);
     });
 
-    it("URL points to GitHub authorize endpoint", () => {
-      const url = buildAuthorizeUrl();
+    it("URL points to GitHub authorize endpoint", async () => {
+      const url = await buildAuthorizeUrl();
       expect(url).toContain("https://github.com/login/oauth/authorize");
+    });
+  });
+
+  describe("buildAuthorizeUrl PKCE", () => {
+    it("sends the S256 challenge of a stored single-use verifier", async () => {
+      const url = new URL(await buildAuthorizeUrl());
+      const verifier = sessionStorage.getItem(OAUTH_VERIFIER_KEY)!;
+      expect(verifier).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      const digest = createHash("sha256").update(verifier).digest("base64url");
+      expect(url.searchParams.get("code_challenge")).toBe(digest);
+      expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+      expect(url.href).not.toContain(verifier);
+    });
+
+    it("uses a new verifier for every sign-in", async () => {
+      await buildAuthorizeUrl();
+      const first = sessionStorage.getItem(OAUTH_VERIFIER_KEY);
+      await buildAuthorizeUrl();
+      expect(sessionStorage.getItem(OAUTH_VERIFIER_KEY)).not.toBe(first);
+    });
+  });
+
+  describe("callback params", () => {
+    function visit(pathname: string, search: string) {
+      Object.assign(window.location, { pathname, search });
+    }
+    let replaceState: MockInstance<History["replaceState"]>;
+
+    beforeEach(() => {
+      replaceState = vi.spyOn(window.history, "replaceState").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      replaceState.mockRestore();
+      document.head.querySelectorAll('meta[name="referrer"]').forEach((el) => el.remove());
+    });
+
+    it.each(["/oauth/callback", "/jira/callback"])("captures and clears the %s query", (pathname) => {
+      visit(pathname, "?code=c&state=s");
+      captureOAuthCallbackParams();
+      expect(replaceState).toHaveBeenCalledWith(window.history.state, "", pathname);
+      expect(document.head.querySelector('meta[name="referrer"]')?.getAttribute("content")).toBe("strict-origin");
+
+      visit(pathname, "");
+      const params = takeOAuthCallbackParams();
+      expect(params.get("code")).toBe("c");
+      expect(params.get("state")).toBe("s");
+      expect(takeOAuthCallbackParams().get("code")).toBeNull();
+    });
+
+    it("leaves other pages alone", () => {
+      visit("/dashboard", "?tab=prs");
+      captureOAuthCallbackParams();
+      expect(replaceState).not.toHaveBeenCalled();
+      expect(document.head.querySelector('meta[name="referrer"]')).toBeNull();
     });
   });
 

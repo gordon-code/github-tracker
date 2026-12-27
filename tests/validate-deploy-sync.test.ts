@@ -193,4 +193,9 @@ describe("validate-deploy.sh stays in sync with Env interfaces", () => {
   it("cloudflare.config.ts declares only required secrets in production, so a deploy never needs optional ones", () => {
     expect(declaredSecrets("production")).toEqual(requiredFields.toSorted());
   });
+
+  it("cloudflare.config.ts keeps query strings out of stored request logs", () => {
+    const { observability } = cloudflareConfig({ mode: "production", isPreview: false }).worker;
+    expect(observability?.redactQueryString).toBe(true);
+  });
 });
