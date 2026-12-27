@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mergeCustomFields, jiraJqlForScope, createJiraClient } from "../../src/app/lib/jira-utils";
-import { DEFAULT_FIELDS, JiraClient, JiraProxyClient } from "../../src/app/services/jira-client";
+import { DEFAULT_FIELDS, JiraApiError, JiraClient, JiraProxyClient } from "../../src/app/services/jira-client";
 
 // jira-utils imports from stores/auth which uses SolidJS signals — mock it out
 // Note: vi.mock factories are hoisted before variable declarations, so we cannot
@@ -9,6 +9,7 @@ import { DEFAULT_FIELDS, JiraClient, JiraProxyClient } from "../../src/app/servi
 vi.mock("../../src/app/stores/auth", () => ({
   jiraAuth: vi.fn().mockReturnValue(null),
   ensureJiraTokenValid: vi.fn().mockResolvedValue(true),
+  adoptStoredJiraAuth: vi.fn(),
 }));
 
 vi.mock("../../src/app/services/jira-client", async (importOriginal) => {
@@ -203,5 +204,56 @@ describe("createJiraClient", () => {
     mockJiraAuth.mockReturnValue({ cloudId: "cloud1", accessToken: "tok-2", sealedRefreshToken: "sealed-2" });
 
     await expect(getAccessToken()).resolves.toBe("tok-2");
+  });
+
+  describe("responses that arrive after the connection changed", () => {
+    const accountA = { cloudId: "cloud1", email: "a@x.com", accessToken: "token-a", sealedRefreshToken: "" };
+    const accountB = { cloudId: "cloud2", email: "b@x.com", accessToken: "token-b", sealedRefreshToken: "" };
+    const unauthorized = new JiraApiError(401, null, "Unauthorized");
+
+    /** Creates a client for account A whose requests all fail once `reject` is called. */
+    function startRequest(method: "searchJql" | "bulkFetch" | "getIssue" | "getFields") {
+      mockJiraAuth.mockReturnValue(accountA);
+      let reject!: (err: Error) => void;
+      vi.mocked(JiraProxyClient).mockImplementationOnce(function (this: Record<string, unknown>) {
+        this[method] = () => new Promise((_resolve, rej) => { reject = rej; });
+      } as never);
+      const client = createJiraClient("token")!;
+      const result = method === "getFields" ? client.getFields() : method === "bulkFetch" ? client.bulkFetch(["A-1"]) : client[method]("A-1");
+      return { result, reject: (err: Error) => reject(err) };
+    }
+
+    it.each(["searchJql", "bulkFetch", "getIssue", "getFields"] as const)("does not report a late 401 from %s as a 401", async (method) => {
+      const { result, reject } = startRequest(method);
+      mockJiraAuth.mockReturnValue(accountB);
+      reject(unauthorized);
+      await expect(result).rejects.toThrow("Jira auth cleared during token refresh");
+    });
+
+    it("still reports a 401 for the current connection, and other errors after a change", async () => {
+      const current = startRequest("searchJql");
+      current.reject(unauthorized);
+      await expect(current.result).rejects.toBe(unauthorized);
+
+      const other = startRequest("searchJql");
+      const forbidden = new JiraApiError(403, null, "Forbidden");
+      mockJiraAuth.mockReturnValue(accountB);
+      other.reject(forbidden);
+      await expect(other.result).rejects.toBe(forbidden);
+    });
+
+    it("applies a re-sealed token only while its own connection is current", () => {
+      mockJiraAuth.mockReturnValue(accountA);
+      const onResealed = vi.fn();
+      createJiraClient("token", onResealed);
+      const applyResealed = vi.mocked(JiraProxyClient).mock.calls[0][3]!;
+
+      applyResealed("resealed-a");
+      expect(onResealed).toHaveBeenCalledExactlyOnceWith("resealed-a");
+
+      mockJiraAuth.mockReturnValue(accountB);
+      applyResealed("resealed-a-again");
+      expect(onResealed).toHaveBeenCalledTimes(1);
+    });
   });
 });

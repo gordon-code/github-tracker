@@ -4009,6 +4009,7 @@ describe("DashboardPage — Jira expiration UX and reactive re-authentication", 
       setJiraAuth: vi.fn(),
       clearJiraAuth: mockClearJiraAuth,
       ensureJiraTokenValid: vi.fn().mockResolvedValue(true),
+      adoptStoredJiraAuth: vi.fn(),
       identityEpoch: () => 0,
     }));
 

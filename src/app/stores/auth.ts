@@ -147,12 +147,16 @@ function applyJiraBlob(raw: string | null): void {
   _setJiraAuth(parsed);
 }
 
-/** Picks up a connection another tab stored whose storage event has not reached this tab yet. */
-function adoptStoredJiraAuth(): void {
+/**
+ * Picks up a connection another tab stored, whether or not its storage event has reached this tab.
+ * `fallback` is applied when storage cannot be read.
+ */
+export function adoptStoredJiraAuth(fallback?: string | null): void {
   let raw: string | null;
   try {
     raw = localStorage.getItem(JIRA_AUTH_STORAGE_KEY);
   } catch {
+    if (fallback !== undefined) applyJiraBlob(fallback);
     return;
   }
   if (raw !== _knownJiraBlob) applyJiraBlob(raw);
@@ -1000,7 +1004,8 @@ function handleAuthStorage(e: StorageEvent): void {
       }
     })();
   }
-  if (e.key === JIRA_AUTH_STORAGE_KEY) applyJiraBlob(e.newValue);
+  // Current storage, not the event's value: this tab may have connected an account since that write.
+  if (e.key === JIRA_AUTH_STORAGE_KEY) adoptStoredJiraAuth(e.newValue);
 }
 
 if (typeof window !== "undefined") {

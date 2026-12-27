@@ -54,6 +54,7 @@ vi.mock("../../../src/app/stores/auth", () => ({
   setJiraAuth: (...args: unknown[]) => mockSetJiraAuth(...args),
   jiraAuth: () => mockJiraAuth(),
   isJiraAuthenticated: () => mockIsJiraAuthenticated(),
+  adoptStoredJiraAuth: vi.fn(),
   token: () => "fake-token",
   user: () => ({ login: "testuser", name: "Test User", avatar_url: "" }),
   onAuthCleared: vi.fn(),

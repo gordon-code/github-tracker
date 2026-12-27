@@ -2045,6 +2045,7 @@ describe("cross-tab Jira auth sync", () => {
       siteUrl: "https://x.atlassian.net",
       siteName: "X",
     });
+    localStorageMock.removeItem("github-tracker:jira-auth");
 
     window.dispatchEvent(new StorageEvent("storage", {
       key: "github-tracker:jira-auth",
@@ -2052,6 +2053,29 @@ describe("cross-tab Jira auth sync", () => {
     }));
 
     expect(mod.jiraAuth()).toBeNull();
+  });
+
+  it("ignores a delayed event for a write made before this tab connected an account", () => {
+    const connected = {
+      accessToken: "tok",
+      sealedRefreshToken: "s",
+      expiresAt: 9999999999999,
+      cloudId: "c1",
+      siteUrl: "https://x.atlassian.net",
+      siteName: "X",
+    };
+    mod.setJiraAuth(connected);
+
+    window.dispatchEvent(new StorageEvent("storage", { key: "github-tracker:jira-auth", newValue: null }));
+    expect(mod.jiraAuth()).toEqual(connected);
+  });
+
+  it("uses the event's value when storage cannot be read", () => {
+    vi.spyOn(localStorageMock, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });
+    const other = { accessToken: "b", sealedRefreshToken: "s", expiresAt: 1, cloudId: "c2", siteUrl: "https://y.atlassian.net", siteName: "Y" };
+
+    window.dispatchEvent(new StorageEvent("storage", { key: "github-tracker:jira-auth", newValue: JSON.stringify(other) }));
+    expect(mod.jiraAuth()).toEqual(other);
   });
 
   it("does not react to unrelated storage keys", () => {
