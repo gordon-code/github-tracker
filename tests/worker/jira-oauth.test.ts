@@ -29,6 +29,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     SENTRY_DSN: undefined,
     TURNSTILE_SECRET_KEY: "test-turnstile-secret",
     PROXY_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
+    PROXY_IP_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
     ...overrides,
   };
 }
