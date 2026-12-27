@@ -152,7 +152,9 @@ const jiraRefreshRateLimiter = createIpRateLimiter(30, 60_000); // jira token re
 const jiraTenantInfoLimiter = createIpRateLimiter(10, 60_000); // jira tenant info lookup: 10/min
 const sentryRateLimiter = createIpRateLimiter(15, 60_000);    // sentry tunnel: 15/min
 const cspRateLimiter = createIpRateLimiter(15, 60_000);       // csp report: 15/min
-const proxyPreGateLimiter = createIpRateLimiter(60, 60_000);  // proxy pre-gate: complements CF binding
+// proxy pre-gate: same limit as PROXY_IP_RATE_LIMITER, but per isolate and without a binding call. Rejects
+// bursts first and still applies when a binding errors.
+const proxyPreGateLimiter = createIpRateLimiter(60, 60_000);
 const unsealRateLimiter = createIpRateLimiter(5, 60_000);    // credential unseal: 5/min (pre-auth oracle — tighter than proxy pre-gate)
 
 // CF-Connecting-IP is set by Cloudflare's proxy layer in production and by
@@ -165,15 +167,20 @@ function getClientIp(request: Request): string | null {
 /** Rate-limit key for a client: IPv6 clients usually hold a whole /64, so its addresses share one key. */
 function ipRateLimitKey(ip: string): string {
   if (!ip.includes(":")) return ip;
+  // An embedded IPv4 address (::ffff:192.0.2.1) identifies one client, not a /64.
+  if (ip.includes(".")) return ip.slice(ip.lastIndexOf(":") + 1);
   const [head = "", tail] = ip.toLowerCase().split("::");
   const headGroups = head.split(":").filter(Boolean);
   const tailGroups = (tail ?? "").split(":").filter(Boolean);
   const zeros = Array<string>(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill("0");
-  return [...headGroups, ...zeros, ...tailGroups].slice(0, 4).join(":");
+  return [...headGroups, ...zeros, ...tailGroups]
+    .slice(0, 4)
+    .map((group) => group.replace(/^0+(?=.)/, ""))
+    .join(":");
 }
 
-// Content-Length pre-check helper — optimization only, not a security boundary.
-// Absent, non-integer, or negative Content-Length passes through (readBodyText is authoritative).
+// Content-Length pre-check for readBodyText — optimization only, not a security boundary.
+// Absent, non-integer, or negative Content-Length passes through to the byte count.
 function checkContentLength(request: Request, maxBytes: number): boolean {
   const cl = request.headers.get("Content-Length");
   if (cl === null) return true;
@@ -593,13 +600,6 @@ async function handleSentryTunnel(
     return new Response(null, { status: 429, headers: { "Retry-After": "60", ...SECURITY_HEADERS } });
   }
 
-  if (!checkContentLength(request, SENTRY_ENVELOPE_MAX_BYTES)) {
-    log("warn", "sentry_tunnel_content_length_exceeded", {
-      content_length: request.headers.get("Content-Length"),
-    }, request);
-    return new Response(null, { status: 413, headers: SECURITY_HEADERS });
-  }
-
   const allowedDsn = getOrCacheDsn(env);
   if (!allowedDsn) {
     log("warn", "sentry_tunnel_not_configured", {}, request);
@@ -746,13 +746,6 @@ async function handleCspReport(request: Request, env: Env): Promise<Response> {
   if (!cspRateLimiter.check(ip)) {
     log("warn", "csp_report_rate_limited", {}, request);
     return new Response(null, { status: 429, headers: { "Retry-After": "60", ...SECURITY_HEADERS } });
-  }
-
-  if (!checkContentLength(request, CSP_REPORT_MAX_BYTES)) {
-    log("warn", "csp_report_content_length_exceeded", {
-      content_length: request.headers.get("Content-Length"),
-    }, request);
-    return new Response(null, { status: 413, headers: SECURITY_HEADERS });
   }
 
   const allowedDsn = getOrCacheDsn(env);
@@ -1344,14 +1337,6 @@ async function handleJiraProxy(
   // the OAuth client id. Requiring it would wrongly block token-only deployments.
   if (request.method !== "POST") {
     return errorResponse("method_not_allowed", 405);
-  }
-
-  // Content-Length pre-check (optimization; readBodyText is authoritative)
-  if (!checkContentLength(request, JIRA_PROXY_MAX_BYTES)) {
-    log("warn", "jira_proxy_content_length_exceeded", {
-      content_length: request.headers.get("Content-Length"),
-    }, request);
-    return buildProxyResponse(errorResponse("payload_too_large", 413), setCookie);
   }
 
   const bodyResult = await readBodyText(request, JIRA_PROXY_MAX_BYTES);

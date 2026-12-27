@@ -387,7 +387,7 @@ describe("Sentry tunnel (/api/error-reporting)", () => {
     expect(res.status).toBe(413);
 
     const logs = collectLogs(consoleSpy);
-    const log = findLog(logs, "sentry_tunnel_content_length_exceeded");
+    const log = findLog(logs, "sentry_tunnel_payload_too_large");
     expect(log).toBeDefined();
     expect(log!.level).toBe("warn");
   });

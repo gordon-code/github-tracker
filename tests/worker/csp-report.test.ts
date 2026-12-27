@@ -487,7 +487,7 @@ describe("Worker CSP report endpoint", () => {
 
   // ── Content-Length pre-check ──────────────────────────────────────────────
 
-  it("rejects Content-Length exceeding 64KB with 413 and logs csp_report_content_length_exceeded", async () => {
+  it("rejects Content-Length exceeding 64KB with 413 and logs csp_report_too_large", async () => {
     const req = new Request("https://gh.gordoncode.dev/api/csp-report", {
       method: "POST",
       headers: {
@@ -503,7 +503,7 @@ describe("Worker CSP report endpoint", () => {
 
     // TCG-002: verify the structured log event fires
     const logs = collectLogs(consoleSpy);
-    const sizeLog = findLog(logs, "csp_report_content_length_exceeded");
+    const sizeLog = findLog(logs, "csp_report_too_large");
     expect(sizeLog).toBeDefined();
   });
 

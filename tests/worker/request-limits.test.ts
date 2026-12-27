@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import worker, { type Env } from "../../src/worker/index";
-import { ALLOWED_ORIGIN } from "./helpers";
+import { ALLOWED_ORIGIN, collectLogs, findLog } from "./helpers";
 
 const CLOUD_ID = "a1b2c3d4-1234-4abc-89ef-a1b2c3d4e5f6";
 let requestCounter = 0;
@@ -54,25 +54,28 @@ function makeStream(chunkCount: number) {
 }
 
 let originalFetch: typeof globalThis.fetch;
+let turnstileAction: string;
+let consoleSpy: Parameters<typeof collectLogs>[0];
 
 beforeEach(() => {
+  turnstileAction = "";
   originalFetch = globalThis.fetch;
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
     new Request(input).url.includes("challenges.cloudflare.com")
       ? Response.json({ success: true, action: turnstileAction })
       : new Response("{}", { status: 200 })
   );
-  vi.spyOn(console, "info").mockImplementation(() => {});
-  vi.spyOn(console, "warn").mockImplementation(() => {});
-  vi.spyOn(console, "error").mockImplementation(() => {});
+  consoleSpy = {
+    info: vi.spyOn(console, "info").mockImplementation(() => {}),
+    warn: vi.spyOn(console, "warn").mockImplementation(() => {}),
+    error: vi.spyOn(console, "error").mockImplementation(() => {}),
+  };
 });
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
 });
-
-let turnstileAction = "";
 
 describe("request body limits", () => {
   it.each([
@@ -93,6 +96,27 @@ describe("request body limits", () => {
 
     expect(res.status).toBe(413);
     expect(pulled.chunks).toBeLessThan(32);
+  });
+
+  it.each([
+    [16 * 1024, 400],
+    [16 * 1024 + 1, 413],
+  ])("answers a chunked JSON body of %i bytes with %i", async (size, status) => {
+    const body = JSON.stringify({ code: "" }).padEnd(size, " ");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(body));
+        controller.close();
+      },
+    });
+    const res = await worker.fetch(makeRequest("/api/oauth/token", stream), makeEnv());
+    expect(res.status).toBe(status);
+  });
+
+  it("keeps the new session cookie on a proxy 413", async () => {
+    const res = await worker.fetch(makeRequest("/api/jira/proxy", "a".repeat(64 * 1024 + 1)), makeEnv());
+    expect(res.status).toBe(413);
+    expect(res.headers.get("Set-Cookie")).toContain("__Host-session=");
   });
 
   it("measures the limit in bytes, not characters", async () => {
@@ -142,12 +166,17 @@ describe("durable per-IP proxy limit", () => {
     expect(res.status).toBe(429);
     expect(res.headers.get("Retry-After")).toBe("60");
     expect(res.headers.get("Set-Cookie")).toBeNull();
+    expect(env.PROXY_RATE_LIMITER.limit).not.toHaveBeenCalled();
+    expect(findLog(collectLogs(consoleSpy), "proxy_ip_rate_limited_durable")).toBeDefined();
   });
 
   it.each([
     ["2001:db8:1:2:aaaa::1", "2001:db8:1:2:bbbb:cccc:dddd:eeee", "proxy:2001:db8:1:2"],
     ["2001:db8::1", "2001:db8::ffff:2", "proxy:2001:db8:0:0"],
-  ])("groups IPv6 addresses by /64 (%s, %s)", async (a, b, key) => {
+    ["2001:db8::1", "2001:0DB8:0000:0000:1::", "proxy:2001:db8:0:0"],
+    ["::1", "::", "proxy:0:0:0:0"],
+    ["192.0.2.1", "::ffff:192.0.2.1", "proxy:192.0.2.1"],
+  ])("gives %s and %s the same key", async (a, b, key) => {
     const limit = vi.fn(async (_options: { key: string }) => ({ success: true }));
     const env = makeEnv({ PROXY_IP_RATE_LIMITER: { limit } });
     await worker.fetch(makeRequest("/api/jira/proxy", "{}", { ip: a }), env);
@@ -159,9 +188,12 @@ describe("durable per-IP proxy limit", () => {
   it("fails closed when the binding is missing and open when it throws", async () => {
     const missing = makeEnv({ PROXY_IP_RATE_LIMITER: undefined as unknown as Env["PROXY_IP_RATE_LIMITER"] });
     expect((await worker.fetch(makeRequest("/api/jira/proxy", "{}"), missing)).status).toBe(503);
+    expect(findLog(collectLogs(consoleSpy), "ip_rate_limiter_binding_missing")).toBeDefined();
 
     const failing = makeEnv({ PROXY_IP_RATE_LIMITER: { limit: vi.fn().mockRejectedValue(new Error("unavailable")) } });
+    // 400 is the proxy handler rejecting "{}", so the request got past the limiter.
     expect((await worker.fetch(makeRequest("/api/jira/proxy", "{}"), failing)).status).toBe(400);
+    expect(findLog(collectLogs(consoleSpy), "ip_rate_limiter_failed")).toBeDefined();
   });
 });
 

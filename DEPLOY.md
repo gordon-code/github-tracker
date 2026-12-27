@@ -229,7 +229,7 @@ Proxy routes (`/api/proxy/*`, `/api/jira/proxy`) apply two Workers rate limit bi
 | `PROXY_IP_RATE_LIMITER` | Client IP (IPv6 grouped by /64) | 60 per 60 seconds |
 | `PROXY_RATE_LIMITER` | Session cookie | 10 per 10 seconds |
 
-If either binding is missing, proxy routes return **503**. Each `namespace` must be unique among the rate limits in your Cloudflare account.
+Each Worker isolate also keeps an in-memory limit of 60 requests per minute per exact IP, which rejects bursts before the bindings are called. If either binding is missing, proxy routes return **503**. Each `namespace` must be unique among the rate limits in your Cloudflare account.
 
 Every endpoint counts the body's bytes while reading and answers **413** as soon as its limit is passed: 256 KB for `/api/error-reporting`, 64 KB for `/api/csp-report` and `/api/jira/proxy`, and 16 KB for the other endpoints.
 
@@ -419,7 +419,7 @@ not (http.request.uri.path eq "/api/error-reporting")
 
 ### Rate Limiting Rules
 
-> **Note:** Cloudflare Free plan supports 1 unmanaged WAF rate limiting rule with a 10-second period (`60 requests per 10 seconds`) and a 10-second mitigation timeout (`Block for 10 seconds` on Free plan; `Block for 60 seconds` or longer on Pro and above). The Workers Rate Limiting Binding provides additional per-session rate limiting inside the Worker.
+> **Note:** Cloudflare Free plan supports 1 unmanaged WAF rate limiting rule with a 10-second period (`60 requests per 10 seconds`) and a 10-second mitigation timeout (`Block for 10 seconds` on Free plan; `Block for 60 seconds` or longer on Pro and above). The Worker adds its own per-IP and per-session limits on proxy routes (see [Proxy rate limits and body sizes](#proxy-rate-limits-and-body-sizes)).
 
 **Rule name:** Rate limit API proxy endpoints
 **Where:** Security → WAF → Rate Limiting Rules
