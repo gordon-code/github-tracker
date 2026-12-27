@@ -91,16 +91,25 @@ jobs:
         with:
           name: github-tracker-mcp
           path: ${{ runner.temp }}/github-tracker-mcp
-      # npm applies the manifest's publishConfig (registry, proxy, strict-ssl) to the request that
-      # carries the OIDC token, so a tampered tarball could leak it. Publishing the unpacked
-      # directory makes npm read the same package.json that was checked.
-      - name: Check the package manifest
+      # The tarball comes from a job that ran third-party code. npm applies its publishConfig
+      # (registry, proxy, strict-ssl) to the request that carries the OIDC token, and follows
+      # symlinks and .git/HEAD to fill in metadata, which could publish files from the runner.
+      # A new top-level file in the package must be added to the list here.
+      - name: Check the package
         env:
           MCP_TAG: ${{ needs.release-please.outputs.mcp_tag }}
         run: |
           mkdir "$RUNNER_TEMP/unpacked"
-          tar -xzf "$RUNNER_TEMP/github-tracker-mcp/${MCP_TAG/@/-}.tgz" -C "$RUNNER_TEMP/unpacked"
-          if ! jq -e '"\(.name)@\(.version)" == env.MCP_TAG and (has("publishConfig") | not)' "$RUNNER_TEMP/unpacked/package/package.json"; then
+          cd "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/github-tracker-mcp/${MCP_TAG/@/-}.tgz"
+          unexpected="$(find . ! -type f ! -type d -o \
+            ! -path . ! -path ./package ! -path ./package/package.json ! -path ./package/README.md \
+            ! -path ./package/LICENSE ! -path ./package/dist ! -path './package/dist/*')"
+          if [[ -n "$unexpected" ]]; then
+            printf 'Unexpected package contents: %q\n' "$unexpected" >&2
+            exit 1
+          fi
+          if ! jq -e '"\(.name)@\(.version)" == env.MCP_TAG and (has("publishConfig") | not)' package/package.json; then
             printf 'package.json must describe %s and must not set publishConfig\n' "$MCP_TAG" >&2
             exit 1
           fi
