@@ -13,6 +13,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     SEAL_KEY: "dGVzdC1zZWFsLWtleQ==",
     TURNSTILE_SECRET_KEY: "test-turnstile-secret",
     PROXY_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
+    PROXY_IP_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
     ...overrides,
   };
 }
@@ -723,7 +724,7 @@ describe("Worker OAuth endpoint", () => {
       expect(ctLog!.entry.content_type).toBe("text/plain");
     });
 
-    it("logs token_exchange_json_parse_failed for malformed JSON body", async () => {
+    it("logs token_exchange_body_rejected for malformed JSON body", async () => {
       const req = new Request("https://gh.gordoncode.dev/api/oauth/token", {
         method: "POST",
         headers: {
@@ -736,10 +737,11 @@ describe("Worker OAuth endpoint", () => {
       await worker.fetch(req, makeEnv());
 
       const logs = collectLogs(consoleSpy);
-      const parseLog = findLog(logs, "token_exchange_json_parse_failed");
+      const parseLog = findLog(logs, "token_exchange_body_rejected");
       expect(parseLog).toBeDefined();
       expect(parseLog!.level).toBe("warn");
-      expect(typeof parseLog!.entry.error).toBe("string");
+      expect(parseLog!.entry.code).toBe("invalid_request");
+      expect(JSON.stringify(logs)).not.toContain("not-valid-json");
     });
 
     it("logs token_exchange_missing_code when code field is absent", async () => {

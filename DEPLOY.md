@@ -218,7 +218,20 @@ The OAuth App access token is a permanent credential (no expiry). It is stored i
 
 ### Tunnel Endpoint Security
 
-The two tunnel endpoints (`/api/error-reporting` and `/api/csp-report`) receive untrusted browser data and forward it to Sentry. They are hardened with layered fail-fast guards (IP rate limit → Origin check → DSN validation). See `hack/docs/security-runbook.md` for the full threat model, per-endpoint rate limit values, Origin check behavior, CSP field sanitization details, Content-Length pre-check semantics, and fan-out amplification analysis.
+The two tunnel endpoints (`/api/error-reporting` and `/api/csp-report`) receive untrusted browser data and forward it to Sentry. They are hardened with layered fail-fast guards (Origin check → IP rate limit → size-limited body read → DSN validation). See `hack/docs/security-runbook.md` for the full threat model, per-endpoint rate limit values, Origin check behavior, CSP field sanitization details, Content-Length pre-check semantics, and fan-out amplification analysis.
+
+### Proxy rate limits and body sizes
+
+Proxy routes (`/api/proxy/*`, `/api/jira/proxy`) apply two Workers rate limit bindings, both declared in `cloudflare.config.ts` and created by the deploy:
+
+| Binding | Key | Limit |
+|---------|-----|-------|
+| `PROXY_IP_RATE_LIMITER` | Client IP (IPv6 grouped by /64) | 60 per 60 seconds |
+| `PROXY_RATE_LIMITER` | Session cookie | 10 per 10 seconds |
+
+If either binding is missing, proxy routes return **503**. Each `namespace` must be unique among the rate limits in your Cloudflare account.
+
+Every endpoint counts the body's bytes while reading and answers **413** as soon as its limit is passed: 256 KB for `/api/error-reporting`, 64 KB for `/api/csp-report` and `/api/jira/proxy`, and 16 KB for the other endpoints.
 
 ### Static landing & privacy pages and `/app` entry route
 

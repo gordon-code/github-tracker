@@ -16,6 +16,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     SEAL_KEY: "dGVzdC1zZWFsLWtleQ==",
     TURNSTILE_SECRET_KEY: "test-turnstile-secret",
     PROXY_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
+    PROXY_IP_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
     ...overrides,
   };
 }
@@ -253,7 +254,6 @@ describe("Sentry tunnel (/api/error-reporting)", () => {
     const sizeLog = findLog(logs, "sentry_tunnel_payload_too_large");
     expect(sizeLog).toBeDefined();
     expect(sizeLog!.level).toBe("warn");
-    expect(sizeLog!.entry.body_length).toBe(256 * 1024 + 1);
   });
 
   it("allows body at exactly the size limit", async () => {

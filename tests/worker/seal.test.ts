@@ -20,6 +20,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     SEAL_KEY: TEST_SEAL_KEY,
     TURNSTILE_SECRET_KEY: "test-turnstile-secret",
     PROXY_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
+    PROXY_IP_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: true }) },
     // Seal endpoint never touches KV; a stub satisfies the Env type shape.
     CREDENTIAL_NONCE_KV: { get: vi.fn(), put: vi.fn() },
     ...overrides,
