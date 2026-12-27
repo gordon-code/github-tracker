@@ -178,10 +178,15 @@ describe("LoginPage — OAuth view (default)", () => {
   });
 
   it("keeps the stored state and verifier matched to the last of two quick clicks", async () => {
+    const digests = vi.spyOn(crypto.subtle, "digest");
     const user = userEvent.setup();
     render(() => <LoginPage />);
     await user.dblClick(screen.getByText("Sign in with GitHub"));
-    await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
+    // Each click navigates once its own digest resolves, so wait for both before comparing
+    await waitFor(() => expect(digests).toHaveBeenCalledTimes(2));
+    await Promise.all(digests.mock.results.map((result) => result.value as Promise<ArrayBuffer>));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    digests.mockRestore();
 
     const url = new URL(window.location.href);
     const verifier = sessionStorage.getItem("github-tracker:oauth-code-verifier")!;
