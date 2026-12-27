@@ -177,15 +177,26 @@ describe("LoginPage — OAuth view (default)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("keeps the stored state and verifier matched to the last of two quick clicks", async () => {
-    const digests = vi.spyOn(crypto.subtle, "digest");
+  it("keeps the stored state and verifier matched to the last navigation after two quick clicks", async () => {
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const release: (() => void)[] = [];
+    const digests = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (algorithm, data) => {
+      const gate = new Promise<void>((resolve) => { release.push(resolve); });
+      const hash = await realDigest(algorithm, data);
+      await gate;
+      return hash;
+    });
     const user = userEvent.setup();
     render(() => <LoginPage />);
     await user.dblClick(screen.getByText("Sign in with GitHub"));
-    // Each click navigates once its own digest resolves, so wait for both before comparing
-    await waitFor(() => expect(digests).toHaveBeenCalledTimes(2));
-    await Promise.all(digests.mock.results.map((result) => result.value as Promise<ArrayBuffer>));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(release).toHaveLength(2);
+
+    // Finish the clicks in reverse, so values stored before the digest would belong to the wrong one
+    release[1]();
+    await waitFor(() => expect(window.location.href).toContain("https://github.com/login/oauth/authorize"));
+    const secondClickUrl = window.location.href;
+    release[0]();
+    await waitFor(() => expect(window.location.href).not.toBe(secondClickUrl));
     digests.mockRestore();
 
     const url = new URL(window.location.href);
