@@ -63,16 +63,22 @@ jobs:
       - run: pnpm --filter github-tracker-mcp run build
       - run: pnpm --filter github-tracker-mcp test
       - run: cd mcp && pnpm pack
-      # Unpacked under mcp/ so the server finds its dependencies in mcp/node_modules.
+      # Unpacked outside the repo and linked only to the dependencies its package.json declares, so
+      # an undeclared one fails here as it would for a user.
       - name: Check that the packed server starts
         working-directory: mcp
         run: |
-          mkdir packed
-          tar -xzf github-tracker-mcp-*.tgz -C packed
-          bin="$(jq -r '.bin["github-tracker-mcp"]' packed/package/package.json)"
+          mkdir "$RUNNER_TEMP/packed"
+          tar -xzf github-tracker-mcp-*.tgz -C "$RUNNER_TEMP/packed"
+          package="$RUNNER_TEMP/packed/package"
+          jq -r '.dependencies | keys[]' "$package/package.json" | while read -r dependency; do
+            mkdir -p "$(dirname "$package/node_modules/$dependency")"
+            ln -s "$PWD/node_modules/$dependency" "$package/node_modules/$dependency"
+          done
+          bin="$(jq -r '.bin["github-tracker-mcp"]' "$package/package.json")"
           request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
           # The server keeps running after it replies, so `timeout` stops it.
-          reply="$(timeout 10 node "packed/package/$bin" <<< "$request" || true)"
+          reply="$(timeout 10 node "$package/$bin" <<< "$request" || true)"
           if ! jq -e '.result.serverInfo.name == "github-tracker"' <<< "$reply"; then
             printf 'The packed server did not answer an initialize request\n' >&2
             exit 1
@@ -107,8 +113,9 @@ jobs:
           path: ${{ runner.temp }}/github-tracker-mcp
       # The tarball comes from a job that ran third-party code. npm applies its publishConfig
       # (registry, proxy, strict-ssl) to the request that carries the OIDC token, and follows
-      # symlinks and .git/HEAD to fill in metadata, which could publish files from the runner.
-      # A new top-level file in the package must be added to the list here.
+      # symlinks and .git/HEAD to fill in metadata, which could publish files from the runner. It
+      # also obeys ignore files, which could leave out dist/index.js.
+      # A new file in the package must be added to the list here.
       - name: Check the package
         env:
           MCP_TAG: ${{ needs.release-please.outputs.mcp_tag }}
@@ -118,7 +125,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/github-tracker-mcp/${MCP_TAG/@/-}.tgz"
           unexpected="$(find . ! -type f ! -type d -o \
             ! -path . ! -path ./package ! -path ./package/package.json ! -path ./package/README.md \
-            ! -path ./package/LICENSE ! -path ./package/dist ! -path './package/dist/*')"
+            ! -path ./package/LICENSE ! -path ./package/dist ! -path ./package/dist/index.js)"
           if [[ -n "$unexpected" ]]; then
             printf 'Unexpected package contents: %q\n' "$unexpected" >&2
             exit 1
