@@ -1412,6 +1412,14 @@ export default function DashboardPage() {
       if (auth?.siteUrl) updateJiraConfig({ siteUrl: auth.siteUrl });
     }
 
+    // Load the Jira tab's chunk ahead of the first click, so opening the tab
+    // doesn't depend on the network at that moment.
+    if (config.jira?.enabled) {
+      import("./JiraAssignedTab").catch(() => {
+        console.warn("[dashboard] Jira tab chunk preload failed");
+      });
+    }
+
     // Immediate Jira fetch on mount — the deferred lastRefreshAt effect only
     // fires on the NEXT poll, leaving a gap where jiraIssues may be empty.
     if (config.jira?.enabled && isJiraAuthenticated()) {

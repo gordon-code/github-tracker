@@ -634,6 +634,27 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     }
   });
 
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])("with Jira enabled: %s, loads the unopened Jira tab in the background %i time(s)", async (enabled, loads) => {
+    const loadJiraTab = vi.fn(() => ({ default: () => null }));
+    vi.doMock("../../../src/app/components/dashboard/JiraAssignedTab", loadJiraTab);
+    const mockSearchJql = vi.fn().mockResolvedValue({ issues: [], maxResults: 100, startAt: 0 });
+
+    const { DashboardPage: FreshDashboard, freshConfig } = await setupJiraDedupeMocks(mockSearchJql);
+    freshConfig.updateJiraConfig({ enabled });
+
+    const { unmount } = render(() => <FreshDashboard />);
+    try {
+      await new Promise((r) => setTimeout(r, 50));
+      expect(loadJiraTab).toHaveBeenCalledTimes(loads);
+    } finally {
+      unmount();
+      vi.doUnmock("../../../src/app/components/dashboard/JiraAssignedTab");
+    }
+  });
+
   it("discards stale-scope issues and re-runs fetchJiraAssigned for the new scope when scope changes while a Jira fetch is in flight", async () => {
     let resolveFirstFetch!: (value: { issues: unknown[]; maxResults: number; startAt: number }) => void;
     let resolveSecondFetch!: (value: { issues: unknown[]; maxResults: number; startAt: number }) => void;
