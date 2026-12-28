@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.4](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.3...github-tracker@0.4.4) (2026-12-28)
+
+
+### Performance
+
+* **dashboard:** load the Jira tab on demand ([#229](https://github.com/gordon-code/github-tracker/issues/229)) ([f28d38b](https://github.com/gordon-code/github-tracker/commit/f28d38b26f6456dc59574503378e609cd3a8c2c1))
+
 ## [0.4.3](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.2...github-tracker@0.4.3) (2026-12-27)
 
 
