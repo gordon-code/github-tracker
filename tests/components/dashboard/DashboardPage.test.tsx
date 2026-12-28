@@ -168,8 +168,11 @@ describe("hot poll terminal PR splice logic", () => {
 // ── Jira duplicate-fetch deduplication on load ───────────────────────────────
 
 describe("DashboardPage — Jira load fetch deduplication", () => {
+  const JIRA_TAB_PATH = "../../../src/app/components/dashboard/JiraAssignedTab";
+
   afterEach(() => {
     vi.useRealTimers();
+    vi.doUnmock(JIRA_TAB_PATH);
     vi.resetModules();
   });
 
@@ -634,24 +637,51 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     }
   });
 
-  it.each([
-    [true, 1],
-    [false, 0],
-  ])("with Jira enabled: %s, loads the unopened Jira tab in the background %i time(s)", async (enabled, loads) => {
+  it("loads the unopened Jira tab in the background when Jira is enabled", async () => {
     const loadJiraTab = vi.fn(() => ({ default: () => null }));
-    vi.doMock("../../../src/app/components/dashboard/JiraAssignedTab", loadJiraTab);
-    const mockSearchJql = vi.fn().mockResolvedValue({ issues: [], maxResults: 100, startAt: 0 });
-
-    const { DashboardPage: FreshDashboard, freshConfig } = await setupJiraDedupeMocks(mockSearchJql);
-    freshConfig.updateJiraConfig({ enabled });
+    vi.doMock(JIRA_TAB_PATH, loadJiraTab);
+    const { DashboardPage: FreshDashboard } = await setupJiraDedupeMocks(vi.fn().mockResolvedValue({ issues: [] }));
 
     const { unmount } = render(() => <FreshDashboard />);
     try {
-      await new Promise((r) => setTimeout(r, 50));
-      expect(loadJiraTab).toHaveBeenCalledTimes(loads);
+      await vi.waitFor(() => expect(loadJiraTab).toHaveBeenCalledTimes(1), { timeout: 3000 });
     } finally {
       unmount();
-      vi.doUnmock("../../../src/app/components/dashboard/JiraAssignedTab");
+    }
+  });
+
+  it("does not load the Jira tab when Jira is disabled", async () => {
+    const loadJiraTab = vi.fn(() => ({ default: () => null }));
+    vi.doMock(JIRA_TAB_PATH, loadJiraTab);
+    const { DashboardPage: FreshDashboard, freshConfig } = await setupJiraDedupeMocks(vi.fn());
+    freshConfig.updateJiraConfig({ enabled: false });
+
+    const { unmount } = render(() => <FreshDashboard />);
+    try {
+      await vi.dynamicImportSettled();
+      expect(loadJiraTab).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("keeps the dashboard usable when the background load of the Jira tab fails", async () => {
+    vi.doMock(JIRA_TAB_PATH, () => {
+      throw new Error("chunk unavailable");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { DashboardPage: FreshDashboard } = await setupJiraDedupeMocks(vi.fn().mockResolvedValue({ issues: [] }));
+
+    const { unmount, getByRole } = render(() => <FreshDashboard />);
+    try {
+      await vi.waitFor(
+        () => expect(warn).toHaveBeenCalledWith("[dashboard] Jira tab chunk preload failed"),
+        { timeout: 3000 },
+      );
+      expect(getByRole("tab", { name: /^Issues/ })).toBeDefined();
+    } finally {
+      unmount();
+      warn.mockRestore();
     }
   });
 
