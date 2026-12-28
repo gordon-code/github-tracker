@@ -2441,7 +2441,7 @@ describe("DashboardPage — tabCounts applies filterPreset", () => {
       render(() => <DashboardPage />);
 
       await waitFor(() => expect(searchJql).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(screen.getAllByText(/NEW-1/).length).toBeGreaterThan(0));
+      await screen.findAllByText(/NEW-1/, {}, { timeout: 3000 });
       expect(screen.queryByText(/OLD-1/)).toBeNull();
       expect(authStore.clearJiraAuth).not.toHaveBeenCalled();
     });

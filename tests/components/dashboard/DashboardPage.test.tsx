@@ -168,8 +168,11 @@ describe("hot poll terminal PR splice logic", () => {
 // ── Jira duplicate-fetch deduplication on load ───────────────────────────────
 
 describe("DashboardPage — Jira load fetch deduplication", () => {
+  const JIRA_TAB_PATH = "../../../src/app/components/dashboard/JiraAssignedTab";
+
   afterEach(() => {
     vi.useRealTimers();
+    vi.doUnmock(JIRA_TAB_PATH);
     vi.resetModules();
   });
 
@@ -595,22 +598,94 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     }
   });
 
-  it("discards stale-scope issues and re-runs fetchJiraAssigned for the new scope when scope changes while a Jira fetch is in flight", async () => {
-    const makeJiraIssue = (id: string, key: string, summary: string) => ({
-      id,
-      key,
-      fields: {
-        summary,
-        status: { name: "To Do", statusCategory: { key: "new", name: "To Do" } },
-        priority: { name: "High", id: "2" },
-        assignee: { displayName: "Test User" },
-        project: { key: "PROJ", name: "Project" },
-        updated: "2026-11-01T12:00:00.000+0000",
-        created: "2026-11-01T10:00:00.000+0000",
-        issuetype: { name: "Bug", subtask: false },
-      },
+  const makeJiraIssue = (id: string, key: string, summary: string) => ({
+    id,
+    key,
+    fields: {
+      summary,
+      status: { name: "To Do", statusCategory: { key: "new", name: "To Do" } },
+      priority: { name: "High", id: "2" },
+      assignee: { displayName: "Test User" },
+      project: { key: "PROJ", name: "Project" },
+      updated: "2026-11-01T12:00:00.000+0000",
+      created: "2026-11-01T10:00:00.000+0000",
+      issuetype: { name: "Bug", subtask: false },
+    },
+  });
+
+  it("shows a loading skeleton when the Jira tab is first opened, then its content", async () => {
+    const mockSearchJql = vi.fn().mockResolvedValue({
+      issues: [makeJiraIssue("101", "PROJ-1", "Assigned Issue")],
+      maxResults: 100,
+      startAt: 0,
     });
 
+    const { DashboardPage: FreshDashboard, freshView } = await setupJiraDedupeMocks(mockSearchJql);
+    freshView.setAllExpanded("jiraAssigned", true);
+
+    const { unmount, getByRole, queryByRole, findByText } = render(() => <FreshDashboard />);
+    try {
+      expect(queryByRole("status", { name: "Loading Jira issues" })).toBeNull();
+
+      fireEvent.click(getByRole("tab", { name: /Jira/ }));
+      expect(getByRole("status", { name: "Loading Jira issues" })).toBeDefined();
+
+      expect(await findByText("Assigned Issue", {}, { timeout: 3000 })).toBeDefined();
+      expect(queryByRole("status", { name: "Loading Jira issues" })).toBeNull();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("loads the unopened Jira tab in the background when Jira is enabled", async () => {
+    const loadJiraTab = vi.fn(() => ({ default: () => null }));
+    vi.doMock(JIRA_TAB_PATH, loadJiraTab);
+    const { DashboardPage: FreshDashboard } = await setupJiraDedupeMocks(vi.fn().mockResolvedValue({ issues: [] }));
+
+    const { unmount } = render(() => <FreshDashboard />);
+    try {
+      await vi.waitFor(() => expect(loadJiraTab).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    } finally {
+      unmount();
+    }
+  });
+
+  it("does not load the Jira tab when Jira is disabled", async () => {
+    const loadJiraTab = vi.fn(() => ({ default: () => null }));
+    vi.doMock(JIRA_TAB_PATH, loadJiraTab);
+    const { DashboardPage: FreshDashboard, freshConfig } = await setupJiraDedupeMocks(vi.fn());
+    freshConfig.updateJiraConfig({ enabled: false });
+
+    const { unmount } = render(() => <FreshDashboard />);
+    try {
+      await vi.dynamicImportSettled();
+      expect(loadJiraTab).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("keeps the dashboard usable when the background load of the Jira tab fails", async () => {
+    vi.doMock(JIRA_TAB_PATH, () => {
+      throw new Error("chunk unavailable");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { DashboardPage: FreshDashboard } = await setupJiraDedupeMocks(vi.fn().mockResolvedValue({ issues: [] }));
+
+    const { unmount, getByRole } = render(() => <FreshDashboard />);
+    try {
+      await vi.waitFor(
+        () => expect(warn).toHaveBeenCalledWith("[dashboard] Jira tab chunk preload failed"),
+        { timeout: 3000 },
+      );
+      expect(getByRole("tab", { name: /^Issues/ })).toBeDefined();
+    } finally {
+      unmount();
+      warn.mockRestore();
+    }
+  });
+
+  it("discards stale-scope issues and re-runs fetchJiraAssigned for the new scope when scope changes while a Jira fetch is in flight", async () => {
     let resolveFirstFetch!: (value: { issues: unknown[]; maxResults: number; startAt: number }) => void;
     let resolveSecondFetch!: (value: { issues: unknown[]; maxResults: number; startAt: number }) => void;
     const mockSearchJql = vi
@@ -632,8 +707,11 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     freshView.updateViewState({ lastActiveTab: "jiraAssigned" });
     freshView.setAllExpanded("jiraAssigned", true);
 
-    const { unmount, queryByText } = render(() => <FreshDashboard />);
+    const { unmount, queryByText, findByRole } = render(() => <FreshDashboard />);
     try {
+      // The tab's own spinner (not the chunk skeleton) proves the tab is mounted for the checks below
+      await findByRole("status", { name: "Loading Jira issues..." }, { timeout: 3000 });
+
       // Mount fetch is in flight for default "assigned" scope
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
       expect(mockSearchJql.mock.calls[0][0]).toContain("assignee = currentUser()");
@@ -681,10 +759,10 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     freshView.updateViewState({ lastActiveTab: "jiraAssigned" });
     freshView.setAllExpanded("jiraAssigned", true);
 
-    const { unmount, queryByRole } = render(() => <FreshDashboard />);
+    const { unmount, queryByRole, findByRole } = render(() => <FreshDashboard />);
     try {
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
-      expect(queryByRole("status")).not.toBeNull();
+      await findByRole("status", { name: "Loading Jira issues..." }, { timeout: 3000 });
 
       // Switch scope while in-flight, and switch authMethod to "token" (no email -> createJiraClient returns null)
       freshView.setTabFilter("jiraAssigned", "scope", "reported");

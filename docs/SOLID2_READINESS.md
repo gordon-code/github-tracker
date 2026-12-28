@@ -2,7 +2,7 @@
 
 This document tracks what it would take to move GitHub Tracker from SolidJS 1.9 to Solid 2.0. It is **curated by hand**: [`scripts/solid2-inventory.sh`](../scripts/solid2-inventory.sh) prints the raw numbers, but its output is never written into this file automatically. Re-run the script (see [Re-running the inventory](#re-running-the-inventory)) and update the tables below when the codebase or the ecosystem changes.
 
-**Decision: no-go for now.** Solid 2.0 and most of the ecosystem are stable, and a deeper 2026-12-22 audit closed the previously unverified API, Kobalte, Router, Sentry, bundle-size, v1 EOL, and framework-alternative questions. These blockers remain: `@solidjs/testing-library` 1.0 is still a release candidate (`1.0.0-rc.2`), third-party measurements put Solid 2 (with Router 2 on a routed app) at roughly **+8–12 KB gzip** (breaking the `scripts/bundle-baseline.json` ratchet of `59,386 B ± 512 B` and possibly our `68 KB` boot cap), `@sentry/solid/solid2` is still labeled Alpha, and post-GA patch churn is high (`@solidjs/signals@2.0.6` landed 33+ fixes on 2026-12-20; `@kobalte/core@2.1.1` landed 33 fixes on 2026-12-14). Meanwhile Solid 1.9.x has **no announced EOL date** and remains actively maintained. No migration work has started and nothing in `src/` has been changed for Solid 2.
+**Decision: no-go for now.** Solid 2.0 and most of the ecosystem are stable, and a deeper 2026-12-22 audit closed the previously unverified API, Kobalte, Router, Sentry, bundle-size, v1 EOL, and framework-alternative questions. These blockers remain: `@solidjs/testing-library` 1.0 is still a release candidate (`1.0.0-rc.2`), third-party measurements put Solid 2 (with Router 2 on a routed app) at roughly **+8–12 KB gzip** (breaking the `scripts/bundle-baseline.json` ratchet of `58,966 B` + `512 B` and possibly our `68 KB` boot cap), `@sentry/solid/solid2` is still labeled Alpha, and post-GA patch churn is high (`@solidjs/signals@2.0.6` landed 33+ fixes on 2026-12-20; `@kobalte/core@2.1.1` landed 33 fixes on 2026-12-14). Meanwhile Solid 1.9.x has **no announced EOL date** and remains actively maintained. No migration work has started and nothing in `src/` has been changed for Solid 2.
 
 ## Status snapshot
 
@@ -56,7 +56,7 @@ Counts come from `scripts/solid2-inventory.sh` over `src/` (`*.ts` and `*.tsx`) 
 | `createComputed` | 0 | 0 | `createMemo`, split `createEffect`, or function-form `createSignal(fn)` | Not used. |
 | `createMutable` | 0 | 0 | `createStore` with draft setters | Not used. |
 | `reconcile(` | 19 | 2 | Applied inside a draft setter: `reconcile(next, "id")(draft.items)` | 17 of the 19 lines are Solid's `reconcile` in `DashboardPage.tsx`; the 2 in `lib/field-persistence.ts` are a **local function**. Verified in `04-stores.md` & `2.0.6`: `ReconcileOptions` (`{ key: "id", merge: true }`) is removed, merge is always on, 2nd arg is key string/fn (default `"id"`) or `null` (positional), and the returned fn mutates in place (`void`). |
-| `<Suspense` | 3 | 3 | `<Loading fallback={...}>` | `App.tsx` wraps the router (lazy route components); `DashboardPage.tsx` and `CustomTabsSection.tsx` wrap the lazily loaded `CustomTabModal`. |
+| `<Suspense` | 4 | 3 | `<Loading fallback={...}>` | `App.tsx` wraps the router (lazy route components); `DashboardPage.tsx` and `CustomTabsSection.tsx` wrap the lazily loaded `CustomTabModal`; `DashboardPage.tsx` also wraps the lazily loaded `JiraAssignedTab`. |
 | `ErrorBoundary` | 4 | 2 | `<Errored fallback={(error) => ...}>` | `App.tsx` and one comment in `lib/chunk-reload.ts`. Fallback receives an error **accessor** (`error()`); unwrap before passing to `reportBoundaryError` / `handleRouteError`, and deduplicate with `@sentry/solid/solid2`'s `configureClientErrors`. |
 | `<For` | 55 | 32 | Single `<For>`; default (keyed) mode matches 1.x `For` | Default receives `(item, indexAccessor)`. Mostly a no-op migration. |
 | `<Index` | 3 | 1 | `<For keyed={false}>` | Only `RepoSelector.tsx`. Verified in `MIGRATION.md`: `keyed={false}` receives `(itemAccessor, numericIndex)` (matches 1.x `Index`); key-function mode `keyed={(item) => key}` receives `(itemAccessor, indexAccessor)`. |
@@ -132,7 +132,7 @@ These are the places where a mechanical rewrite is most likely to change behavio
 - Barq's JS Framework Benchmark app (author-run): roughly `+8 KB gzip`.
 - AheadKit's 5-page routed SPA (single author-run demo): `15.38 → 27.70 KB gzip` (`+12.3 KB`) with Router 2, whose ~19.8 KB (pre-gzip) `query`/form-action file ships even when unused.
 
-`pnpm bundle:report` currently measures combined initial boot JS at `58,139 B`, against the `59,386 B ± 512 B` ratchet in `scripts/bundle-baseline.json` and the `68 KB` (`69,632 B`) cap. Growth of 8–12 KB breaks the ratchet, and the top of that range exceeds the cap by under 1 KB. The `DashboardPage` chunk is tighter still, at `68,334 B` against its own `69,632 B` cap, so growth from Kobalte 2 in that chunk could fail CI independently of boot size.
+`pnpm bundle:report` currently measures combined initial boot JS at about `58,970 B` in CI, against the `58,966 B` + `512 B` ratchet in `scripts/bundle-baseline.json` and the `68 KB` (`69,632 B`) cap. Growth of 8–12 KB breaks the ratchet, and the top of that range exceeds the cap by about 1.6 KB. The `DashboardPage` chunk is tighter still, at about `62,400 B` against its own `69,632 B` cap, so growth from Kobalte 2 in that chunk could fail CI independently of boot size.
 
 ## Dependency blockers
 
@@ -179,7 +179,7 @@ Move to a migration branch when all of these hold (or a v1 EOL trigger above for
 2. `@kobalte/core` 2.x is stable and breaking changes for our 6 primitives are reviewed. **Met** (actionable list documented above; watch `2.1.x` stabilization).
 3. `@solidjs/testing-library` 1.0 is stable GA, or the team explicitly accepts either running on the RC or replacing it with a small local wrapper over `@solidjs/web`'s `render()` + `@testing-library/dom`. **Not met (`1.0.0-rc.2`).**
 4. `@sentry/solid/solid2` exits Alpha (or passes a spike with our lazy facade and a stubbed/staging DSN). **Not met (Alpha, spike not run).**
-5. `pnpm bundle:report` on a throwaway Solid 2 worktree spike measures exact combined boot JS against the `68 KB` cap and `scripts/bundle-baseline.json` (`59,386 B ± 512 B`) — either passing or informing an explicit budget revision. **Not done.**
+5. `pnpm bundle:report` on a throwaway Solid 2 worktree spike measures exact combined boot JS against the `68 KB` cap and `scripts/bundle-baseline.json` (`58,966 B` + `512 B`) — either passing or informing an explicit budget revision. **Not done.**
 
 The current result is **no-go** because of criteria 1 (churn), 3, 4, and 5.
 
