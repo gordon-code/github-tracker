@@ -2,7 +2,7 @@
 
 This document tracks what it would take to move GitHub Tracker from SolidJS 1.9 to Solid 2.0. It is **curated by hand**: [`scripts/solid2-inventory.sh`](../scripts/solid2-inventory.sh) prints the raw numbers, but its output is never written into this file automatically. Re-run the script (see [Re-running the inventory](#re-running-the-inventory)) and update the tables below when the codebase or the ecosystem changes.
 
-**Decision: no-go for now.** Solid 2.0 and most of the ecosystem are stable, and a deeper 2026-12-22 audit closed the previously unverified API, Kobalte, Router, Sentry, bundle-size, v1 EOL, and framework-alternative questions. These blockers remain: `@solidjs/testing-library` 1.0 is still a release candidate (`1.0.0-rc.2`), third-party measurements put Solid 2 (with Router 2 on a routed app) at roughly **+8–12 KB gzip** (breaking the `scripts/bundle-baseline.json` ratchet of `59,386 B ± 512 B` and possibly our `68 KB` boot cap), `@sentry/solid/solid2` is still labeled Alpha, and post-GA patch churn is high (`@solidjs/signals@2.0.6` landed 33+ fixes on 2026-12-20; `@kobalte/core@2.1.1` landed 33 fixes on 2026-12-14). Meanwhile Solid 1.9.x has **no announced EOL date** and remains actively maintained. No migration work has started and nothing in `src/` has been changed for Solid 2.
+**Decision: no-go for now.** Solid 2.0 and most of the ecosystem are stable, and a deeper 2026-12-22 audit closed the previously unverified API, Kobalte, Router, Sentry, bundle-size, v1 EOL, and framework-alternative questions. These blockers remain: `@solidjs/testing-library` 1.0 is still a release candidate (`1.0.0-rc.2`), third-party measurements put Solid 2 (with Router 2 on a routed app) at roughly **+8–12 KB gzip** (breaking the `scripts/bundle-baseline.json` ratchet of `58,966 B` + `512 B` and possibly our `68 KB` boot cap), `@sentry/solid/solid2` is still labeled Alpha, and post-GA patch churn is high (`@solidjs/signals@2.0.6` landed 33+ fixes on 2026-12-20; `@kobalte/core@2.1.1` landed 33 fixes on 2026-12-14). Meanwhile Solid 1.9.x has **no announced EOL date** and remains actively maintained. No migration work has started and nothing in `src/` has been changed for Solid 2.
 
 ## Status snapshot
 
@@ -179,7 +179,7 @@ Move to a migration branch when all of these hold (or a v1 EOL trigger above for
 2. `@kobalte/core` 2.x is stable and breaking changes for our 6 primitives are reviewed. **Met** (actionable list documented above; watch `2.1.x` stabilization).
 3. `@solidjs/testing-library` 1.0 is stable GA, or the team explicitly accepts either running on the RC or replacing it with a small local wrapper over `@solidjs/web`'s `render()` + `@testing-library/dom`. **Not met (`1.0.0-rc.2`).**
 4. `@sentry/solid/solid2` exits Alpha (or passes a spike with our lazy facade and a stubbed/staging DSN). **Not met (Alpha, spike not run).**
-5. `pnpm bundle:report` on a throwaway Solid 2 worktree spike measures exact combined boot JS against the `68 KB` cap and `scripts/bundle-baseline.json` (`59,386 B ± 512 B`) — either passing or informing an explicit budget revision. **Not done.**
+5. `pnpm bundle:report` on a throwaway Solid 2 worktree spike measures exact combined boot JS against the `68 KB` cap and `scripts/bundle-baseline.json` (`58,966 B` + `512 B`) — either passing or informing an explicit budget revision. **Not done.**
 
 The current result is **no-go** because of criteria 1 (churn), 3, 4, and 5.
 
