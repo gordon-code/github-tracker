@@ -132,7 +132,7 @@ These are the places where a mechanical rewrite is most likely to change behavio
 - Barq's JS Framework Benchmark app (author-run): roughly `+8 KB gzip`.
 - AheadKit's 5-page routed SPA (single author-run demo): `15.38 → 27.70 KB gzip` (`+12.3 KB`) with Router 2, whose ~19.8 KB (pre-gzip) `query`/form-action file ships even when unused.
 
-`pnpm bundle:report` currently measures combined initial boot JS at `58,139 B`, against the `59,386 B ± 512 B` ratchet in `scripts/bundle-baseline.json` and the `68 KB` (`69,632 B`) cap. Growth of 8–12 KB breaks the ratchet, and the top of that range exceeds the cap by under 1 KB. The `DashboardPage` chunk is tighter still, at `68,334 B` against its own `69,632 B` cap, so growth from Kobalte 2 in that chunk could fail CI independently of boot size.
+`pnpm bundle:report` currently measures combined initial boot JS at about `58,970 B` in CI, against the `58,966 B` + `512 B` ratchet in `scripts/bundle-baseline.json` and the `68 KB` (`69,632 B`) cap. Growth of 8–12 KB breaks the ratchet, and the top of that range exceeds the cap by under 1 KB. The `DashboardPage` chunk is tighter still, at about `62,400 B` against its own `69,632 B` cap, so growth from Kobalte 2 in that chunk could fail CI independently of boot size.
 
 ## Dependency blockers
 
