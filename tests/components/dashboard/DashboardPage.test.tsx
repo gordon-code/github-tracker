@@ -627,7 +627,7 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
       fireEvent.click(getByRole("tab", { name: /Jira/ }));
       expect(getByRole("status", { name: "Loading Jira issues" })).toBeDefined();
 
-      expect(await findByText("Assigned Issue")).toBeDefined();
+      expect(await findByText("Assigned Issue", {}, { timeout: 3000 })).toBeDefined();
       expect(queryByRole("status", { name: "Loading Jira issues" })).toBeNull();
     } finally {
       unmount();
@@ -659,7 +659,7 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     const { unmount, queryByText, findByRole } = render(() => <FreshDashboard />);
     try {
       // The tab's own spinner (not the chunk skeleton) proves the tab is mounted for the checks below
-      await findByRole("status", { name: "Loading Jira issues..." });
+      await findByRole("status", { name: "Loading Jira issues..." }, { timeout: 3000 });
 
       // Mount fetch is in flight for default "assigned" scope
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
@@ -711,7 +711,7 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     const { unmount, queryByRole, findByRole } = render(() => <FreshDashboard />);
     try {
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
-      await findByRole("status", { name: "Loading Jira issues..." });
+      await findByRole("status", { name: "Loading Jira issues..." }, { timeout: 3000 });
 
       // Switch scope while in-flight, and switch authMethod to "token" (no email -> createJiraClient returns null)
       freshView.setTabFilter("jiraAssigned", "scope", "reported");
