@@ -49,7 +49,6 @@ import { JiraApiError } from "../../services/jira-client";
 import { createJiraClient, mergeCustomFields, jiraJqlForScope } from "../../lib/jira-utils";
 import { JIRA_BULK_FETCH_MAX_KEYS, JIRA_SETTINGS_ACTION, type JiraIssue } from "../../../shared/jira-types";
 import { detectAndLookupJiraKeys } from "../../services/jira-keys";
-import JiraAssignedTab from "./JiraAssignedTab";
 import { updateRelaySnapshot } from "../../lib/mcp-relay";
 import { pushNotification, dismissNotificationBySource, getNotifications } from "../../lib/errors";
 import { pushApiErrors } from "../../lib/api-errors";
@@ -67,6 +66,7 @@ import { isGitHubApiOutage } from "../../services/github-status";
 import { isSecondaryRateLimited, isSecondaryRateLimitMessage } from "../../lib/secondary-rate-limit";
 import { canApprovePR, canMarkPRReady, formatCount, prSizeCategory, rateLimitCssClass, stripParenthetical } from "../../lib/format";
 import { mergeById, setsEqual } from "../../lib/collections";
+import SkeletonRows from "../shared/SkeletonRows";
 import { Tooltip } from "../shared/Tooltip";
 import { isIssueVisible, isPrVisible, isRunVisible, matchesActionsConclusionFilter } from "../../lib/filters";
 import { isUserInvolved } from "../../lib/grouping";
@@ -80,6 +80,7 @@ import { lazyWithReload } from "../../lib/chunk-reload";
 import type { CustomTab } from "../../stores/config";
 
 const CustomTabModal = lazyWithReload(() => import("../shared/CustomTabModal"));
+const JiraAssignedTab = lazyWithReload(() => import("./JiraAssignedTab"));
 
 // Hoisted to module scope — these are constant values (Zod schema defaults).
 const ISSUE_FILTER_DEFAULTS = IssueFiltersSchema.parse({});
@@ -2413,12 +2414,14 @@ export default function DashboardPage() {
                 />
               </Match>
               <Match when={activeTab() === "jiraAssigned"}>
-                <JiraAssignedTab
-                  issues={jiraIssues()}
-                  loading={jiraLoading()}
-                  siteUrl={config.jira?.siteUrl ?? ""}
-                  expired={!isJiraAuthenticated()}
-                />
+                <Suspense fallback={<SkeletonRows label="Loading Jira issues" />}>
+                  <JiraAssignedTab
+                    issues={jiraIssues()}
+                    loading={jiraLoading()}
+                    siteUrl={config.jira?.siteUrl ?? ""}
+                    expired={!isJiraAuthenticated()}
+                  />
+                </Suspense>
               </Match>
               <Match when={activeTab() === "actions" && config.enableActions}>
                 <ActionsTab

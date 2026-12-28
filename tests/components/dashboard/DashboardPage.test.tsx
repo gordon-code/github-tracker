@@ -595,22 +595,46 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     }
   });
 
-  it("discards stale-scope issues and re-runs fetchJiraAssigned for the new scope when scope changes while a Jira fetch is in flight", async () => {
-    const makeJiraIssue = (id: string, key: string, summary: string) => ({
-      id,
-      key,
-      fields: {
-        summary,
-        status: { name: "To Do", statusCategory: { key: "new", name: "To Do" } },
-        priority: { name: "High", id: "2" },
-        assignee: { displayName: "Test User" },
-        project: { key: "PROJ", name: "Project" },
-        updated: "2026-11-01T12:00:00.000+0000",
-        created: "2026-11-01T10:00:00.000+0000",
-        issuetype: { name: "Bug", subtask: false },
-      },
+  const makeJiraIssue = (id: string, key: string, summary: string) => ({
+    id,
+    key,
+    fields: {
+      summary,
+      status: { name: "To Do", statusCategory: { key: "new", name: "To Do" } },
+      priority: { name: "High", id: "2" },
+      assignee: { displayName: "Test User" },
+      project: { key: "PROJ", name: "Project" },
+      updated: "2026-11-01T12:00:00.000+0000",
+      created: "2026-11-01T10:00:00.000+0000",
+      issuetype: { name: "Bug", subtask: false },
+    },
+  });
+
+  it("shows a loading skeleton when the Jira tab is first opened, then its content", async () => {
+    const mockSearchJql = vi.fn().mockResolvedValue({
+      issues: [makeJiraIssue("101", "PROJ-1", "Assigned Issue")],
+      maxResults: 100,
+      startAt: 0,
     });
 
+    const { DashboardPage: FreshDashboard, freshView } = await setupJiraDedupeMocks(mockSearchJql);
+    freshView.setAllExpanded("jiraAssigned", true);
+
+    const { unmount, getByRole, queryByRole, findByText } = render(() => <FreshDashboard />);
+    try {
+      expect(queryByRole("status", { name: "Loading Jira issues" })).toBeNull();
+
+      fireEvent.click(getByRole("tab", { name: /Jira/ }));
+      expect(getByRole("status", { name: "Loading Jira issues" })).toBeDefined();
+
+      expect(await findByText("Assigned Issue")).toBeDefined();
+      expect(queryByRole("status", { name: "Loading Jira issues" })).toBeNull();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("discards stale-scope issues and re-runs fetchJiraAssigned for the new scope when scope changes while a Jira fetch is in flight", async () => {
     let resolveFirstFetch!: (value: { issues: unknown[]; maxResults: number; startAt: number }) => void;
     let resolveSecondFetch!: (value: { issues: unknown[]; maxResults: number; startAt: number }) => void;
     const mockSearchJql = vi
@@ -632,8 +656,11 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     freshView.updateViewState({ lastActiveTab: "jiraAssigned" });
     freshView.setAllExpanded("jiraAssigned", true);
 
-    const { unmount, queryByText } = render(() => <FreshDashboard />);
+    const { unmount, queryByText, findByRole } = render(() => <FreshDashboard />);
     try {
+      // The tab's own spinner (not the chunk skeleton) proves the tab is mounted for the checks below
+      await findByRole("status", { name: "Loading Jira issues..." });
+
       // Mount fetch is in flight for default "assigned" scope
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
       expect(mockSearchJql.mock.calls[0][0]).toContain("assignee = currentUser()");
@@ -681,10 +708,10 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     freshView.updateViewState({ lastActiveTab: "jiraAssigned" });
     freshView.setAllExpanded("jiraAssigned", true);
 
-    const { unmount, queryByRole } = render(() => <FreshDashboard />);
+    const { unmount, queryByRole, findByRole } = render(() => <FreshDashboard />);
     try {
       expect(mockSearchJql).toHaveBeenCalledTimes(1);
-      expect(queryByRole("status")).not.toBeNull();
+      await findByRole("status", { name: "Loading Jira issues..." });
 
       // Switch scope while in-flight, and switch authMethod to "token" (no email -> createJiraClient returns null)
       freshView.setTabFilter("jiraAssigned", "scope", "reported");
