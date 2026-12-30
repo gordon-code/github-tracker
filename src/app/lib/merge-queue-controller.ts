@@ -453,6 +453,9 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       dismissNotificationBySource(ACCESS_NOTIFICATION_SOURCE);
       lastFull = null;
       fullOwed = false;
+    } else if (!isCurrentClient()) {
+      lastFull = null;
+      if (full) fullOwed = true;
     }
     failures = failed ? failures + 1 : 0;
     schedule();

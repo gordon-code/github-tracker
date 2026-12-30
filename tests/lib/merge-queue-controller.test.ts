@@ -778,6 +778,11 @@ describe("outages, cooldowns and sign-out", () => {
     await flush();
     expect(m.membership).not.toHaveBeenCalled();
     expect(mergeQueueState.updatedAt).toBeNull();
+    // An immediate refresh with the new client is not swallowed by lastFull dedupe.
+    await refresh();
+    expect(m.discovery).toHaveBeenCalledTimes(2);
+    expect(m.membership).toHaveBeenCalledTimes(1);
+    expect(mergeQueueState.updatedAt).not.toBeNull();
   });
 
   it("does not re-poll viewer-enqueued PRs from a removed repo after a discovery error", async () => {
