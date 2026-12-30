@@ -24,10 +24,13 @@ function describeBadge(prId: number) {
       ? mergeQueueState.queues.find((q) => q.id === queueId)
       : undefined;
   const entry = queue?.entries.find((e) => e.prId === prId) ?? null;
-  const position = entry?.position ?? member.position;
-  if (position === null) return null;
+  // A holdover PR missing from a complete fetched queue keeps its badge for one tick
+  // without displaying a potentially colliding or outdated position number.
+  const missingFromCompleteQueue = Boolean(queue && !entry && queue.totalCount > 0 && queue.totalCount <= queue.entries.length);
+  const position = missingFromCompleteQueue ? null : (entry?.position ?? member.position);
+  if (!missingFromCompleteQueue && position === null) return null;
 
-  const total = queue && entry ? ` of ${queue.totalCount}` : "";
+  const total = queue && entry && queue.totalCount > 0 ? ` of ${queue.totalCount}` : "";
   const state = entry?.state ?? member.entryState;
   const trouble = state && getEntryTrouble(state, entry);
   const checks = entry?.checks;
@@ -36,11 +39,17 @@ function describeBadge(prId: number) {
     : checks && checks.total > 0
       ? `, ${checks.finished} of ${checks.total} checks finished`
       : "";
-  const url = queue?.url ?? member.url;
+  const url = (entry ? queue?.url : undefined) ?? member.url;
   return {
-    compactText: `Q${position}`,
-    text: trouble ? TROUBLE_TEXT[trouble].badge : total ? `Queue ${position}${total}` : `Queue #${position}`,
-    label: `Number ${position}${total} in the merge queue${details}`,
+    compactText: position !== null ? `Q${position}` : "Q",
+    text: trouble
+      ? TROUBLE_TEXT[trouble].badge
+      : position === null
+        ? "In queue"
+        : total
+          ? `Queue ${position}${total}`
+          : `Queue #${position}`,
+    label: position === null ? `In the merge queue${details}` : `Number ${position}${total} in the merge queue${details}`,
     color: trouble ? "badge-error" : "badge-info badge-outline",
     href: isSafeGitHubUrl(url) ? url : undefined,
   };

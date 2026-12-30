@@ -117,4 +117,59 @@ describe("MergeQueueBadge", () => {
     commit(null, rawMembership(103, null));
     expect(container.textContent).toBe("");
   });
+
+  it("omits the total count when the cached queue totalCount is invalidated (0)", () => {
+    const queueWithUnknownTotal = { ...mapMergeQueue(healthyQueue)!, totalCount: 0 };
+    commitMergeQueueState({
+      queues: [queueWithUnknownTotal],
+      members: { [prDbId(103)]: mapMembership(rawMembership(103, 3)) },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    render(() => <MergeQueueBadge prId={prDbId(103)} />);
+    expect(badge().textContent).toBe("Queue #3");
+    expect(badge().getAttribute("aria-label")).toBe("Number 3 in the merge queue, 15 of 17 checks finished");
+  });
+
+  it("shows 'In queue' / 'Q' and links to the PR when a holdover PR is missing from a complete fetched queue", () => {
+    // PR 101 left and PR 103 moved up to position 1; PR 101 is held over in members for one tick.
+    const completeQueue = rawQueue([rawEntry(103, 1)]);
+    commitMergeQueueState({
+      queues: [mapMergeQueue(completeQueue)!],
+      members: {
+        [prDbId(101)]: mapMembership(rawMembership(101, 1)),
+        [prDbId(103)]: mapMembership(rawMembership(103, 1)),
+      },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    const { unmount } = render(() => <MergeQueueBadge prId={prDbId(101)} />);
+    expect(badge().textContent).toBe("In queue");
+    expect(badge().getAttribute("aria-label")).toBe("In the merge queue");
+    expect(badge().getAttribute("href")).toBe("https://github.com/acme/widgets/pull/101");
+    unmount();
+
+    const { unmount: unmountCompact } = render(() => <MergeQueueBadge prId={prDbId(101)} compact />);
+    expect(badge().textContent).toBe("Q");
+    unmountCompact();
+  });
+
+  it("links to the PR instead of the queue when the PR is not in an incomplete fetched queue", () => {
+    const partialQueue = { ...mapMergeQueue(rawQueue([rawEntry(103, 1)]))!, totalCount: 130 };
+    commitMergeQueueState({
+      queues: [partialQueue],
+      members: { [prDbId(101)]: mapMembership(rawMembership(101, 120)) },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    render(() => <MergeQueueBadge prId={prDbId(101)} />);
+    expect(badge().textContent).toBe("Queue #120");
+    expect(badge().getAttribute("href")).toBe("https://github.com/acme/widgets/pull/101");
+  });
 });

@@ -254,7 +254,18 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
             if (member.entryState !== null && member.entryState !== entry.state) return false;
             return true;
           });
-          queues.push(freshEntries.length === prevQueue.entries.length ? prevQueue : { ...prevQueue, entries: freshEntries });
+          let maxPosition = 0;
+          for (const member of members.values()) {
+            if (member.inQueue && member.queueId === id && member.position !== null && member.position > maxPosition) {
+              maxPosition = member.position;
+            }
+          }
+          const totalCount = maxPosition > prevQueue.totalCount ? 0 : prevQueue.totalCount;
+          queues.push(
+            freshEntries.length === prevQueue.entries.length && totalCount === prevQueue.totalCount
+              ? prevQueue
+              : { ...prevQueue, totalCount, entries: freshEntries },
+          );
         } else {
           queues.push(prevQueue);
         }
@@ -303,6 +314,11 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const nodeIds = new Set(openPullRequests().map((pr) => pr.nodeId));
     const allRepos = deps.getRepos();
     const repoKeys = new Set(allRepos.map((repo) => repo.fullName.toLowerCase()));
+    const activeRepoKeys = new Set([...repoKeys, ...openPullRequests().map((pr) => pr.repoFullName.toLowerCase())]);
+    discoveryForbidden = new Set([...discoveryForbidden].filter((r) => repoKeys.has(r.toLowerCase())));
+    for (const key of membershipForbidden.keys()) {
+      if (!activeRepoKeys.has(key)) membershipForbidden.delete(key);
+    }
     lastFull = { at: Date.now(), login, nodeIds: new Set(nodeIds), repoKeys };
     fullOwed = false;
 

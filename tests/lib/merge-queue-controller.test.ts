@@ -434,6 +434,23 @@ describe("ticks", () => {
     await advance(30);
     expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(101))?.state).toBe("UNMERGEABLE");
   });
+
+  it("invalidates a cached queue totalCount when fresh membership shows a higher position", async () => {
+    prs = [pr(101), pr(103)];
+    github.set(101, rawMembership(101, 1));
+    github.set(103, rawMembership(103, 2));
+    m.queues.mockResolvedValueOnce(queuesOf([queue(rawQueue([rawEntry(101, 1), rawEntry(103, 2)]))]));
+    await refresh();
+    expect(mergeQueueState.queues[0].totalCount).toBe(2);
+
+    // Next tick: PR 103 moved to position 3 while queue details fail.
+    // Cached totalCount (2) is contradicted by position 3, so it must be invalidated (0).
+    github.set(103, rawMembership(103, 3));
+    m.queues.mockResolvedValueOnce(queuesOf([], { hadErrors: true }));
+    await advance(30);
+    expect(mergeQueueState.members[prDbId(103)].position).toBe(3);
+    expect(mergeQueueState.queues[0].totalCount).toBe(0);
+  });
 });
 
 describe("a pull request that leaves between the two requests", () => {
@@ -801,5 +818,19 @@ describe("outages, cooldowns and sign-out", () => {
     m.discovery.mockResolvedValueOnce(discoveryOf({ hadErrors: true }));
     await refresh();
     expect(requestedIds(1)).not.toContain(prNodeId(102));
+  });
+
+  it("clears the access warning when the only forbidden repo is removed and no repos remain eligible", async () => {
+    repos = [repo("acme/forbidden")];
+    prs = [];
+    m.discovery.mockResolvedValueOnce(discoveryOf({ forbiddenRepos: new Set(["acme/forbidden"]) }));
+    await refresh();
+    expect(m.push).toHaveBeenCalledTimes(1);
+    m.dismiss.mockClear();
+
+    // User removes acme/forbidden so no repos remain eligible for discovery.
+    repos = [];
+    await refresh();
+    expect(m.dismiss).toHaveBeenCalledWith("merge-queue-access");
   });
 });
