@@ -76,7 +76,9 @@ import { mergeActiveFilters } from "../../lib/tabFilters";
 import { RELEASES_URL, REPO_URL, USER_GUIDE_URL } from "../../lib/repo-links";
 import { isSafeGitHubUrl } from "../../lib/url";
 import { displayVersion } from "../../lib/version";
-import { lazyWithReload } from "../../lib/chunk-reload";
+import { lazyWithReload, withManagedChunkImport } from "../../lib/chunk-reload";
+import { resetMergeQueueState, setMergeQueueLoadFailed } from "../../stores/merge-queue";
+import type { createMergeQueueController } from "../../lib/merge-queue-controller";
 import type { CustomTab } from "../../stores/config";
 
 const CustomTabModal = lazyWithReload(() => import("../shared/CustomTabModal"));
@@ -446,6 +448,54 @@ function destroyCoordinators(): void {
     eventsCoord.destroy();
     if (_eventsCoordinator() === eventsCoord) _setEventsCoordinator(null);
   }
+  _mergeQueueLoadToken = null;
+  _mergeQueueLoadFailed = false;
+  _mergeQueueController?.destroy();
+  _mergeQueueController = null;
+}
+
+let _mergeQueueController: ReturnType<typeof createMergeQueueController> | null = null;
+/** Identifies the import() in flight; cleared on unmount and sign-out so a late one creates nothing. */
+let _mergeQueueLoadToken: symbol | null = null;
+let _mergeQueueLoadFailed = false;
+
+function loadMergeQueueController(): void {
+  const token = Symbol("merge-queue-load");
+  _mergeQueueLoadToken = token;
+  _mergeQueueLoadFailed = false;
+  // Managed: the badge is optional, so a missing chunk must not reload the page.
+  withManagedChunkImport(() => import("../../lib/merge-queue-controller"))
+    .then((mod: typeof import("../../lib/merge-queue-controller") | undefined) => {
+      if (_mergeQueueLoadToken !== token) return undefined;
+      // Vite resolves a cancelled preload with undefined instead of rejecting.
+      if (!mod) throw new Error("Merge queue chunk is missing");
+      _mergeQueueController = mod.createMergeQueueController({
+        getPullRequests: () => dashboardData.pullRequests,
+        getLogin: () => user()?.login ?? "",
+        getRepos: () => [
+          ...new Map([...config.selectedRepos, ...config.upstreamRepos].map((r) => [r.fullName.toLowerCase(), r])).values(),
+        ],
+        getPinnedPrIds: () =>
+          new Set(config.enableTracking ? viewState.trackedItems.filter((t) => t.type === "pullRequest").map((t) => t.id) : []),
+        getIntervalSec: () => config.hotPollInterval,
+        isLeader,
+      });
+      _mergeQueueLoadToken = null;
+      if (dashboardData.lastRefreshedAt) _mergeQueueController.onFullRefresh();
+      return undefined;
+    })
+    .catch((err: unknown) => {
+      if (_mergeQueueLoadToken !== token) return;
+      _mergeQueueLoadToken = null;
+      _mergeQueueLoadFailed = true;
+      console.warn("[dashboard] Merge queue chunk load failed:", err);
+      setMergeQueueLoadFailed();
+    });
+}
+
+function refreshMergeQueues(): void {
+  if (_mergeQueueController) _mergeQueueController.onFullRefresh();
+  else if (_mergeQueueLoadFailed) loadMergeQueueController();
 }
 
 function clearSessionDashboardState(): void {
@@ -454,6 +504,7 @@ function clearSessionDashboardState(): void {
   lastAppliedRemoteRefreshAt = 0;
   _targetedPushedEnrichmentDegraded = false;
   resetDashboardData();
+  resetMergeQueueState();
   setHasFetchedFresh(false);
   setJiraIssues([]);
   setJiraLoading(false);
@@ -1383,6 +1434,8 @@ export default function DashboardPage() {
       ));
     }
 
+    loadMergeQueueController();
+
     // Auto-sync orgs on dashboard load — picks up newly accessible orgs
     // after re-auth, scope changes, or org policy updates.
     // Only adds orgs to the filter list — repos are user-selected via Settings.
@@ -1495,6 +1548,22 @@ export default function DashboardPage() {
       if (timerId !== undefined) clearTimeout(timerId);
     });
   });
+
+  const openPrIds = createMemo(
+    () => new Set(dashboardData.pullRequests.filter((pr) => pr.state === "OPEN").map((pr) => pr.id)),
+    undefined,
+    { equals: setsEqual },
+  );
+
+  // Re-check merge queues after every refresh, and as soon as the events poll adds a pull request.
+  createEffect(on(
+    [() => dashboardData.lastRefreshedAt, openPrIds] as const,
+    ([refreshedAt, ids], prev) => {
+      const refreshed = refreshedAt !== null && refreshedAt !== prev?.[0];
+      const knownIds = prev?.[1];
+      if (refreshed || (knownIds && [...ids].some((id) => !knownIds.has(id)))) refreshMergeQueues();
+    },
+  ));
 
   const refreshTick = createMemo(() => (dashboardData.lastRefreshedAt?.getTime() ?? 0) + clockTick());
 

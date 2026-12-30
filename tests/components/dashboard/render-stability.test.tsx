@@ -98,6 +98,11 @@ vi.mock("../../../src/app/lib/errors", () => ({
   onNotificationDismissed: vi.fn(() => vi.fn()),
 }));
 
+// Its merge queue requests would add to the GraphQL calls counted here.
+vi.mock("../../../src/app/lib/merge-queue-controller", () => ({
+  createMergeQueueController: () => ({ onFullRefresh: vi.fn(), destroy: vi.fn() }),
+}));
+
 let capturedFetchAll: (() => Promise<DashboardData>) | null = null;
 let capturedOnHotData:
   | ((

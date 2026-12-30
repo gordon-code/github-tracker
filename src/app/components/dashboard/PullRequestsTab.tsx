@@ -16,6 +16,7 @@ import { scopeFilterGroup, prFilterGroups, type FilterChipGroupDef } from "../sh
 import FilterToolbar from "../shared/FilterToolbar";
 import ReviewBadge from "../shared/ReviewBadge";
 import AutoMergeBadge from "../shared/AutoMergeBadge";
+import MergeQueueBadge from "../shared/MergeQueueBadge";
 import DraftBadge from "../shared/DraftBadge";
 import SizeBadge from "../shared/SizeBadge";
 import RoleBadge from "../shared/RoleBadge";
@@ -569,6 +570,9 @@ export default function PullRequestsTab(props: PullRequestsTabProps) {
                                       <ReviewBadge decision={pr.reviewDecision} />
                                       <Show when={pr.enriched !== false}>
                                         <AutoMergeBadge method={pr.autoMergeMethod} />
+                                      </Show>
+                                      <MergeQueueBadge prId={pr.id} />
+                                      <Show when={pr.enriched !== false}>
                                         <SizeBadge additions={pr.additions} deletions={pr.deletions} changedFiles={pr.changedFiles} category={prMeta().get(pr.id)?.sizeCategory} filesUrl={isSafeGitHubUrl(pr.htmlUrl) ? `${pr.htmlUrl}/files` : undefined} />
                                         <StatusDot status={pr.checkStatus} href={isSafeGitHubUrl(pr.htmlUrl) ? `${pr.htmlUrl}/checks` : undefined} />
                                         <Show when={pr.checkStatus === "conflict"}>
@@ -611,6 +615,9 @@ export default function PullRequestsTab(props: PullRequestsTabProps) {
                                     <ReviewBadge decision={pr.reviewDecision} />
                                     <Show when={pr.enriched !== false}>
                                       <AutoMergeBadge method={pr.autoMergeMethod} compact />
+                                    </Show>
+                                    <MergeQueueBadge prId={pr.id} compact />
+                                    <Show when={pr.enriched !== false}>
                                       <SizeBadge additions={pr.additions} deletions={pr.deletions} changedFiles={pr.changedFiles} category={prMeta().get(pr.id)?.sizeCategory} filesUrl={isSafeGitHubUrl(pr.htmlUrl) ? `${pr.htmlUrl}/files` : undefined} />
                                     </Show>
                                     <Show when={pr.checkStatus === "conflict"}>

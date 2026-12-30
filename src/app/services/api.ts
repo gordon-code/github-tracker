@@ -6,6 +6,7 @@ import {
   isSecondaryRateLimited,
 } from "../lib/secondary-rate-limit";
 import { isUnauthorizedError, rethrowIfUnauthorized } from "../lib/http-errors";
+import { extractErroredNodeIndices, extractPartialGraphqlData } from "../lib/graphql-partial";
 import { captureException } from "../lib/sentry-facade";
 import { pushNotification, dismissNotificationBySource } from "../lib/errors";
 import { deleteCacheEntry } from "../stores/cache";
@@ -323,16 +324,6 @@ function extractSearchPartialData<T>(err: unknown): T | null {
     return err.data as T;
   }
   return null;
-}
-
-/**
- * Returns `err.data` (partial data GitHub sent alongside GraphQL errors) when
- * the rejection carries a data object, otherwise null.
- */
-function extractPartialGraphqlData<T>(err: unknown): Partial<T> | null {
-  return err && typeof err === "object" && "data" in err && err.data && typeof err.data === "object"
-    ? err.data
-    : null;
 }
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
@@ -2393,27 +2384,6 @@ function mapHeavyPRNode(node: GraphQLHeavyPRNode, isLightFallback: boolean): PRE
     viewerReviewRequested: Boolean(node.viewerLatestReviewRequest?.id),
     viewerLatestReviewState: mapViewerReviewState(node.viewerLatestReview?.state),
   };
-}
-
-function extractErroredNodeIndices(err: unknown): ReadonlySet<number> {
-  const indices = new Set<number>();
-  if (!err || typeof err !== "object" || !("errors" in err) || !Array.isArray(err.errors)) {
-    return indices;
-  }
-  for (const e of err.errors) {
-    if (!e || typeof e !== "object" || !("path" in e)) continue;
-    const path = (e as { path?: unknown }).path;
-    if (
-      Array.isArray(path) &&
-      path[0] === "nodes" &&
-      typeof path[1] === "number" &&
-      Number.isInteger(path[1]) &&
-      path[1] >= 0
-    ) {
-      indices.add(path[1]);
-    }
-  }
-  return indices;
 }
 
 /** ApiError.repo prefix for phase-2 PR enrichment (backfill) batch failures. */
