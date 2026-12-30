@@ -11,6 +11,7 @@ import {
 } from "../services/merge-queue";
 import { identityEpoch } from "../stores/auth";
 import { commitMergeQueueState, mergeQueueState, setMergeQueueLoadFailed } from "../stores/merge-queue";
+import { setsEqual } from "./collections";
 import { dismissNotificationBySource, pushNotification } from "./errors";
 import { isSecondaryRateLimited } from "./secondary-rate-limit";
 import type { MergeQueue, MergeQueueMembership } from "../../shared/merge-queue";
@@ -64,10 +65,11 @@ function accessWarning(repos: string[]): string {
 export function createMergeQueueController(deps: MergeQueueControllerDeps): { onFullRefresh(): void; destroy(): void } {
   let destroyed = false;
   let running = false;
+  let runAbort: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
   let lastRunAt = 0;
-  let lastFull: { at: number; login: string; nodeIds: ReadonlySet<string> } | null = null;
+  let lastFull: { at: number; login: string; nodeIds: ReadonlySet<string>; repoKeys: ReadonlySet<string> } | null = null;
 
   /** onFullRefresh() was called while a run was in flight. */
   let refreshPending = false;
@@ -81,7 +83,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
   const noQueueSince = new Map<string, number>();
 
   let discoveryForbidden = new Set<string>();
-  const membershipForbidden = new Set<string>();
+  const membershipForbidden = new Map<string, string>();
   let shownWarning: string | null | undefined;
 
   function delayMs(): number {
@@ -95,11 +97,10 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
 
   function schedule(): void {
     clearTimer();
-    if (destroyed || (candidates.size === 0 && !fullOwed)) return;
+    if (destroyed || document.hidden || (candidates.size === 0 && !fullOwed)) return;
     timer = setTimeout(() => {
       timer = null;
-      if (document.hidden) schedule();
-      else void run(fullOwed);
+      if (!document.hidden) void run(fullOwed);
     }, delayMs());
   }
 
@@ -114,7 +115,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
 
   function updateAccessWarning(queueForbidden: Iterable<string>): void {
     const byKey = new Map<string, string>();
-    for (const repo of [...discoveryForbidden, ...membershipForbidden, ...queueForbidden]) {
+    for (const repo of [...discoveryForbidden, ...membershipForbidden.values(), ...queueForbidden]) {
       byKey.set(repo.toLowerCase(), repo);
     }
     const next = byKey.size > 0 ? accessWarning([...byKey.values()].toSorted((a, b) => a.localeCompare(b))) : null;
@@ -173,10 +174,10 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
         nextCandidates.add(nodeId);
       }
     }
-    for (const member of answered.values()) membershipForbidden.delete(member.repoFullName);
+    for (const member of answered.values()) membershipForbidden.delete(member.repoFullName.toLowerCase());
     for (const nodeId of result.forbiddenPrNodeIds) {
       const repo = prRepos.get(nodeId) ?? previous.get(nodeId)?.repoFullName;
-      if (repo) membershipForbidden.add(repo);
+      if (repo) membershipForbidden.set(repo.toLowerCase(), repo);
     }
   }
 
@@ -184,6 +185,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
   async function fetchQueuesAndCommit(
     client: GitHubClient,
     isStale: () => boolean,
+    signal: AbortSignal,
     allowWhenHidden: boolean,
     previousMembers: Readonly<Record<number, MergeQueueMembership>>,
     members: Map<number, MergeQueueMembership>,
@@ -206,7 +208,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     let result: QueuesResult = { queues: [], forbiddenIds: new Set(), hadErrors: queueIds.length > 0 && !hiddenSkip, rateLimited: false };
     if (queueIds.length > 0 && !hiddenSkip && !isGitHubApiOutage()) {
       try {
-        result = await fetchMergeQueues(client, queueIds);
+        result = await fetchMergeQueues(client, queueIds, isStale, signal);
       } catch (err) {
         // A 401. The membership was read, so commit it anyway.
         if (!isStale()) console.warn("[merge-queue] Loading queues failed:", err);
@@ -224,15 +226,35 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
         unreadableQueueIds[id] = true;
         continue;
       }
+      if (queue) {
+        queues.push(queue);
+        continue;
+      }
       // A queue that failed to load, or came back empty while a pull request says it is
-      // in it, keeps its earlier value until the next tick settles it.
-      const kept = queue ?? previous.queues.find((q) => q.id === id);
-      if (kept) queues.push(kept);
+      // in it, keeps its earlier value until the next tick settles it. When the queue
+      // fetch errored, drop any cached entry whose fresh membership already moved or
+      // changed state so stale details never hide newer status (such as UNMERGEABLE).
+      const prevQueue = previous.queues.find((q) => q.id === id);
+      if (prevQueue) {
+        if (result.hadErrors) {
+          const freshEntries = prevQueue.entries.filter((entry) => {
+            const member = members.get(entry.prId);
+            if (!member) return true;
+            if (!member.inQueue || member.queueId !== id) return false;
+            if (member.position !== null && member.position !== entry.position) return false;
+            if (member.entryState !== null && member.entryState !== entry.state) return false;
+            return true;
+          });
+          queues.push(freshEntries.length === prevQueue.entries.length ? prevQueue : { ...prevQueue, entries: freshEntries });
+        } else {
+          queues.push(prevQueue);
+        }
+      }
     }
 
-    // A pull request can leave the queue between the two requests. Keep what was shown
-    // before for that PR without hiding fresh updates for other PRs in the same queue;
-    // the next tick's membership request decides.
+    // A pull request can leave the queue between the two requests. Keep its earlier
+    // membership (and the previous queue only when the fresh queue came back empty)
+    // without splicing stale positions into a fresh queue snapshot; the next tick decides.
     for (const { prId, queueId } of queued) {
       if (!queueIds.includes(queueId) || result.forbiddenIds.has(queueId) || hiddenSkip) continue;
       const queue = fetched.get(queueId);
@@ -245,18 +267,8 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       else members.delete(prId);
       const queueBefore = previous.queues.find((q) => q.id === queueId);
       const entryBefore = queueBefore?.entries.find((entry) => entry.prId === prId);
-      if (queueBefore && entryBefore) {
-        const idx = queues.findIndex((q) => q.id === queueId);
-        if (idx === -1) {
-          queues.push(queueBefore);
-        } else if (!queues[idx].entries.some((entry) => entry.prId === prId)) {
-          const mergedEntries = [...queues[idx].entries, entryBefore].toSorted((a, b) => a.position - b.position);
-          queues[idx] = {
-            ...queues[idx],
-            totalCount: Math.max(queues[idx].totalCount, queueBefore.totalCount, mergedEntries.length),
-            entries: mergedEntries,
-          };
-        }
+      if (queueBefore && entryBefore && !queues.some((q) => q.id === queueId)) {
+        queues.push(queueBefore);
       }
     }
 
@@ -275,26 +287,28 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
   }
 
   /** Both kinds of run return true when something failed and the next one should back off. */
-  async function fullRefresh(client: GitHubClient, isStale: () => boolean): Promise<boolean> {
+  async function fullRefresh(client: GitHubClient, isStale: () => boolean, signal: AbortSignal): Promise<boolean> {
     const login = deps.getLogin();
     const previousMembers = structuredClone(unwrap(mergeQueueState.members));
     const previous = new Map(Object.values(previousMembers).map((member) => [member.prNodeId, member]));
     const nodeIds = new Set(openPullRequests().map((pr) => pr.nodeId));
-    lastFull = { at: Date.now(), login, nodeIds: new Set(nodeIds) };
+    const allRepos = deps.getRepos();
+    const repoKeys = new Set(allRepos.map((repo) => repo.fullName.toLowerCase()));
+    lastFull = { at: Date.now(), login, nodeIds: new Set(nodeIds), repoKeys };
     fullOwed = false;
 
     let discoveryFailed = false;
     let read = false;
-    const repos = deps.getRepos().filter((repo) => Date.now() - (noQueueSince.get(repo.fullName) ?? -Infinity) >= NO_QUEUE_TTL_MS);
+    const repos = allRepos.filter((repo) => Date.now() - (noQueueSince.get(repo.fullName.toLowerCase()) ?? -Infinity) >= NO_QUEUE_TTL_MS);
     const discover = login !== "" && repos.length > 0;
     if (discover) {
-      const found = await fetchQueueDiscovery(client, repos, login, isStale);
+      const found = await fetchQueueDiscovery(client, repos, login, isStale, signal);
       if (isStale()) return false;
       discoveryFailed = found.hadErrors;
       read = wasAnswered(found, found.noQueueRepos, found.forbiddenRepos, found.enqueuedByViewer);
-      for (const repo of found.noQueueRepos) noQueueSince.set(repo, Date.now());
+      for (const repo of found.noQueueRepos) noQueueSince.set(repo.toLowerCase(), Date.now());
       if (found.hadErrors) {
-        const answeredLower = new Set([...(found.answeredRepos ?? found.noQueueRepos)].map((r) => r.toLowerCase()));
+        const answeredLower = new Set([...found.answeredRepos].map((r) => r.toLowerCase()));
         discoveryForbidden = new Set([
           ...[...discoveryForbidden].filter((r) => !answeredLower.has(r.toLowerCase())),
           ...found.forbiddenRepos,
@@ -312,7 +326,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     }
 
     const requested = [...nodeIds];
-    const membership = isGitHubApiOutage() ? skippedMembership() : await fetchQueueMembership(client, requested, isStale);
+    const membership = isGitHubApiOutage() ? skippedMembership() : await fetchQueueMembership(client, requested, isStale, signal);
     if (isStale()) return false;
     if (requested.length > 0 || !discover) {
       read ||= wasAnswered(membership, membership.members, membership.forbiddenPrNodeIds, membership.missingPrNodeIds);
@@ -326,22 +340,22 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const members = new Map<number, MergeQueueMembership>();
     const nextCandidates = new Set<string>();
     applyMembership(requested, membership, previous, members, nextCandidates);
-    const queuesFailed = await fetchQueuesAndCommit(client, isStale, deps.isLeader(), previousMembers, members, nextCandidates);
+    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, deps.isLeader(), previousMembers, members, nextCandidates);
     return discoveryFailed || membership.hadErrors || queuesFailed;
   }
 
-  async function tick(client: GitHubClient, isStale: () => boolean): Promise<boolean> {
+  async function tick(client: GitHubClient, isStale: () => boolean, signal: AbortSignal): Promise<boolean> {
     const previousMembers = structuredClone(unwrap(mergeQueueState.members));
     const previous = new Map(Object.values(previousMembers).map((member) => [member.prNodeId, member]));
     const requested = pickCandidates(previous);
     if (requested.length === 0) return false;
-    const membership = await fetchQueueMembership(client, requested, isStale);
+    const membership = await fetchQueueMembership(client, requested, isStale, signal);
     if (isStale()) return false;
     if (!wasAnswered(membership, membership.members, membership.forbiddenPrNodeIds, membership.missingPrNodeIds)) return true;
     const members = new Map(Object.values(previousMembers).map((member) => [member.prId, member]));
     const nextCandidates = new Set(candidates);
     applyMembership(requested, membership, previous, members, nextCandidates);
-    const queuesFailed = await fetchQueuesAndCommit(client, isStale, false, previousMembers, members, nextCandidates);
+    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, false, previousMembers, members, nextCandidates);
     return membership.hadErrors || queuesFailed;
   }
 
@@ -364,11 +378,13 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     }
     running = true;
     lastRunAt = Date.now();
+    const abort = new AbortController();
+    runAbort = abort;
     const epoch = identityEpoch();
     const isStale = (): boolean => destroyed || epoch !== identityEpoch();
     let failed = false;
     try {
-      failed = await (full ? fullRefresh(client, isStale) : tick(client, isStale));
+      failed = await (full ? fullRefresh(client, isStale, abort.signal) : tick(client, isStale, abort.signal));
     } catch (err) {
       if (!isStale()) {
         // Includes a 401: the main poll decides whether the session has ended.
@@ -380,6 +396,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
         }
       }
     } finally {
+      if (runAbort === abort) runAbort = null;
       running = false;
     }
     if (destroyed) return;
@@ -387,6 +404,9 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       // Signed in as someone else: nothing learned so far applies.
       candidates = new Set();
       noQueueSince.clear();
+      discoveryForbidden = new Set();
+      membershipForbidden.clear();
+      shownWarning = undefined;
       lastFull = null;
       fullOwed = false;
     }
@@ -409,12 +429,15 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       return;
     }
     deferredWhileHidden = false;
+    const currentNodeIds = new Set(openPullRequests().map((pr) => pr.nodeId));
+    const currentRepoKeys = new Set(deps.getRepos().map((repo) => repo.fullName.toLowerCase()));
     // One dashboard refresh reports twice (first the search results, then the details).
     if (
       lastFull &&
       Date.now() - lastFull.at < FULL_REFRESH_DEDUPE_MS &&
       lastFull.login === deps.getLogin() &&
-      openPullRequests().every((pr) => lastFull?.nodeIds.has(pr.nodeId))
+      setsEqual(currentNodeIds, lastFull.nodeIds) &&
+      setsEqual(currentRepoKeys, lastFull.repoKeys)
     ) {
       return;
     }
@@ -422,9 +445,15 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
   }
 
   function onVisibilityChange(): void {
-    if (document.hidden) return;
+    if (document.hidden) {
+      clearTimer();
+      return;
+    }
     if (deferredWhileHidden) onFullRefresh();
-    if (!running && (fullOwed || candidates.size > 0) && Date.now() - lastRunAt > delayMs()) void run(fullOwed);
+    if (!running && (fullOwed || candidates.size > 0)) {
+      if (Date.now() - lastRunAt > delayMs()) void run(fullOwed);
+      else schedule();
+    }
   }
 
   document.addEventListener("visibilitychange", onVisibilityChange);
@@ -433,6 +462,8 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     onFullRefresh,
     destroy() {
       destroyed = true;
+      runAbort?.abort();
+      runAbort = null;
       clearTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     },

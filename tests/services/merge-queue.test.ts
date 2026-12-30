@@ -188,6 +188,60 @@ describe("fetchQueueMembership", () => {
     });
     await expect(fetchQueueMembership(client, nodeIds(1))).rejects.toMatchObject({ status: 401 });
   });
+
+  it("stops remaining batches on primary GraphQL quota exhaustion (403, x-ratelimit-remaining: 0)", async () => {
+    const primaryLimitErr = Object.assign(new Error("API rate limit exceeded"), {
+      status: 403,
+      response: { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "9999999999" } },
+    });
+    const { client, graphql } = fakeClient(() => {
+      throw primaryLimitErr;
+    });
+    const result = await fetchQueueMembership(client, nodeIds(120));
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ hadErrors: true, rateLimited: true });
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+  });
+
+  it("does not clear a queued PR on a nested NOT_FOUND for mergeQueue or mergeQueueEntry", async () => {
+    const partialNode = {
+      ...rawMembership(101, 1),
+      isInMergeQueue: true,
+      mergeQueue: null,
+      mergeQueueEntry: null,
+    };
+    const { client } = fakeClient(() => {
+      throw graphqlError(
+        [{ type: "NOT_FOUND", path: ["nodes", 0, "mergeQueueEntry"] }],
+        { nodes: [partialNode] },
+      );
+    });
+    const result = await fetchQueueMembership(client, [prNodeId(101)]);
+    expect(result.hadErrors).toBe(true);
+    expect(result.missingPrNodeIds.size).toBe(0);
+    expect(result.members.size).toBe(0);
+  });
+
+  it("stops between batches when shouldStop returns true and skips side effects when aborted", async () => {
+    let stop = false;
+    const { client, graphql } = fakeClient((_q, { ids }) => {
+      stop = true;
+      return { nodes: memberNodes(ids) };
+    });
+    const result = await fetchQueueMembership(client, nodeIds(120), () => stop);
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ hadErrors: false, rateLimited: false });
+    expect(result.members.size).toBe(0);
+
+    const abort = new AbortController();
+    const lateLimited = fakeClient(() => {
+      abort.abort();
+      throw makeSecondaryRateLimitError();
+    });
+    const abortedResult = await fetchQueueMembership(lateLimited.client, nodeIds(1), () => abort.signal.aborted, abort.signal);
+    expect(abortedResult.rateLimited).toBe(false);
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+  });
 });
 
 describe("fetchQueueDiscovery", () => {
@@ -268,6 +322,29 @@ describe("fetchQueueDiscovery", () => {
       throw Object.assign(new Error("Bad credentials"), { status: 401 });
     });
     await expect(fetchQueueDiscovery(unauthorized.client, repos(1), "octocat")).rejects.toMatchObject({ status: 401 });
+  });
+
+  it("stops remaining discovery batches on primary GraphQL quota exhaustion and when shouldStop triggers", async () => {
+    const primaryLimitErr = Object.assign(new Error("API rate limit exceeded"), {
+      status: 403,
+      response: { status: 403, headers: { "x-ratelimit-remaining": "0" } },
+    });
+    const exhausted = fakeClient(() => {
+      throw primaryLimitErr;
+    });
+    const result = await fetchQueueDiscovery(exhausted.client, repos(60), "octocat");
+    expect(exhausted.graphql).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ hadErrors: true, rateLimited: true });
+    expect(isSecondaryRateLimited("graphql")).toBe(false);
+
+    let stop = false;
+    const stopped = fakeClient(() => {
+      stop = true;
+      return {};
+    });
+    const partial = await fetchQueueDiscovery(stopped.client, repos(60), "octocat", () => stop);
+    expect(stopped.graphql).toHaveBeenCalledTimes(1);
+    expect(partial.noQueueRepos.size).toBe(0);
   });
 });
 

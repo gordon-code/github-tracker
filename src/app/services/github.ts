@@ -281,6 +281,9 @@ function anyAbortSignal(signals: AbortSignal[]): AbortSignal {
 }
 
 export function createGitHubClient(authToken: string): GitHubOctokitInstance {
+  const createdGeneration = _rateLimitGeneration;
+  const isStaleClient = (): boolean => createdGeneration !== _rateLimitGeneration;
+
   const boundedFetch: typeof fetch = (url, init) => {
     const baseFetch = globalThis.fetch;
     const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -303,6 +306,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
         _octokit: GitHubOctokitInstance,
         retryCount: number
       ) => {
+        if (isStaleClient()) return false;
         console.warn(
           `[github] Rate limit hit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
         );
@@ -321,6 +325,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
         _octokit: GitHubOctokitInstance,
         retryCount: number
       ) => {
+        if (isStaleClient()) return false;
         console.warn(
           `[github] Secondary rate limit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
         );
@@ -377,6 +382,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
       response = await request(options);
       status = response.status;
     } catch (err) {
+      if (isStaleClient()) throw err;
       if (typeof err === "object" && err !== null && "status" in err) {
         status = (err as { status: number }).status;
       }
@@ -441,6 +447,8 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
       }
       throw err;
     }
+
+    if (isStaleClient()) return response;
 
     if (status >= 200 && status < 300) {
       clearAuthOutageSuspension();

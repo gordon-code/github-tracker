@@ -992,6 +992,10 @@ describe("DashboardPage — merge queue controller", () => {
     expect(t.onFullRefresh).not.toHaveBeenCalled();
     t.targeted([makePullRequest({ id: 2, repoFullName: "acme/widgets" })]);
     expect(t.onFullRefresh).toHaveBeenCalledTimes(1);
+    t.onFullRefresh.mockClear();
+    // Removing a PR (e.g. repo deselected or PR closed) also triggers a refresh.
+    t.targeted([makePullRequest({ id: 2, repoFullName: "acme/widgets", state: "CLOSED" })]);
+    expect(t.onFullRefresh).toHaveBeenCalledTimes(1);
     unmount();
   });
 

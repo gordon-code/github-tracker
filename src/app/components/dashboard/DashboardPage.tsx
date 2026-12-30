@@ -1555,13 +1555,13 @@ export default function DashboardPage() {
     { equals: setsEqual },
   );
 
-  // Re-check merge queues after every refresh, and as soon as the events poll adds a pull request.
+  // Re-check merge queues after every refresh, and as soon as open pull requests are added or removed.
   createEffect(on(
     [() => dashboardData.lastRefreshedAt, openPrIds] as const,
     ([refreshedAt, ids], prev) => {
       const refreshed = refreshedAt !== null && refreshedAt !== prev?.[0];
       const knownIds = prev?.[1];
-      if (refreshed || (knownIds && [...ids].some((id) => !knownIds.has(id)))) refreshMergeQueues();
+      if (refreshed || (knownIds !== undefined && !setsEqual(ids, knownIds))) refreshMergeQueues();
     },
   ));
 

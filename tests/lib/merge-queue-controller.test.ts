@@ -53,7 +53,12 @@ import {
 
 const ok = { hadErrors: false, rateLimited: false };
 const discoveryOf = (over: object = {}) => ({
-  ...ok, noQueueRepos: new Set<string>(), forbiddenRepos: new Set<string>(), enqueuedByViewer: new Set<string>(), ...over,
+  ...ok,
+  noQueueRepos: new Set<string>(),
+  forbiddenRepos: new Set<string>(),
+  enqueuedByViewer: new Set<string>(),
+  answeredRepos: new Set<string>(),
+  ...over,
 });
 const failedMembership = () => ({
   hadErrors: true, rateLimited: false, members: new Map(), forbiddenPrNodeIds: new Set(), missingPrNodeIds: new Set(),
@@ -199,9 +204,9 @@ describe("full refresh", () => {
     m.discovery.mockResolvedValue(discoveryOf({ enqueuedByViewer: new Set([prNodeId(102)]) }));
     github.set(102, rawMembership(102, 2, { author: { login: "hubot" } }));
     await refresh();
-    expect(m.discovery).toHaveBeenCalledWith(m.client, repos, "octocat", expect.any(Function));
+    expect(m.discovery).toHaveBeenCalledWith(m.client, repos, "octocat", expect.any(Function), expect.any(AbortSignal));
     expect(requestedIds(0)).toEqual([prNodeId(101), prNodeId(103), prNodeId(102)]);
-    expect(m.queues).toHaveBeenCalledWith(m.client, [QUEUE_ID]);
+    expect(m.queues).toHaveBeenCalledWith(m.client, [QUEUE_ID], expect.any(Function), expect.any(AbortSignal));
     expect(mergeQueueState.queues[0].totalCount).toBe(5);
     expect(Object.keys(mergeQueueState.members).map(Number)).toEqual([prDbId(101), prDbId(102), prDbId(103)]);
     expect(Object.keys(mergeQueueState.watchedPrIds)).toHaveLength(3);
@@ -399,33 +404,46 @@ describe("ticks", () => {
     await advance(1);
     expect(requestedIds(2)).toHaveLength(2);
   });
+
+  it("drops stale cached queue entries when membership advances to UNMERGEABLE and queue details fail", async () => {
+    await refresh();
+    expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(103))?.position).toBe(3);
+    github.set(103, rawMembership(103, 1, {
+      mergeQueueEntry: { position: 1, state: "UNMERGEABLE", enqueuedAt: "2026-01-10T08:00:00Z", enqueuer: { login: "octocat" } },
+    }));
+    m.queues.mockResolvedValueOnce(queuesOf([], { hadErrors: true }));
+    await advance(30);
+    expect(mergeQueueState.members[prDbId(103)].position).toBe(1);
+    expect(mergeQueueState.members[prDbId(103)].entryState).toBe("UNMERGEABLE");
+    expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(103))).toBeUndefined();
+  });
 });
 
 describe("a pull request that leaves between the two requests", () => {
-  it("keeps its earlier state when the queue no longer lists it without hiding fresh updates for others", async () => {
+  it("keeps its earlier state when the queue no longer lists it without duplicating positions or hiding fresh updates", async () => {
     await refresh();
     github.set(101, rawMembership(101, 2));
     m.queues.mockResolvedValue(queuesOf([queue(rawQueue([rawEntry(103, 1, { state: "UNMERGEABLE" })]))]));
     await advance(30);
     expect(mergeQueueState.members[prDbId(101)].position).toBe(1);
-    expect(mergeQueueState.queues[0].totalCount).toBe(5);
-    expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(101))?.position).toBe(1);
     expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(103))?.state).toBe("UNMERGEABLE");
+    const positions = mergeQueueState.queues[0].entries.map((e) => e.position);
+    expect(new Set(positions).size).toBe(positions.length);
     github.set(101, rawMembership(101, null));
     await advance(30);
     expect(mergeQueueState.members[prDbId(101)].inQueue).toBe(false);
     expect(mergeQueueState.queues[0].entries.map((entry) => entry.prId)).toEqual([prDbId(103)]);
   });
 
-  it("keeps the earlier entries when two pull requests left the queue", async () => {
+  it("keeps earlier membership without duplicating positions when two pull requests left the queue", async () => {
     await refresh();
     m.queues.mockResolvedValue(queuesOf([queue(rawQueue([rawEntry(102, 1)]))]));
     await advance(30);
     expect(Object.keys(unwrap(mergeQueueState.queues))).toEqual(["0"]);
-    expect(mergeQueueState.queues[0].totalCount).toBe(5);
-    expect(mergeQueueState.queues[0].entries.map((entry) => entry.prId).toSorted((a, b) => a - b)).toEqual(
-      [prDbId(101), prDbId(102), prDbId(103)].toSorted((a, b) => a - b),
-    );
+    expect(mergeQueueState.members[prDbId(101)].position).toBe(1);
+    expect(mergeQueueState.members[prDbId(103)].position).toBe(3);
+    const positions = mergeQueueState.queues[0].entries.map((e) => e.position);
+    expect(new Set(positions).size).toBe(positions.length);
   });
 
   it("keeps its earlier state when the queue came back empty", async () => {
@@ -550,6 +568,24 @@ describe("repeated full refreshes", () => {
     expect(m.discovery).toHaveBeenCalledTimes(2);
     expect(m.membership).toHaveBeenCalledTimes(3);
   });
+
+  it("runs the pending follow-up refresh when a repo and its PRs are removed during discovery", async () => {
+    prs = [pr(101), pr(102, { repoFullName: "acme/other" })];
+    repos = [repo(REPO), repo("acme/other")];
+    github.set(102, rawMembership(102, 1, { repository: { nameWithOwner: "acme/other" } }));
+    const pending = deferred<ReturnType<typeof discoveryOf>>();
+    m.discovery.mockReturnValueOnce(pending.promise);
+    await refresh();
+    // User removes acme/other while discovery is still in flight.
+    prs = [pr(101)];
+    repos = [repo(REPO)];
+    controller.onFullRefresh();
+    pending.resolve(discoveryOf());
+    await flush();
+    expect(m.discovery).toHaveBeenCalledTimes(2);
+    expect(requestedIds(1)).toEqual([prNodeId(101)]);
+    expect(mergeQueueState.members[prDbId(102)]).toBeUndefined();
+  });
 });
 
 describe("outages, cooldowns and sign-out", () => {
@@ -635,5 +671,51 @@ describe("outages, cooldowns and sign-out", () => {
     setHidden(false);
     await advance(300);
     expect(m.membership).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts in-flight requests on destroy()", async () => {
+    let seenSignal: AbortSignal | undefined;
+    const pending = deferred<ReturnType<typeof discoveryOf>>();
+    m.discovery.mockImplementationOnce((_c: unknown, _r: unknown, _l: unknown, _s: unknown, signal?: AbortSignal) => {
+      seenSignal = signal;
+      return pending.promise;
+    });
+    await refresh();
+    expect(seenSignal?.aborted).toBe(false);
+    controller.destroy();
+    expect(seenSignal?.aborted).toBe(true);
+    pending.resolve(discoveryOf());
+    await flush();
+  });
+
+  it("clears membershipForbidden case-insensitively during partial errors", async () => {
+    prs = [pr(101, { repoFullName: "Acme/Widgets" }), pr(103)];
+    m.membership.mockResolvedValueOnce({ ...answerMembership([]), forbiddenPrNodeIds: new Set([prNodeId(101)]) });
+    await refresh();
+    expect(m.push).toHaveBeenCalledTimes(1);
+    m.dismiss.mockClear();
+    // Next tick answers 101 with lowercase repo name while 103 has an error (so membership.hadErrors is true).
+    m.membership.mockResolvedValueOnce({ ...answerMembership([prNodeId(101)]), hadErrors: true });
+    await advance(30);
+    expect(m.dismiss).toHaveBeenCalledWith("merge-queue-access");
+  });
+
+  it("clears forbidden repo warnings when identity epoch changes mid-request", async () => {
+    m.discovery.mockResolvedValueOnce(discoveryOf({ forbiddenRepos: new Set(["acme/private-a"]) }));
+    await refresh();
+    expect(m.push).toHaveBeenCalledTimes(1);
+    const pending = deferred<ReturnType<typeof discoveryOf>>();
+    m.discovery.mockReturnValueOnce(pending.promise);
+    await advance(11);
+    controller.onFullRefresh();
+    await flush();
+    m.epoch++;
+    pending.resolve(discoveryOf());
+    await flush();
+    // Subsequent refresh for the new identity has no forbidden repos and must not keep private-a.
+    m.push.mockClear();
+    m.discovery.mockResolvedValueOnce(discoveryOf({ hadErrors: true }));
+    await refresh();
+    expect(m.push).not.toHaveBeenCalled();
   });
 });

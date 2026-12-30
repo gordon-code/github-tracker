@@ -1969,7 +1969,7 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
     ));
     try {
       const { value } = await settleWithTimers(fetchQueueMembership(createGitHubClient("test-token"), ["PR_101"]), 10_000);
-      expect(value).toMatchObject({ hadErrors: true, rateLimited: cooling });
+      expect(value).toMatchObject({ hadErrors: true, rateLimited: true });
       expect(isSecondaryRateLimited("graphql")).toBe(cooling);
       expect(warnSpy).toHaveBeenCalled();
       expect(getNotifications()).toEqual([]);
@@ -2204,6 +2204,49 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       vi.useRealTimers();
       const auth = await import("../../src/app/stores/auth");
       auth.clearAuth();
+    }
+  });
+
+  it("ignores a late 429 from a superseded client after switching accounts", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let resolveFetch!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    })));
+    const authModule = await import("../../src/app/stores/auth");
+    try {
+      authModule.setAuthFromPat("ghp_" + "a".repeat(36), {
+        login: "alice",
+        avatar_url: "https://avatars.githubusercontent.com/u/1",
+        name: "Alice",
+      });
+      const clientA = getClient()!;
+      const abort = new AbortController();
+      const inFlight = fetchQueueMembership(clientA, ["PR_101"], () => abort.signal.aborted, abort.signal);
+      await vi.advanceTimersByTimeAsync(100);
+      // Switch to account B and destroy account A's controller before A's 429 arrives.
+      authModule.setAuthFromPat("ghp_" + "b".repeat(36), {
+        login: "bob",
+        avatar_url: "https://avatars.githubusercontent.com/u/2",
+        name: "Bob",
+      });
+      getClient();
+      abort.abort();
+      resolveFetch(new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": "120" },
+      }));
+      await settleWithTimers(inFlight, 5_000);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      authModule.clearAuth();
+      resetSecondaryRateLimit();
+      warnSpy.mockRestore();
     }
   });
 });

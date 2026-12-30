@@ -77,23 +77,46 @@ function graphqlErrors(err: unknown): GraphqlErrorItem[] {
   });
 }
 
+const OPTIONAL_ACTOR_FIELDS = new Set<unknown>(["author", "enqueuer"]);
+
+function isPrimaryRateLimitError(err: unknown, errors: readonly GraphqlErrorItem[]): boolean {
+  if (errors.some((e) => e.type === "RATE_LIMITED")) return true;
+  if (!err || typeof err !== "object") return false;
+  const e = err as {
+    status?: unknown;
+    headers?: Record<string, string | number | undefined>;
+    response?: { status?: unknown; headers?: Record<string, string | number | undefined> };
+  };
+  const status = e.status ?? e.response?.status;
+  if (status !== 403 && status !== 429) return false;
+  const remaining = e.response?.headers?.["x-ratelimit-remaining"] ?? e.headers?.["x-ratelimit-remaining"];
+  return remaining !== undefined && String(remaining) === "0";
+}
+
 /** Sends one query. Resolves with whatever GitHub returned; rejects only on a 401. */
 async function runQuery<T extends RateLimited>(
   client: GitHubClient,
   query: string,
   variables: Record<string, unknown>,
+  shouldStop?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<QueryResult<T>> {
+  const request = signal ? { apiSource: API_SOURCE, signal } : { apiSource: API_SOURCE };
   try {
-    const data = await client.graphql<T>(query, { ...variables, request: { apiSource: API_SOURCE } });
+    const data = await client.graphql<T>(query, { ...variables, request });
+    if (signal?.aborted || shouldStop?.()) return { data: null, errors: [], failed: false, rateLimited: false };
     if (data.rateLimit) updateGraphqlRateLimit(data.rateLimit);
     return { data, errors: [], failed: false, rateLimited: false };
   } catch (err) {
+    if (signal?.aborted || shouldStop?.()) return { data: null, errors: [], failed: true, rateLimited: false };
     if (isUnauthorizedError(err)) throw err;
-    const rateLimited = isSecondaryRateLimitError(err);
-    if (rateLimited) recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+    const secondaryLimited = isSecondaryRateLimitError(err);
+    const errors = graphqlErrors(err);
+    const primaryLimited = !secondaryLimited && isPrimaryRateLimitError(err, errors);
+    const rateLimited = secondaryLimited || primaryLimited;
+    if (secondaryLimited) recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
     const data = extractPartialGraphqlData<T>(err);
     if (data?.rateLimit) updateGraphqlRateLimit(data.rateLimit);
-    const errors = graphqlErrors(err);
     // Missing access and deleted items are expected and handled per item by the callers.
     if (rateLimited || errors.length === 0 || errors.some((e) => e.type !== "FORBIDDEN" && e.type !== "NOT_FOUND")) {
       console.warn("[merge-queue] GraphQL request failed:", err);
@@ -117,8 +140,13 @@ function classifyErrors<K>(result: QueryResult<unknown>, keyOf: (path: unknown[]
     const item = path ? keyOf(path) : null;
     if (item && type === "FORBIDDEN") {
       out.forbidden.add(item.key);
-    } else if (item && type === "NOT_FOUND") {
-      if (path?.length === item.depth) out.notFound.add(item.key);
+    } else if (item && type === "NOT_FOUND" && path) {
+      if (path.length === item.depth) {
+        out.notFound.add(item.key);
+      } else if (!OPTIONAL_ACTOR_FIELDS.has(path[path.length - 1])) {
+        out.hadErrors = true;
+        out.errored.add(item.key);
+      }
     } else {
       out.hadErrors = true;
       if (item) out.errored.add(item.key);
@@ -141,6 +169,7 @@ export async function fetchQueueMembership(
   client: GitHubClient,
   prNodeIds: readonly string[],
   shouldStop?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<FetchOutcome & {
   members: Map<number, MergeQueueMembership>;
   forbiddenPrNodeIds: Set<string>;
@@ -156,12 +185,19 @@ export async function fetchQueueMembership(
   let batchSize = MEMBERSHIP_BATCH_SIZE;
   let offset = 0;
   while (offset < prNodeIds.length) {
-    if (shouldStop?.()) return out;
+    if (signal?.aborted || shouldStop?.()) return out;
     if (isSecondaryRateLimited("graphql")) return { ...out, hadErrors: true, rateLimited: true };
     if (isGitHubApiOutage()) return { ...out, hadErrors: true };
     const ids = prNodeIds.slice(offset, offset + batchSize);
     // oxlint-disable-next-line eslint/no-await-in-loop -- one request at a time, so a rate limit stops the rest
-    const result = await runQuery<NodesResponse<RawMergeQueueMembership>>(client, MERGE_QUEUE_MEMBERSHIP_QUERY, { ids });
+    const result = await runQuery<NodesResponse<RawMergeQueueMembership>>(
+      client,
+      MERGE_QUEUE_MEMBERSHIP_QUERY,
+      { ids },
+      shouldStop,
+      signal,
+    );
+    if (signal?.aborted || shouldStop?.()) return out;
     const nodes = result.data?.nodes ?? [];
 
     // The query was too expensive to answer at all: ask for fewer pull requests at a time.
@@ -181,7 +217,7 @@ export async function fetchQueueMembership(
       else if (node?.databaseId != null) out.members.set(node.databaseId, mapMembership(node));
       else if (!errors.hadErrors) out.missingPrNodeIds.add(id);
     }
-    if (result.rateLimited) return { ...out, rateLimited: true };
+    if (result.rateLimited) return { ...out, hadErrors: true, rateLimited: true };
     offset += ids.length;
   }
   return out;
@@ -214,11 +250,12 @@ export async function fetchQueueDiscovery(
   repos: readonly RepoRef[],
   viewerLogin: string,
   shouldStop?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<FetchOutcome & {
   noQueueRepos: Set<string>;
   forbiddenRepos: Set<string>;
   enqueuedByViewer: Set<string>;
-  answeredRepos?: Set<string>;
+  answeredRepos: Set<string>;
 }> {
   const out = {
     noQueueRepos: new Set<string>(),
@@ -230,7 +267,7 @@ export async function fetchQueueDiscovery(
   };
   const viewer = viewerLogin.toLowerCase();
   for (let offset = 0; offset < repos.length; offset += DISCOVERY_BATCH_SIZE) {
-    if (shouldStop?.()) return out;
+    if (signal?.aborted || shouldStop?.()) return out;
     if (isSecondaryRateLimited("graphql")) return { ...out, hadErrors: true, rateLimited: true };
     if (isGitHubApiOutage()) return { ...out, hadErrors: true };
     const batch = repos.slice(offset, offset + DISCOVERY_BATCH_SIZE);
@@ -240,7 +277,10 @@ export async function fetchQueueDiscovery(
       client,
       buildDiscoveryQuery(batch.length),
       variables,
+      shouldStop,
+      signal,
     );
+    if (signal?.aborted || shouldStop?.()) return out;
     const errors = classifyErrors(result, aliasKey);
     if (errors.hadErrors) out.hadErrors = true;
     for (const [i, { fullName }] of batch.entries()) {
@@ -262,7 +302,7 @@ export async function fetchQueueDiscovery(
         out.answeredRepos.add(fullName);
       }
     }
-    if (result.rateLimited) return { ...out, rateLimited: true };
+    if (result.rateLimited) return { ...out, hadErrors: true, rateLimited: true };
   }
   return out;
 }
@@ -271,12 +311,15 @@ export async function fetchQueueDiscovery(
 export async function fetchMergeQueues(
   client: GitHubClient,
   queueIds: readonly string[],
+  shouldStop?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<FetchOutcome & { queues: MergeQueue[]; forbiddenIds: Set<string> }> {
   const out = { queues: [] as MergeQueue[], forbiddenIds: new Set<string>(), hadErrors: false, rateLimited: false };
   const ids = queueIds.slice(0, MAX_WATCHED_QUEUES);
-  if (ids.length === 0) return out;
+  if (ids.length === 0 || signal?.aborted || shouldStop?.()) return out;
   if (isSecondaryRateLimited("graphql")) return { ...out, hadErrors: true, rateLimited: true };
-  const result = await runQuery<NodesResponse<RawMergeQueue>>(client, MERGE_QUEUES_QUERY, { ids });
+  const result = await runQuery<NodesResponse<RawMergeQueue>>(client, MERGE_QUEUES_QUERY, { ids }, shouldStop, signal);
+  if (signal?.aborted || shouldStop?.()) return out;
   const errors = classifyErrors(result, nodeKey);
   out.hadErrors = errors.hadErrors;
   out.rateLimited = result.rateLimited;
