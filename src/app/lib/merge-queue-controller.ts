@@ -187,6 +187,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     isStale: () => boolean,
     signal: AbortSignal,
     allowWhenHidden: boolean,
+    skipQueues: boolean,
     previousMembers: Readonly<Record<number, MergeQueueMembership>>,
     members: Map<number, MergeQueueMembership>,
     nextCandidates: Set<string>,
@@ -206,7 +207,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const queueIds = [...queueRepos.keys()].slice(0, MAX_WATCHED_QUEUES);
     const hiddenSkip = !allowWhenHidden && document.hidden;
     let result: QueuesResult = { queues: [], forbiddenIds: new Set(), hadErrors: queueIds.length > 0 && !hiddenSkip, rateLimited: false };
-    if (queueIds.length > 0 && !hiddenSkip && !isGitHubApiOutage()) {
+    if (queueIds.length > 0 && !hiddenSkip && !skipQueues && !isGitHubApiOutage()) {
       try {
         result = await fetchMergeQueues(client, queueIds, isStale, signal);
       } catch (err) {
@@ -220,9 +221,10 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const fetched = new Map(result.queues.map((queue) => [queue.id, queue]));
     const queues: MergeQueue[] = [];
     const unreadableQueueIds: Record<string, true> = {};
+    const queueSkippedOrErrored = result.hadErrors || hiddenSkip;
     for (const id of queueIds) {
       const queue = fetched.get(id);
-      if (result.forbiddenIds.has(id) || (!queue && result.hadErrors && previous.unreadableQueueIds[id])) {
+      if (result.forbiddenIds.has(id) || (!queue && queueSkippedOrErrored && previous.unreadableQueueIds[id])) {
         unreadableQueueIds[id] = true;
         continue;
       }
@@ -230,13 +232,13 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
         queues.push(queue);
         continue;
       }
-      // A queue that failed to load, or came back empty while a pull request says it is
-      // in it, keeps its earlier value until the next tick settles it. When the queue
-      // fetch errored, drop any cached entry whose fresh membership already moved or
-      // changed state so stale details never hide newer status (such as UNMERGEABLE).
+      // A queue that failed to load, was skipped while hidden, or came back empty while a
+      // pull request says it is in it, keeps its earlier value until the next tick settles it.
+      // When the queue fetch errored or was skipped, drop any cached entry whose fresh
+      // membership already moved or changed state so stale details never hide newer status.
       const prevQueue = previous.queues.find((q) => q.id === id);
       if (prevQueue) {
-        if (result.hadErrors) {
+        if (queueSkippedOrErrored) {
           const freshEntries = prevQueue.entries.filter((entry) => {
             const member = members.get(entry.prId);
             if (!member) return true;
@@ -298,6 +300,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     fullOwed = false;
 
     let discoveryFailed = false;
+    let discoveryRateLimited = false;
     let read = false;
     const repos = allRepos.filter((repo) => Date.now() - (noQueueSince.get(repo.fullName.toLowerCase()) ?? -Infinity) >= NO_QUEUE_TTL_MS);
     const discover = login !== "" && repos.length > 0;
@@ -305,6 +308,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       const found = await fetchQueueDiscovery(client, repos, login, isStale, signal);
       if (isStale()) return false;
       discoveryFailed = found.hadErrors;
+      discoveryRateLimited = found.rateLimited;
       read = wasAnswered(found, found.noQueueRepos, found.forbiddenRepos, found.enqueuedByViewer);
       for (const repo of found.noQueueRepos) noQueueSince.set(repo.toLowerCase(), Date.now());
       if (found.hadErrors) {
@@ -326,7 +330,9 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     }
 
     const requested = [...nodeIds];
-    const membership = isGitHubApiOutage() ? skippedMembership() : await fetchQueueMembership(client, requested, isStale, signal);
+    const membership = isGitHubApiOutage() || discoveryRateLimited
+      ? skippedMembership()
+      : await fetchQueueMembership(client, requested, isStale, signal);
     if (isStale()) return false;
     if (requested.length > 0 || !discover) {
       read ||= wasAnswered(membership, membership.members, membership.forbiddenPrNodeIds, membership.missingPrNodeIds);
@@ -340,7 +346,8 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const members = new Map<number, MergeQueueMembership>();
     const nextCandidates = new Set<string>();
     applyMembership(requested, membership, previous, members, nextCandidates);
-    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, deps.isLeader(), previousMembers, members, nextCandidates);
+    const skipQueues = discoveryRateLimited || membership.rateLimited;
+    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, deps.isLeader(), skipQueues, previousMembers, members, nextCandidates);
     return discoveryFailed || membership.hadErrors || queuesFailed;
   }
 
@@ -355,7 +362,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const members = new Map(Object.values(previousMembers).map((member) => [member.prId, member]));
     const nextCandidates = new Set(candidates);
     applyMembership(requested, membership, previous, members, nextCandidates);
-    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, false, previousMembers, members, nextCandidates);
+    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, false, membership.rateLimited, previousMembers, members, nextCandidates);
     return membership.hadErrors || queuesFailed;
   }
 
@@ -407,6 +414,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       discoveryForbidden = new Set();
       membershipForbidden.clear();
       shownWarning = undefined;
+      dismissNotificationBySource(ACCESS_NOTIFICATION_SOURCE);
       lastFull = null;
       fullOwed = false;
     }

@@ -519,6 +519,23 @@ describe("visibility", () => {
     setHidden(false);
     await flush();
     expect(m.membership).toHaveBeenCalledTimes(2);
+    await advance(30);
+    expect(m.membership).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops stale cached entries when the tab hides mid-tick while membership advances to UNMERGEABLE", async () => {
+    await refresh();
+    github.set(103, rawMembership(103, 1, {
+      mergeQueueEntry: { position: 1, state: "UNMERGEABLE", enqueuedAt: "2026-01-10T08:00:00Z", enqueuer: { login: "octocat" } },
+    }));
+    m.membership.mockImplementationOnce(async (_c: unknown, ids: string[]) => {
+      setHidden(true);
+      return answerMembership(ids);
+    });
+    await advance(30);
+    expect(m.queues).toHaveBeenCalledTimes(1);
+    expect(mergeQueueState.members[prDbId(103)].entryState).toBe("UNMERGEABLE");
+    expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(103))).toBeUndefined();
   });
 
   it("runs full refreshes while hidden only in the leading tab", async () => {
@@ -713,9 +730,18 @@ describe("outages, cooldowns and sign-out", () => {
     pending.resolve(discoveryOf());
     await flush();
     // Subsequent refresh for the new identity has no forbidden repos and must not keep private-a.
+    expect(m.dismiss).toHaveBeenCalledWith("merge-queue-access");
     m.push.mockClear();
     m.discovery.mockResolvedValueOnce(discoveryOf({ hadErrors: true }));
     await refresh();
     expect(m.push).not.toHaveBeenCalled();
+  });
+
+  it("skips membership and queue fetches when discovery hits a primary rate limit", async () => {
+    m.discovery.mockResolvedValueOnce(discoveryOf({ hadErrors: true, rateLimited: true }));
+    await refresh();
+    expect(m.membership).not.toHaveBeenCalled();
+    expect(m.queues).not.toHaveBeenCalled();
+    expect(mergeQueueState.loadFailed).toBe(true);
   });
 });
