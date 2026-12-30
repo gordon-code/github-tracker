@@ -417,6 +417,23 @@ describe("ticks", () => {
     expect(mergeQueueState.members[prDbId(103)].entryState).toBe("UNMERGEABLE");
     expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(103))).toBeUndefined();
   });
+
+  it("keeps a newer UNMERGEABLE queue entry when membership was carried over and queue details fail", async () => {
+    // Tick 1: membership reports AWAITING_CHECKS, then queue details report newer UNMERGEABLE.
+    github.set(101, rawMembership(101, 1, {
+      mergeQueueEntry: { position: 1, state: "AWAITING_CHECKS", enqueuedAt: "2026-01-10T08:00:00Z", enqueuer: { login: "octocat" } },
+    }));
+    m.queues.mockResolvedValueOnce(queuesOf([queue(rawQueue([rawEntry(101, 1, { state: "UNMERGEABLE" }), rawEntry(103, 3)]))]));
+    await refresh();
+    expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(101))?.state).toBe("UNMERGEABLE");
+
+    // Tick 2: PR 101 is not answered by membership (e.g. nested NOT_FOUND) so AWAITING_CHECKS is carried over,
+    // while PR 103 is answered and queue details fail.
+    m.membership.mockResolvedValueOnce({ ...answerMembership([prNodeId(103)]), hadErrors: true });
+    m.queues.mockResolvedValueOnce(queuesOf([], { hadErrors: true }));
+    await advance(30);
+    expect(mergeQueueState.queues[0].entries.find((e) => e.prId === prDbId(101))?.state).toBe("UNMERGEABLE");
+  });
 });
 
 describe("a pull request that leaves between the two requests", () => {
@@ -743,5 +760,41 @@ describe("outages, cooldowns and sign-out", () => {
     expect(m.membership).not.toHaveBeenCalled();
     expect(m.queues).not.toHaveBeenCalled();
     expect(mergeQueueState.loadFailed).toBe(true);
+  });
+
+  it("treats the in-flight run as stale when the client changes for the same user (token rotation)", async () => {
+    let stopCheck: (() => boolean) | undefined;
+    const pending = deferred<ReturnType<typeof discoveryOf>>();
+    m.discovery.mockImplementationOnce((_c: unknown, _r: unknown, _l: unknown, shouldStop?: () => boolean) => {
+      stopCheck = shouldStop;
+      return pending.promise;
+    });
+    await refresh();
+    expect(stopCheck?.()).toBe(false);
+    // Same user rotates token in another tab: identityEpoch stays the same, but getClient() returns a new client.
+    m.client = {};
+    expect(stopCheck?.()).toBe(true);
+    pending.resolve(discoveryOf());
+    await flush();
+    expect(m.membership).not.toHaveBeenCalled();
+    expect(mergeQueueState.updatedAt).toBeNull();
+  });
+
+  it("does not re-poll viewer-enqueued PRs from a removed repo after a discovery error", async () => {
+    repos = [repo(REPO), repo("acme/removed")];
+    m.discovery.mockResolvedValueOnce(discoveryOf({ enqueuedByViewer: new Set([prNodeId(102)]) }));
+    github.set(102, rawMembership(102, 2, {
+      author: { login: "hubot" },
+      repository: { nameWithOwner: "acme/removed" },
+    }));
+    await refresh();
+    expect(mergeQueueState.members[prDbId(102)]).toBeDefined();
+
+    // User removes acme/removed, then discovery errors on the remaining repo.
+    repos = [repo(REPO)];
+    await advance(11);
+    m.discovery.mockResolvedValueOnce(discoveryOf({ hadErrors: true }));
+    await refresh();
+    expect(requestedIds(1)).not.toContain(prNodeId(102));
   });
 });

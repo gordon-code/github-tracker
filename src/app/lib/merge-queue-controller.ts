@@ -156,7 +156,8 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     previous: ReadonlyMap<string, MergeQueueMembership>,
     members: Map<number, MergeQueueMembership>,
     nextCandidates: Set<string>,
-  ): void {
+  ): Set<number> {
+    const updatedPrIds = new Set<number>();
     const answered = new Map([...result.members.values()].map((member) => [member.prNodeId, member]));
     const prRepos = new Map(openPullRequests().map((pr) => [pr.nodeId, pr.repoFullName]));
     for (const nodeId of requested) {
@@ -167,10 +168,14 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
         nextCandidates.add(nodeId);
         continue;
       }
-      if (before) members.delete(before.prId);
+      if (before) {
+        members.delete(before.prId);
+        updatedPrIds.add(before.prId);
+      }
       nextCandidates.delete(nodeId);
       if (member?.state === "OPEN" && (member.queueEnabled || member.inQueue)) {
         members.set(member.prId, member);
+        updatedPrIds.add(member.prId);
         nextCandidates.add(nodeId);
       }
     }
@@ -179,6 +184,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       const repo = prRepos.get(nodeId) ?? previous.get(nodeId)?.repoFullName;
       if (repo) membershipForbidden.set(repo.toLowerCase(), repo);
     }
+    return updatedPrIds;
   }
 
   /** Loads the watched queues, then commits everything. Returns true when the queue fetch had errors. */
@@ -190,6 +196,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     skipQueues: boolean,
     previousMembers: Readonly<Record<number, MergeQueueMembership>>,
     members: Map<number, MergeQueueMembership>,
+    updatedPrIds: ReadonlySet<number>,
     nextCandidates: Set<string>,
   ): Promise<boolean> {
     const pinned = deps.getPinnedPrIds();
@@ -240,9 +247,9 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       if (prevQueue) {
         if (queueSkippedOrErrored) {
           const freshEntries = prevQueue.entries.filter((entry) => {
+            if (!updatedPrIds.has(entry.prId)) return true;
             const member = members.get(entry.prId);
-            if (!member) return true;
-            if (!member.inQueue || member.queueId !== id) return false;
+            if (!member || !member.inQueue || member.queueId !== id) return false;
             if (member.position !== null && member.position !== entry.position) return false;
             if (member.entryState !== null && member.entryState !== entry.state) return false;
             return true;
@@ -324,7 +331,9 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       if (found.hadErrors) {
         // The failed repos may hold pull requests that only discovery can find.
         for (const member of previous.values()) {
-          if (member.inQueue && sameLogin(member.enqueuerLogin, login)) nodeIds.add(member.prNodeId);
+          if (member.inQueue && sameLogin(member.enqueuerLogin, login) && repoKeys.has(member.repoFullName.toLowerCase())) {
+            nodeIds.add(member.prNodeId);
+          }
         }
       }
     }
@@ -345,9 +354,19 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     if (!membership.hadErrors) membershipForbidden.clear();
     const members = new Map<number, MergeQueueMembership>();
     const nextCandidates = new Set<string>();
-    applyMembership(requested, membership, previous, members, nextCandidates);
+    const updatedPrIds = applyMembership(requested, membership, previous, members, nextCandidates);
     const skipQueues = discoveryRateLimited || membership.rateLimited;
-    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, deps.isLeader(), skipQueues, previousMembers, members, nextCandidates);
+    const queuesFailed = await fetchQueuesAndCommit(
+      client,
+      isStale,
+      signal,
+      deps.isLeader(),
+      skipQueues,
+      previousMembers,
+      members,
+      updatedPrIds,
+      nextCandidates,
+    );
     return discoveryFailed || membership.hadErrors || queuesFailed;
   }
 
@@ -361,8 +380,18 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     if (!wasAnswered(membership, membership.members, membership.forbiddenPrNodeIds, membership.missingPrNodeIds)) return true;
     const members = new Map(Object.values(previousMembers).map((member) => [member.prId, member]));
     const nextCandidates = new Set(candidates);
-    applyMembership(requested, membership, previous, members, nextCandidates);
-    const queuesFailed = await fetchQueuesAndCommit(client, isStale, signal, false, membership.rateLimited, previousMembers, members, nextCandidates);
+    const updatedPrIds = applyMembership(requested, membership, previous, members, nextCandidates);
+    const queuesFailed = await fetchQueuesAndCommit(
+      client,
+      isStale,
+      signal,
+      false,
+      membership.rateLimited,
+      previousMembers,
+      members,
+      updatedPrIds,
+      nextCandidates,
+    );
     return membership.hadErrors || queuesFailed;
   }
 
@@ -388,7 +417,14 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
     const abort = new AbortController();
     runAbort = abort;
     const epoch = identityEpoch();
-    const isStale = (): boolean => destroyed || epoch !== identityEpoch();
+    const isCurrentClient = (): boolean => {
+      try {
+        return getClient() === client;
+      } catch {
+        return false;
+      }
+    };
+    const isStale = (): boolean => destroyed || epoch !== identityEpoch() || !isCurrentClient();
     let failed = false;
     try {
       failed = await (full ? fullRefresh(client, isStale, abort.signal) : tick(client, isStale, abort.signal));
@@ -407,7 +443,7 @@ export function createMergeQueueController(deps: MergeQueueControllerDeps): { on
       running = false;
     }
     if (destroyed) return;
-    if (isStale()) {
+    if (epoch !== identityEpoch()) {
       // Signed in as someone else: nothing learned so far applies.
       candidates = new Set();
       noQueueSince.clear();
