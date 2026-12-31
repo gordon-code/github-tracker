@@ -1664,6 +1664,84 @@ describe("DashboardPage — tracked tab", () => {
     });
   });
 
+  describe("reselecting a repo", () => {
+    const kept = { owner: "org", name: "kept", fullName: "org/kept" };
+    const reselected = { owner: "org", name: "reselected", fullName: "org/reselected" };
+    const trackedIds = () => viewStore.viewState.trackedItems.map((t) => t.id);
+
+    // Mounts with only org/kept selected while an item from org/reselected is still tracked.
+    async function mountWithRepoDeselected(): Promise<void> {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [kept] });
+      viewStore.updateViewState({
+        trackedItems: [{
+          id: 889,
+          number: 89,
+          type: "issue" as const,
+          source: "github" as const,
+          repoFullName: "org/reselected",
+          title: "Open in a deselected repo",
+          addedAt: Date.now(),
+        }],
+      });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([889]);
+    }
+
+    it("does not prune its tracked items before a refresh has fetched it, and prunes again afterwards", async () => {
+      await mountWithRepoDeselected();
+
+      configStore.updateConfig({ selectedRepos: [kept, reselected] });
+      expect(trackedIds()).toEqual([889]);
+
+      // The next refresh includes the repo and no longer finds the item: it was closed.
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([]);
+    });
+
+    it("does not prune its tracked items when a refresh started before the reselection lands", async () => {
+      await mountWithRepoDeselected();
+
+      let resolveFetch!: (data: DashboardData) => void;
+      vi.mocked(pollService.fetchAllData).mockReturnValueOnce(
+        new Promise((resolve) => { resolveFetch = resolve; }),
+      );
+      const inFlight = capturedFetchAll!();
+      configStore.updateConfig({ selectedRepos: [kept, reselected] });
+      resolveFetch({ issues: [], pullRequests: [], workflowRuns: [], errors: [] });
+      await inFlight;
+
+      expect(trackedIds()).toEqual([889]);
+    });
+  });
+
+  it("keeps a restored partial snapshot marked partial when it is persisted again", async () => {
+    vi.mocked(pollService.fetchAllData).mockReturnValue(new Promise(() => {}));
+    vi.mocked(snapshotLib.loadSnapshot).mockResolvedValue({
+      _v: 1,
+      login: "testuser",
+      savedAt: Date.now(),
+      issues: [makeIssue({ id: 1, repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      lastRefreshedAt: new Date(),
+      fetchHadErrors: true,
+      loadedRepos: ["org/repo"],
+    });
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent).toContain("1");
+    });
+
+    capturedOnTargetedData!({ issues: [], pullRequests: [], workflowRuns: [], errors: [] }, ["org/repo"], 0);
+
+    expect(snapshotLib.writeSnapshot).toHaveBeenLastCalledWith(
+      expect.objectContaining({ fetchHadErrors: true, loadedRepos: ["org/repo"] }),
+      "testuser",
+      "debounced",
+    );
+  });
+
   it("does not prune tracked items when hasFetchedFresh is false (cold start)", async () => {
     render(() => <DashboardPage />);
     configStore.updateConfig({

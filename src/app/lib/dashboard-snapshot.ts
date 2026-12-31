@@ -30,6 +30,10 @@ export interface DashboardSnapshotState {
   lastRefreshedAt: Date | null;
   /** The issues/PRs came from a truncated search, so open items may be missing. */
   resultsTruncated?: boolean;
+  /** The refresh behind this data failed in part, so open items may be missing. */
+  fetchHadErrors?: boolean;
+  /** Repos the refresh behind this data covered; absent when unknown (older records). */
+  loadedRepos?: string[];
 }
 
 export interface DashboardSnapshot extends DashboardSnapshotState {
@@ -103,6 +107,10 @@ function isValidKeyedArray(value: unknown): boolean {
   );
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 export async function loadSnapshot(login: string): Promise<DashboardSnapshot | null> {
   if (typeof indexedDB === "undefined" || !login) {
     return null;
@@ -160,6 +168,8 @@ export async function loadSnapshot(login: string): Promise<DashboardSnapshot | n
       workflowRuns: record.workflowRuns as WorkflowRun[],
       lastRefreshedAt,
       ...(record.resultsTruncated === true ? { resultsTruncated: true } : {}),
+      ...(record.fetchHadErrors === true ? { fetchHadErrors: true } : {}),
+      ...(isStringArray(record.loadedRepos) ? { loadedRepos: record.loadedRepos } : {}),
     };
   } catch (err) {
     console.warn("[dashboard-snapshot] Failed to load dashboard snapshot:", err);
@@ -172,6 +182,18 @@ async function performWrite(payload: DashboardSnapshot, token: number): Promise<
   try {
     const db = await getDb();
     if (token !== _writeToken) return false;
+    const existing = (await db.get(STORE_NAME, RECORD_KEY)) as Record<string, unknown> | undefined;
+    if (token !== _writeToken) return false;
+    if (
+      existing &&
+      typeof existing.login === "string" &&
+      existing.login.toLowerCase() === payload.login.toLowerCase() &&
+      existing.lastRefreshedAt instanceof Date &&
+      payload.lastRefreshedAt instanceof Date &&
+      existing.lastRefreshedAt.getTime() > payload.lastRefreshedAt.getTime()
+    ) {
+      return false;
+    }
     await db.put(STORE_NAME, payload, RECORD_KEY);
     return token === _writeToken;
   } catch (err) {
@@ -302,11 +324,15 @@ export function writeSnapshot(
     _v: SNAPSHOT_VERSION,
     login,
     savedAt: Date.now(),
-    issues: state.issues,
-    pullRequests: state.pullRequests,
-    workflowRuns: state.workflowRuns,
+    // Copied: the caller's arrays are live and can change before the write flushes,
+    // which would pair newer items with the completeness flags captured below.
+    issues: [...state.issues],
+    pullRequests: [...state.pullRequests],
+    workflowRuns: [...state.workflowRuns],
     lastRefreshedAt: state.lastRefreshedAt,
     ...(state.resultsTruncated ? { resultsTruncated: true } : {}),
+    ...(state.fetchHadErrors ? { fetchHadErrors: true } : {}),
+    ...(state.loadedRepos ? { loadedRepos: state.loadedRepos } : {}),
   };
   _pendingToken = capturedToken;
 

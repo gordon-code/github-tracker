@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "@solidjs/testing-library";
-import { makeIssue } from "../../helpers/index";
+import { makeIssue, makeWorkflowRun } from "../../helpers/index";
 import { FakeLockManager } from "../../helpers/fake-locks";
 import type { DashboardData } from "../../../src/app/services/poll";
 import type { SyncMessage } from "../../../src/app/lib/background-poll";
@@ -1387,6 +1387,141 @@ describe("DashboardPage multi-tab background polling integration", () => {
     dispatchVisibility("visible");
     await vi.waitFor(() => {
       expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+    });
+
+    expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);
+  });
+
+  it("applyFollowerSnapshot does not prune tracked items when the leader's refresh was partial, and prunes after a clean one", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    // Module registry still holds the follower's (last created) stores.
+    const { config } = await import("../../../src/app/stores/config");
+    const { viewState, updateViewState } = await import("../../../src/app/stores/view");
+    (config as { enableTracking: boolean }).enableTracking = true;
+    const issue = makeIssue({ id: 811, title: "Tracked", repoFullName: "org/repo" });
+    updateViewState({
+      trackedItems: [{
+        id: 811,
+        number: issue.number,
+        type: "issue",
+        source: "github",
+        repoFullName: "org/repo",
+        title: "Tracked",
+        addedAt: Date.now(),
+      }],
+    });
+    leader.mount();
+    follower.setFetchResult({ issues: [issue], pullRequests: [], workflowRuns: [], errors: [] });
+    follower.mount();
+    await follower.triggerPoll();
+    // Let the follower's own snapshot land first, or it can overwrite the leader's.
+    await vi.waitFor(async () => {
+      expect((await follower.snapshot.loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([811]);
+    });
+
+    // Issue/PR search failed with a 503 while workflow runs loaded.
+    leader.setFetchResult({
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [makeWorkflowRun({ id: 813, repoFullName: "org/repo" })],
+      errors: [{ repo: "search/issues", statusCode: 503, message: "Service Unavailable", retryable: true }],
+    });
+    await leader.triggerPoll();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+    expect((await follower.snapshot.loadSnapshot("alice"))?.workflowRuns.map((r) => r.id)).toEqual([813]);
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+    });
+
+    expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);
+
+    // A clean leader refresh without the item means it was closed.
+    dispatchVisibility("hidden");
+    follower.markExternalRefreshSpy.mockClear();
+    leader.setFetchResult({
+      issues: [makeIssue({ id: 812, title: "Other", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      errors: [],
+    });
+    await leader.triggerPoll();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+    });
+    expect(viewState.trackedItems).toHaveLength(0);
+  });
+
+  it("a write queued before a partial snapshot was applied does not make another follower prune tracked items", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    const laterFollower = await createTab("alice");
+    // Module registry still holds the later follower's (last created) stores.
+    const { config } = await import("../../../src/app/stores/config");
+    const { viewState, updateViewState } = await import("../../../src/app/stores/view");
+    (config as { enableTracking: boolean }).enableTracking = true;
+    const issue = makeIssue({ id: 811, title: "Tracked", repoFullName: "org/repo" });
+    updateViewState({
+      trackedItems: [{
+        id: 811,
+        number: issue.number,
+        type: "issue",
+        source: "github",
+        repoFullName: "org/repo",
+        title: "Tracked",
+        addedAt: Date.now(),
+      }],
+    });
+    leader.mount();
+    for (const tab of [follower, laterFollower]) {
+      tab.setFetchResult({ issues: [{ ...issue }], pullRequests: [], workflowRuns: [], errors: [] });
+      tab.mount();
+      await tab.triggerPoll();
+      // Let each follower's own snapshot land first, or it can overwrite the leader's.
+      await tab.snapshot.flushSnapshot();
+    }
+
+    // Issue/PR search failed with a 503 while workflow runs loaded.
+    leader.setFetchResult({
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [makeWorkflowRun({ id: 813, repoFullName: "org/repo" })],
+      errors: [{ repo: "search/issues", statusCode: 503, message: "Service Unavailable", retryable: true }],
+    });
+    await leader.triggerPoll();
+    await vi.waitFor(() => {
+      expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+      expect(laterFollower.capturedShouldSkipCatchUp()?.()).toBe(true);
+    });
+
+    // The follower queues a debounced write of its clean data, then applies the partial snapshot.
+    follower.capturedOnTargetedData()?.(emptyData, ["org/repo"], follower.getCurrentEpoch());
+    let resumeRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { resumeRead = resolve; });
+    const load = laterFollower.snapshot.loadSnapshot;
+    vi.spyOn(laterFollower.snapshot, "loadSnapshot").mockImplementationOnce(async (login) => {
+      await readGate;
+      return load(login);
+    });
+    dispatchVisibility("visible");
+    await vi.waitFor(() => {
+      expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+    });
+
+    // The queued write lands before the later follower reads the record.
+    await follower.snapshot.flushSnapshot();
+    resumeRead();
+    await vi.waitFor(() => {
+      expect(laterFollower.markExternalRefreshSpy).toHaveBeenCalled();
     });
 
     expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);

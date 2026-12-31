@@ -110,6 +110,39 @@ describe("dashboard-snapshot", () => {
     expect((await loadSnapshot("alice"))?.resultsTruncated).toBeFalsy();
   });
 
+  it("round-trips the fetchHadErrors flag and loadedRepos", async () => {
+    const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    await writeSnapshot(
+      makeSampleState({ fetchHadErrors: true, loadedRepos: ["org/repo"] }),
+      "alice",
+      "immediate",
+    );
+    const partial = await loadSnapshot("alice");
+    expect(partial?.fetchHadErrors).toBe(true);
+    expect(partial?.loadedRepos).toEqual(["org/repo"]);
+
+    await writeSnapshot(makeSampleState(), "alice", "immediate");
+    const plain = await loadSnapshot("alice");
+    expect(plain?.fetchHadErrors).toBeFalsy();
+    expect(plain?.loadedRepos).toBeUndefined();
+  });
+
+  it("saves the items present when the write was queued, even if the arrays change before it flushes", async () => {
+    const { writeSnapshot, flushSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    const state = makeSampleState();
+    void writeSnapshot(state, "alice", "debounced");
+    // The dashboard store reconciles its arrays in place.
+    state.issues.length = 0;
+    state.pullRequests[0] = makePullRequest({ id: 11 });
+    state.workflowRuns.push(makeWorkflowRun({ id: 101 }));
+    await flushSnapshot();
+
+    const loaded = await loadSnapshot("alice");
+    expect(loaded?.issues.map((i) => i.id)).toEqual([1]);
+    expect(loaded?.pullRequests.map((p) => p.id)).toEqual([10]);
+    expect(loaded?.workflowRuns.map((r) => r.id)).toEqual([100]);
+  });
+
   it("returns null on login mismatch", async () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     void writeSnapshot(makeSampleState(), "alice", "immediate");

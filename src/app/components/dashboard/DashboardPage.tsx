@@ -146,6 +146,7 @@ const [dashboardData, setDashboardData] = createStore<DashboardStore>(makeInitia
 function resetDashboardData(): void {
   realDataCommitted = false;
   batch(() => {
+    setLoadedRepos(null);
     setDashboardData("issues", reconcile([], KEYED));
     setDashboardData("pullRequests", reconcile([], KEYED));
     setDashboardData("workflowRuns", reconcile([], KEYED));
@@ -156,9 +157,23 @@ function resetDashboardData(): void {
 const [hasFetchedFresh, setHasFetchedFresh] = createSignal(false);
 export function _resetHasFetchedFresh(value = false) { setHasFetchedFresh(value); }
 
+/** True while the last refresh (fetched here or by the leader tab) failed in part. */
 const [lastFetchHadErrors, setLastFetchHadErrors] = createSignal(false);
 /** True while the loaded issues/PRs come from a truncated search (fetched here or by the leader tab). */
 const [resultsTruncated, setResultsTruncated] = createSignal(false);
+/** Repos covered by the refresh behind the loaded issues/PRs; null when unknown. */
+const [loadedRepos, setLoadedRepos] = createSignal<readonly string[] | null>(null);
+
+function polledRepoNames(): string[] {
+  return [...new Set([...config.selectedRepos, ...config.upstreamRepos].map((r) => r.fullName))];
+}
+
+/** Restores what a snapshot says about how complete its data is. Call in the batch that applies its items. */
+function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
+  setResultsTruncated(snap.resultsTruncated ?? false);
+  setLastFetchHadErrors(snap.fetchHadErrors ?? false);
+  setLoadedRepos(snap.loadedRepos ?? null);
+}
 
 // Jira state — module-level to persist across DashboardPage remounts (e.g., Settings → Dashboard navigation)
 const [jiraIssues, setJiraIssues] = createSignal<JiraIssue[]>([]);
@@ -605,6 +620,8 @@ async function pollFetch(force = false): Promise<DashboardData> {
   }
   const fetchEpoch = identityEpoch();
   const sessionEpoch = _dashboardSessionEpoch;
+  // Captured before fetching: the selection can change while the fetch is in flight.
+  const fetchedRepos = polledRepoNames();
   try {
     // Two-phase rendering: phase 1 callback fires with light issues + PRs
     // so the UI renders immediately. Phase 2 (enrichment + workflow runs)
@@ -672,10 +689,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // MAX_CONSECUTIVE_INTERRUPTED_MERGES refreshes in a row.
     const keepPrevious = (scope: "graphql" | "rest"): boolean =>
       Boolean(interrupted?.[scope]) && _consecutiveInterruptedRefreshes[scope] <= MAX_CONSECUTIVE_INTERRUPTED_MERGES;
-    const polledRepos = new Set([
-      ...config.selectedRepos.map((r) => r.fullName),
-      ...config.upstreamRepos.map((r) => r.fullName),
-    ]);
+    const polledRepos = new Set(polledRepoNames());
     const issues = keepPrevious("graphql")
       ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName)), data.issues)
       : data.issues;
@@ -698,6 +712,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
     batch(() => {
       setLastFetchHadErrors(hasErrors);
       setResultsTruncated(data.resultsTruncated ?? false);
+      setLoadedRepos(fetchedRepos);
       setHasFetchedFresh(true);
       setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
@@ -748,12 +763,15 @@ const [_hotCoordinator, _setHotCoordinator] = createSignal<{ destroy: () => void
 const [_eventsCoordinator, _setEventsCoordinator] = createSignal<{ destroy: () => void } | null>(null);
 
 function currentSnapshotState(): DashboardSnapshotState {
+  const loaded = loadedRepos();
   return {
     issues: unwrap(dashboardData.issues),
     pullRequests: unwrap(dashboardData.pullRequests),
     workflowRuns: unwrap(dashboardData.workflowRuns),
     lastRefreshedAt: dashboardData.lastRefreshedAt,
     ...(resultsTruncated() ? { resultsTruncated: true } : {}),
+    ...(lastFetchHadErrors() ? { fetchHadErrors: true } : {}),
+    ...(loaded ? { loadedRepos: [...loaded] } : {}),
   };
 }
 
@@ -936,7 +954,7 @@ export default function DashboardPage() {
       return;
     }
     const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
-    const snapTime = snap.savedAt || snap.lastRefreshedAt?.getTime() || 0;
+    const snapTime = snap.lastRefreshedAt?.getTime() || snap.savedAt || 0;
     if (currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs) {
       lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
       if (
@@ -951,7 +969,7 @@ export default function DashboardPage() {
     const workflowRuns = config.enableActions ? snap.workflowRuns : [];
     realDataCommitted = true;
     batch(() => {
-      setResultsTruncated(snap.resultsTruncated ?? false);
+      applySnapshotCompleteness(snap);
       setDashboardData("issues", reconcile(snap.issues, KEYED));
       setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
@@ -1261,17 +1279,16 @@ export default function DashboardPage() {
     // Same when a search hit a result limit: the missing items may still be open.
     if (resultsTruncated()) return;
 
-    const polledRepos = new Set([
-      ...config.selectedRepos.map((r) => r.fullName),
-      ...config.upstreamRepos.map((r) => r.fullName),
-    ]);
+    // Only repos the loaded data covers: a just-reselected repo hasn't been fetched yet.
+    const loaded = new Set(loadedRepos());
+    const prunableRepos = new Set(polledRepoNames().filter((name) => loaded.has(name)));
     const liveIssueIds = new Set(issues.map((i) => i.id));
     const livePrIds = new Set(prs.map((p) => p.id));
 
     const pruneKeys = new Set<string>();
     for (const item of viewState.trackedItems) {
       if (item.source === "jira") continue; // explicit guard — Jira items handled separately
-      if (!polledRepos.has(item.repoFullName)) continue; // repo deselected — keep item
+      if (!prunableRepos.has(item.repoFullName)) continue; // repo deselected or not fetched yet — keep item
       const isLive = item.type === "issue" ? liveIssueIds.has(item.id) : livePrIds.has(item.id);
       if (!isLive) pruneKeys.add(`${item.type}:${item.id}`);
     }
@@ -1317,7 +1334,7 @@ export default function DashboardPage() {
             return;
           }
           batch(() => {
-            setResultsTruncated(snap.resultsTruncated ?? false);
+            applySnapshotCompleteness(snap);
             setDashboardData("issues", reconcile(snap.issues, KEYED));
             setDashboardData("pullRequests", reconcile(snap.pullRequests, KEYED));
             setDashboardData("workflowRuns", reconcile(config.enableActions ? snap.workflowRuns : [], KEYED));
