@@ -1343,26 +1343,40 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
   });
 
-  it("applyFollowerSnapshot does not prune tracked items when the leader's results were truncated", async () => {
-    setDocumentVisibility("hidden");
-    const leader = await createTab("alice");
-    const follower = await createTab("alice");
-    // Module registry still holds the follower's (last created) stores.
+  async function seedTrackedIssue(id: number, addedAt = Date.now() - 10_000) {
     const { config } = await import("../../../src/app/stores/config");
     const { viewState, updateViewState } = await import("../../../src/app/stores/view");
     (config as { enableTracking: boolean }).enableTracking = true;
-    const issue = makeIssue({ id: 811, title: "Tracked", repoFullName: "org/repo" });
+    const issue = makeIssue({ id, title: "Tracked", repoFullName: "org/repo" });
     updateViewState({
       trackedItems: [{
-        id: 811,
+        id,
         number: issue.number,
         type: "issue",
         source: "github",
         repoFullName: "org/repo",
         title: "Tracked",
-        addedAt: Date.now(),
+        addedAt,
       }],
     });
+    return { config, viewState, issue };
+  }
+
+  function makePartial503Data(): DashboardData {
+    return {
+      issues: [],
+      pullRequests: [],
+      workflowRuns: [makeWorkflowRun({ id: 813, repoFullName: "org/repo" })],
+      errors: [{ repo: "search/issues", statusCode: 503, message: "Service Unavailable", retryable: true }],
+    };
+  }
+
+  it("applyFollowerSnapshot does not prune tracked items when the leader's results were truncated", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    const follower = await createTab("alice");
+    // Module registry still holds the follower's (last created) stores.
+    const { viewState, issue } = await seedTrackedIssue(811);
     leader.mount();
     follower.setFetchResult({ issues: [issue], pullRequests: [], workflowRuns: [], errors: [] });
     follower.mount();
@@ -1397,21 +1411,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     const leader = await createTab("alice");
     const follower = await createTab("alice");
     // Module registry still holds the follower's (last created) stores.
-    const { config } = await import("../../../src/app/stores/config");
-    const { viewState, updateViewState } = await import("../../../src/app/stores/view");
-    (config as { enableTracking: boolean }).enableTracking = true;
-    const issue = makeIssue({ id: 811, title: "Tracked", repoFullName: "org/repo" });
-    updateViewState({
-      trackedItems: [{
-        id: 811,
-        number: issue.number,
-        type: "issue",
-        source: "github",
-        repoFullName: "org/repo",
-        title: "Tracked",
-        addedAt: Date.now(),
-      }],
-    });
+    const { viewState, issue } = await seedTrackedIssue(811);
     leader.mount();
     follower.setFetchResult({ issues: [issue], pullRequests: [], workflowRuns: [], errors: [] });
     follower.mount();
@@ -1422,12 +1422,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     });
 
     // Issue/PR search failed with a 503 while workflow runs loaded.
-    leader.setFetchResult({
-      issues: [],
-      pullRequests: [],
-      workflowRuns: [makeWorkflowRun({ id: 813, repoFullName: "org/repo" })],
-      errors: [{ repo: "search/issues", statusCode: 503, message: "Service Unavailable", retryable: true }],
-    });
+    leader.setFetchResult(makePartial503Data());
     await leader.triggerPoll();
     await vi.waitFor(() => {
       expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
@@ -1460,71 +1455,157 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(viewState.trackedItems).toHaveLength(0);
   });
 
-  it("a write queued before a partial snapshot was applied does not make another follower prune tracked items", async () => {
+  it("a stale queued write does not overwrite a newer leader partial snapshot in IndexedDB", async () => {
+    const baseNow = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow - 60_000);
+    try {
+      setDocumentVisibility("hidden");
+      const leader = await createTab("alice");
+      await leader.snapshot.clearSnapshot();
+      const follower = await createTab("alice");
+      const laterFollower = await createTab("alice");
+      // Module registry still holds the later follower's (last created) stores.
+      const { viewState, issue } = await seedTrackedIssue(811);
+      leader.mount();
+      for (const tab of [follower, laterFollower]) {
+        tab.setFetchResult({ issues: [{ ...issue }], pullRequests: [], workflowRuns: [], errors: [] });
+        tab.mount();
+        await tab.triggerPoll();
+        await tab.snapshot.flushSnapshot();
+      }
+
+      // Advance clock deterministically so the leader's partial refresh has a strictly newer lastRefreshedAt.
+      vi.setSystemTime(baseNow);
+      leader.setFetchResult(makePartial503Data());
+      await leader.triggerPoll();
+      await vi.waitFor(() => {
+        expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+        expect(laterFollower.capturedShouldSkipCatchUp()?.()).toBe(true);
+      });
+
+      // The follower queues a debounced write of its older clean data, then applies the partial snapshot.
+      follower.capturedOnTargetedData()?.(emptyData, ["org/repo"], follower.getCurrentEpoch());
+      let resumeRead!: () => void;
+      const readGate = new Promise<void>((resolve) => { resumeRead = resolve; });
+      const load = laterFollower.snapshot.loadSnapshot;
+      vi.spyOn(laterFollower.snapshot, "loadSnapshot").mockImplementationOnce(async (login) => {
+        await readGate;
+        return load(login);
+      });
+      dispatchVisibility("visible");
+      await vi.waitFor(() => {
+        expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+      });
+
+      // The queued stale write flushes before the later follower reads; it must NOT overwrite the leader's partial snapshot.
+      await follower.snapshot.flushSnapshot();
+      const storedAfterFlush = await laterFollower.snapshot.loadSnapshot("alice");
+      expect(storedAfterFlush?.fetchHadErrors).toBe(true);
+      expect(storedAfterFlush?.workflowRuns.map((r) => r.id)).toEqual([813]);
+      expect(storedAfterFlush?.issues).toEqual([]);
+
+      resumeRead();
+      await vi.waitFor(() => {
+        expect(laterFollower.markExternalRefreshSpy).toHaveBeenCalled();
+      });
+      expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("applyFollowerSnapshot rejects a snapshot whose lastRefreshedAt is older than local data even when savedAt is newer", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
     const follower = await createTab("alice");
-    const laterFollower = await createTab("alice");
-    // Module registry still holds the later follower's (last created) stores.
-    const { config } = await import("../../../src/app/stores/config");
-    const { viewState, updateViewState } = await import("../../../src/app/stores/view");
-    (config as { enableTracking: boolean }).enableTracking = true;
-    const issue = makeIssue({ id: 811, title: "Tracked", repoFullName: "org/repo" });
-    updateViewState({
-      trackedItems: [{
-        id: 811,
-        number: issue.number,
-        type: "issue",
-        source: "github",
-        repoFullName: "org/repo",
-        title: "Tracked",
-        addedAt: Date.now(),
-      }],
-    });
     leader.mount();
-    for (const tab of [follower, laterFollower]) {
-      tab.setFetchResult({ issues: [{ ...issue }], pullRequests: [], workflowRuns: [], errors: [] });
-      tab.mount();
-      await tab.triggerPoll();
-      // Let each follower's own snapshot land first, or it can overwrite the leader's.
-      await tab.snapshot.flushSnapshot();
-    }
-
-    // Issue/PR search failed with a 503 while workflow runs loaded.
-    leader.setFetchResult({
-      issues: [],
+    follower.setFetchResult({
+      issues: [makeIssue({ id: 831, title: "Newer Local", repoFullName: "org/repo" })],
       pullRequests: [],
-      workflowRuns: [makeWorkflowRun({ id: 813, repoFullName: "org/repo" })],
-      errors: [{ repo: "search/issues", statusCode: 503, message: "Service Unavailable", retryable: true }],
+      workflowRuns: [],
+      errors: [],
     });
-    await leader.triggerPoll();
+    follower.mount();
+    await follower.triggerPoll();
+    await follower.snapshot.flushSnapshot();
+
+    const localSnap = await follower.snapshot.loadSnapshot("alice");
+    const localRefreshedMs = localSnap!.lastRefreshedAt!.getTime();
+    vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValueOnce({
+      _v: 1,
+      login: "alice",
+      savedAt: localRefreshedMs + 60_000, // savedAt is newer
+      lastRefreshedAt: new Date(localRefreshedMs - 60_000), // lastRefreshedAt is older
+      issues: [makeIssue({ id: 832, title: "Stale Remote", repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+    });
+
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
     await vi.waitFor(() => {
       expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
-      expect(laterFollower.capturedShouldSkipCatchUp()?.()).toBe(true);
-    });
-
-    // The follower queues a debounced write of its clean data, then applies the partial snapshot.
-    follower.capturedOnTargetedData()?.(emptyData, ["org/repo"], follower.getCurrentEpoch());
-    let resumeRead!: () => void;
-    const readGate = new Promise<void>((resolve) => { resumeRead = resolve; });
-    const load = laterFollower.snapshot.loadSnapshot;
-    vi.spyOn(laterFollower.snapshot, "loadSnapshot").mockImplementationOnce(async (login) => {
-      await readGate;
-      return load(login);
     });
     dispatchVisibility("visible");
-    await vi.waitFor(() => {
-      expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
-    });
+    await flushAsync();
 
-    // The queued write lands before the later follower reads the record.
-    await follower.snapshot.flushSnapshot();
-    resumeRead();
-    await vi.waitFor(() => {
-      expect(laterFollower.markExternalRefreshSpy).toHaveBeenCalled();
-    });
+    // Must not adopt the older-refreshed snapshot.
+    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+  });
 
-    expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);
+  it("cold follower adopting a clean leader snapshot prunes closed items when scope matches, and keeps them when scope differs", async () => {
+    const baseNow = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow - 60_000);
+    try {
+      setDocumentVisibility("hidden");
+      const leader = await createTab("alice");
+      await leader.snapshot.clearSnapshot();
+      const follower = await createTab("alice");
+      const { config, viewState } = await seedTrackedIssue(841);
+
+      leader.mount();
+      follower.mount();
+      // Cold follower: never ran its own pollFetch.
+
+      // 1. Leader writes a clean snapshot with a DIFFERENT search scope (follower tracks a bot user leader didn't).
+      (config as { trackedUsers: Array<{ login: string; avatarUrl: string; name: null; type: "bot" }> }).trackedUsers = [
+        { login: "renovate", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "bot" },
+      ];
+      leader.setFetchResult({
+        issues: [makeIssue({ id: 842, title: "Other", repoFullName: "org/repo" })],
+        pullRequests: [],
+        workflowRuns: [],
+        errors: [],
+      });
+      await leader.triggerPoll();
+      await vi.waitFor(() => {
+        expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+      });
+      dispatchVisibility("visible");
+      await vi.waitFor(() => {
+        expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+      });
+      // Scope mismatch -> tracked item is kept.
+      expect(viewState.trackedItems.map((t) => t.id)).toEqual([841]);
+
+      // 2. Now follower's config matches leader's scope -> adopting a clean leader snapshot prunes closed item 841.
+      dispatchVisibility("hidden");
+      follower.markExternalRefreshSpy.mockClear();
+      (config as { trackedUsers: unknown[] }).trackedUsers = [];
+      vi.setSystemTime(baseNow);
+      await leader.triggerPoll();
+      await vi.waitFor(() => {
+        expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true);
+      });
+      dispatchVisibility("visible");
+      await vi.waitFor(() => {
+        expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
+      });
+      expect(viewState.trackedItems).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("applyFollowerSnapshot discards a resolved snapshot if promoted to leader while loadSnapshot is suspended", async () => {

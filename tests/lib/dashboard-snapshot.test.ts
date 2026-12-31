@@ -35,20 +35,40 @@ function makeSampleState(overrides?: Partial<DashboardSnapshotState>): Dashboard
   };
 }
 
-// Re-imports the module with a fresh DB connection whose `put` calls are counted
-// (and, when `gate` is given, held until it resolves).
+// Intercepts `tx.store.put` on every readwrite transaction opened on `db`.
+function spyReadwriteStorePut(
+  db: Awaited<ReturnType<typeof idbHoisted.realOpenDB>>,
+  impl: (origPut: (...args: unknown[]) => Promise<unknown>, ...args: unknown[]) => Promise<unknown>,
+): void {
+  const origTx = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementation((...txArgs: Parameters<typeof origTx>) => {
+    const tx = origTx(...txArgs);
+    if (txArgs[1] === "readwrite" && "store" in tx && tx.store) {
+      const store = tx.store as { put: (...putArgs: unknown[]) => Promise<unknown> };
+      const origPut = store.put.bind(store);
+      vi.spyOn(store, "put").mockImplementation((...putArgs: unknown[]) => impl(origPut, ...putArgs));
+    }
+    return tx;
+  });
+}
+
+// Re-imports the module with a fresh DB connection whose snapshot-record `put` calls are counted
+// (and, when `gate` is given, held after the IDB put finishes until `gate` resolves).
 async function installPutCounter(gate?: Promise<void>): Promise<() => number> {
   vi.resetModules();
   const idb = await import("idb");
   let putCount = 0;
   vi.mocked(idb.openDB).mockImplementation(async (...args: Parameters<typeof idbHoisted.realOpenDB>) => {
     const db = await idbHoisted.realOpenDB(...args);
-    const origPut = db.put.bind(db);
-    vi.spyOn(db, "put").mockImplementation((async (...putArgs: Parameters<typeof origPut>) => {
-      putCount++;
-      if (gate) await gate;
+    spyReadwriteStorePut(db, async (origPut, ...putArgs) => {
+      if (putArgs[1] === RECORD_KEY) {
+        putCount++;
+        const result = await origPut(...putArgs);
+        if (gate) await gate;
+        return result;
+      }
       return origPut(...putArgs);
-    }) as typeof db.put);
+    });
     return db;
   });
   return () => putCount;
@@ -110,37 +130,174 @@ describe("dashboard-snapshot", () => {
     expect((await loadSnapshot("alice"))?.resultsTruncated).toBeFalsy();
   });
 
-  it("round-trips the fetchHadErrors flag and loadedRepos", async () => {
+  it("round-trips fetchHadErrors and cleanRefreshScope, dropping cleanRefreshScope on partial snapshots", async () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    const scope = { repos: ["org/repo"], searchKey: '["alice",[],[]]', startedAt: 1_700_000_000_000 };
+
     await writeSnapshot(
-      makeSampleState({ fetchHadErrors: true, loadedRepos: ["org/repo"] }),
+      makeSampleState({ cleanRefreshScope: scope }),
+      "alice",
+      "immediate",
+    );
+    const clean = await loadSnapshot("alice");
+    expect(clean?.fetchHadErrors).toBeFalsy();
+    expect(clean?.cleanRefreshScope).toEqual(scope);
+
+    // Partial or truncated snapshots never expose cleanRefreshScope.
+    await writeSnapshot(
+      makeSampleState({ fetchHadErrors: true, cleanRefreshScope: scope }),
       "alice",
       "immediate",
     );
     const partial = await loadSnapshot("alice");
     expect(partial?.fetchHadErrors).toBe(true);
-    expect(partial?.loadedRepos).toEqual(["org/repo"]);
+    expect(partial?.cleanRefreshScope).toBeUndefined();
+
+    await writeSnapshot(
+      makeSampleState({ resultsTruncated: true, cleanRefreshScope: scope }),
+      "alice",
+      "immediate",
+    );
+    const truncated = await loadSnapshot("alice");
+    expect(truncated?.resultsTruncated).toBe(true);
+    expect(truncated?.cleanRefreshScope).toBeUndefined();
+
+    // Empty repos array round-trips as [] (distinct from undefined).
+    await writeSnapshot(
+      makeSampleState({ cleanRefreshScope: { repos: [], searchKey: '["alice",[],[]]', startedAt: 0 } }),
+      "alice",
+      "immediate",
+    );
+    expect((await loadSnapshot("alice"))?.cleanRefreshScope?.repos).toEqual([]);
 
     await writeSnapshot(makeSampleState(), "alice", "immediate");
     const plain = await loadSnapshot("alice");
     expect(plain?.fetchHadErrors).toBeFalsy();
-    expect(plain?.loadedRepos).toBeUndefined();
+    expect(plain?.cleanRefreshScope).toBeUndefined();
   });
 
-  it("saves the items present when the write was queued, even if the arrays change before it flushes", async () => {
+  it.each([
+    { label: "non-string repos", badScope: { repos: [123], searchKey: "bad", startedAt: 10 } },
+    { label: "negative startedAt", badScope: { repos: ["org/repo"], searchKey: "ok", startedAt: -1 } },
+    { label: "non-finite startedAt", badScope: { repos: ["org/repo"], searchKey: "ok", startedAt: Number.POSITIVE_INFINITY } },
+  ])("drops corrupt cleanRefreshScope ($label) and non-boolean fetchHadErrors without discarding the snapshot", async ({ badScope }) => {
+    const { loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    const db = await idbHoisted.realOpenDB(DB_NAME, 1);
+    await db.put(
+      STORE_NAME,
+      {
+        _v: 1,
+        login: "alice",
+        savedAt: Date.now(),
+        issues: [makeIssue({ id: 1 })],
+        pullRequests: [],
+        workflowRuns: [],
+        lastRefreshedAt: new Date("2026-10-30T12:00:00.000Z"),
+        fetchHadErrors: "true",
+        cleanRefreshScope: badScope,
+      },
+      RECORD_KEY,
+    );
+    const loaded = await loadSnapshot("alice");
+    expect(loaded?.issues.map((i) => i.id)).toEqual([1]);
+    expect(loaded?.fetchHadErrors).toBeUndefined();
+    expect(loaded?.cleanRefreshScope).toBeUndefined();
+  });
+
+  it("saves the items and scope present when the write was queued, even if arrays mutate before flush", async () => {
     const { writeSnapshot, flushSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
-    const state = makeSampleState();
+    const repos = ["org/repo"];
+    const state = makeSampleState({
+      cleanRefreshScope: { repos, searchKey: '["alice",[],[]]', startedAt: 1_700_000_000_000 },
+    });
     void writeSnapshot(state, "alice", "debounced");
     // The dashboard store reconciles its arrays in place.
     state.issues.length = 0;
     state.pullRequests[0] = makePullRequest({ id: 11 });
     state.workflowRuns.push(makeWorkflowRun({ id: 101 }));
+    repos.push("org/mutated-later");
     await flushSnapshot();
 
     const loaded = await loadSnapshot("alice");
     expect(loaded?.issues.map((i) => i.id)).toEqual([1]);
     expect(loaded?.pullRequests.map((p) => p.id)).toEqual([10]);
     expect(loaded?.workflowRuns.map((r) => r.id)).toEqual([100]);
+    expect(loaded?.cleanRefreshScope?.repos).toEqual(["org/repo"]);
+  });
+
+  it("rejects stale writes with older or null lastRefreshedAt for the same user, while allowing equal/newer or other-user writes", async () => {
+    const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    const t1 = new Date("2026-10-30T12:00:00.000Z");
+    const t2 = new Date("2026-10-30T12:05:00.000Z");
+
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 2 })], lastRefreshedAt: t2 }), "Alice", "immediate"),
+    ).resolves.toBe(true);
+
+    // Older timestamp for same user (case-insensitive) is rejected.
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 1 })], lastRefreshedAt: t1 }), "alice", "immediate"),
+    ).resolves.toBe(false);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([2]);
+
+    // Null lastRefreshedAt cannot overwrite a dated record for the same user.
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 3 })], lastRefreshedAt: null }), "alice", "immediate"),
+    ).resolves.toBe(false);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([2]);
+
+    // Equal timestamp is accepted.
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 4 })], lastRefreshedAt: t2 }), "alice", "immediate"),
+    ).resolves.toBe(true);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([4]);
+
+    // ISO-string lastRefreshedAt stored on disk (legacy record without companion meta) also blocks an older write.
+    const db = await idbHoisted.realOpenDB(DB_NAME, 1);
+    await db.delete(STORE_NAME, "meta");
+    await db.put(
+      STORE_NAME,
+      {
+        _v: 1,
+        login: "alice",
+        savedAt: t2.getTime(),
+        issues: [makeIssue({ id: 5 })],
+        pullRequests: [],
+        workflowRuns: [],
+        lastRefreshedAt: t2.toISOString(),
+      },
+      RECORD_KEY,
+    );
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 6 })], lastRefreshedAt: t1 }), "alice", "immediate"),
+    ).resolves.toBe(false);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([5]);
+
+    // A stored record with null lastRefreshedAt allows an incoming dated write.
+    await db.delete(STORE_NAME, "meta");
+    await db.put(
+      STORE_NAME,
+      {
+        _v: 1,
+        login: "alice",
+        savedAt: t2.getTime(),
+        issues: [makeIssue({ id: 8 })],
+        pullRequests: [],
+        workflowRuns: [],
+        lastRefreshedAt: null,
+      },
+      RECORD_KEY,
+    );
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 9 })], lastRefreshedAt: t1 }), "alice", "immediate"),
+    ).resolves.toBe(true);
+    expect((await loadSnapshot("alice"))?.issues.map((i) => i.id)).toEqual([9]);
+
+    // A different user's write is allowed even with an older timestamp.
+    await expect(
+      writeSnapshot(makeSampleState({ issues: [makeIssue({ id: 7 })], lastRefreshedAt: t1 }), "bob", "immediate"),
+    ).resolves.toBe(true);
+    expect((await loadSnapshot("bob"))?.issues.map((i) => i.id)).toEqual([7]);
   });
 
   it("returns null on login mismatch", async () => {
@@ -373,11 +530,10 @@ describe("dashboard-snapshot", () => {
     vi.mocked(idb.openDB).mockImplementation(async (...args: Parameters<typeof idbHoisted.realOpenDB>) => {
       await openGate;
       const db = await idbHoisted.realOpenDB(...args);
-      const origPut = db.put.bind(db);
-      vi.spyOn(db, "put").mockImplementation((async (...putArgs: Parameters<typeof origPut>) => {
+      spyReadwriteStorePut(db, (origPut, ...putArgs) => {
         putCalls++;
         return origPut(...putArgs);
-      }) as typeof db.put);
+      });
       return db;
     });
 
@@ -425,10 +581,18 @@ describe("dashboard-snapshot", () => {
     let deleteCount = 0;
     vi.mocked(idb.openDB).mockImplementation(async (...args: Parameters<typeof idbHoisted.realOpenDB>) => {
       const db = await idbHoisted.realOpenDB(...args);
-      const origDelete = db.delete.bind(db);
-      vi.spyOn(db, "delete").mockImplementation(async (...deleteArgs: Parameters<typeof origDelete>) => {
-        deleteCount++;
-        return origDelete(...deleteArgs);
+      const origTx = db.transaction.bind(db);
+      vi.spyOn(db, "transaction").mockImplementation((...txArgs: Parameters<typeof origTx>) => {
+        const tx = origTx(...txArgs);
+        if (txArgs[1] === "readwrite" && "store" in tx && tx.store) {
+          const store = tx.store as { delete: (...deleteArgs: unknown[]) => Promise<unknown> };
+          const origDelete = store.delete.bind(store);
+          vi.spyOn(store, "delete").mockImplementation((...deleteArgs: unknown[]) => {
+            if (deleteArgs[0] === RECORD_KEY) deleteCount++;
+            return origDelete(...deleteArgs);
+          });
+        }
+        return tx;
       });
       return db;
     });
@@ -546,8 +710,8 @@ describe("dashboard-snapshot", () => {
 
     vi.mocked(idb.openDB).mockImplementation(async (...args: Parameters<typeof idbHoisted.realOpenDB>) => {
       const db = await idbHoisted.realOpenDB(...args);
-      vi.spyOn(db, "put").mockRejectedValue(
-        new DOMException("QuotaExceededError", "QuotaExceededError"),
+      spyReadwriteStorePut(db, () =>
+        Promise.reject(new DOMException("QuotaExceededError", "QuotaExceededError")),
       );
       return db;
     });
@@ -610,8 +774,8 @@ describe("dashboard-snapshot", () => {
     const idb = await import("idb");
     vi.mocked(idb.openDB).mockImplementation(async (...args: Parameters<typeof idbHoisted.realOpenDB>) => {
       const db = await idbHoisted.realOpenDB(...args);
-      vi.spyOn(db, "put").mockRejectedValue(
-        new DOMException("QuotaExceededError", "QuotaExceededError"),
+      spyReadwriteStorePut(db, () =>
+        Promise.reject(new DOMException("QuotaExceededError", "QuotaExceededError")),
       );
       return db;
     });

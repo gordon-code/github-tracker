@@ -6,6 +6,7 @@ const DB_NAME = "github-tracker-snapshot";
 const DB_VERSION = 1;
 const STORE_NAME = "snapshot";
 const RECORD_KEY = "current";
+const META_KEY = "meta";
 
 export const MAX_SNAPSHOT_ITEMS = 5_000;
 export const DEBOUNCE_MS = 5_000;
@@ -23,6 +24,15 @@ try {
   // Ignore storage errors in restricted environments
 }
 
+export interface RefreshScope {
+  /** Repositories queried by this complete refresh (selectedRepos ∪ upstreamRepos). */
+  repos: string[];
+  /** Canonical fingerprint of userLogin, trackedUsers (login:type), and monitoredRepos. */
+  searchKey: string;
+  /** Wall-clock timestamp (ms) captured before the fetch started. */
+  startedAt: number;
+}
+
 export interface DashboardSnapshotState {
   issues: Issue[];
   pullRequests: PullRequest[];
@@ -32,8 +42,8 @@ export interface DashboardSnapshotState {
   resultsTruncated?: boolean;
   /** The refresh behind this data failed in part, so open items may be missing. */
   fetchHadErrors?: boolean;
-  /** Repos the refresh behind this data covered; absent when unknown (older records). */
-  loadedRepos?: string[];
+  /** Scope and start time of the complete, error-free refresh behind this data; absent when partial or unknown. */
+  cleanRefreshScope?: RefreshScope;
 }
 
 export interface DashboardSnapshot extends DashboardSnapshotState {
@@ -42,10 +52,15 @@ export interface DashboardSnapshot extends DashboardSnapshotState {
   savedAt: number;
 }
 
+interface SnapshotMeta {
+  login: string;
+  lastRefreshedAt: Date | null;
+}
+
 interface SnapshotDB {
   snapshot: {
     key: string;
-    value: DashboardSnapshot;
+    value: DashboardSnapshot | SnapshotMeta;
   };
 }
 
@@ -107,8 +122,73 @@ function isValidKeyedArray(value: unknown): boolean {
   );
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
+function parseRefreshScope(value: unknown): RefreshScope | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (
+    !Array.isArray(raw.repos) ||
+    !raw.repos.every((item) => typeof item === "string") ||
+    typeof raw.searchKey !== "string" ||
+    typeof raw.startedAt !== "number" ||
+    !Number.isFinite(raw.startedAt) ||
+    raw.startedAt < 0
+  ) {
+    return undefined;
+  }
+  return { repos: [...raw.repos], searchKey: raw.searchKey, startedAt: raw.startedAt };
+}
+
+function pickCompletenessFlags(
+  source: { resultsTruncated?: unknown; fetchHadErrors?: unknown; cleanRefreshScope?: unknown },
+): Pick<DashboardSnapshotState, "resultsTruncated" | "fetchHadErrors" | "cleanRefreshScope"> {
+  const resultsTruncated = source.resultsTruncated === true;
+  const fetchHadErrors = source.fetchHadErrors === true;
+  const cleanRefreshScope = !resultsTruncated && !fetchHadErrors ? parseRefreshScope(source.cleanRefreshScope) : undefined;
+  return {
+    ...(resultsTruncated ? { resultsTruncated: true } : {}),
+    ...(fetchHadErrors ? { fetchHadErrors: true } : {}),
+    ...(cleanRefreshScope ? { cleanRefreshScope } : {}),
+  };
+}
+
+function parseTimestampMs(value: unknown): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (typeof value === "string") {
+    const ms = new Date(value).getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+  return null;
+}
+
+function isStoredSnapshotNewer(
+  existing: Record<string, unknown> | undefined,
+  payload: DashboardSnapshot,
+): boolean {
+  if (!existing || typeof existing.login !== "string") return false;
+  if (existing.login.toLowerCase() !== payload.login.toLowerCase()) return false;
+  const existingMs = parseTimestampMs(existing.lastRefreshedAt);
+  if (existingMs === null) return false;
+  const incomingMs = parseTimestampMs(payload.lastRefreshedAt);
+  if (incomingMs === null) return true;
+  return existingMs > incomingMs;
+}
+
+function buildSnapshotPayload(state: DashboardSnapshotState, login: string): DashboardSnapshot {
+  return {
+    _v: SNAPSHOT_VERSION,
+    login,
+    savedAt: Date.now(),
+    // Copied: the caller's arrays are live and can change before the write flushes,
+    // which would pair newer items with the completeness flags captured below.
+    issues: [...state.issues],
+    pullRequests: [...state.pullRequests],
+    workflowRuns: [...state.workflowRuns],
+    lastRefreshedAt: state.lastRefreshedAt,
+    ...pickCompletenessFlags(state),
+  };
 }
 
 export async function loadSnapshot(login: string): Promise<DashboardSnapshot | null> {
@@ -142,21 +222,10 @@ export async function loadSnapshot(login: string): Promise<DashboardSnapshot | n
       return null;
     }
     let lastRefreshedAt: Date | null = null;
-    if (record.lastRefreshedAt === null) {
-      lastRefreshedAt = null;
-    } else if (record.lastRefreshedAt instanceof Date) {
-      if (Number.isNaN(record.lastRefreshedAt.getTime())) {
-        return null;
-      }
-      lastRefreshedAt = record.lastRefreshedAt;
-    } else if (typeof record.lastRefreshedAt === "string") {
-      const parsedDate = new Date(record.lastRefreshedAt);
-      if (Number.isNaN(parsedDate.getTime())) {
-        return null;
-      }
-      lastRefreshedAt = parsedDate;
-    } else {
-      return null;
+    if (record.lastRefreshedAt !== null) {
+      const ms = parseTimestampMs(record.lastRefreshedAt);
+      if (ms === null) return null;
+      lastRefreshedAt = record.lastRefreshedAt instanceof Date ? record.lastRefreshedAt : new Date(ms);
     }
 
     return {
@@ -167,9 +236,7 @@ export async function loadSnapshot(login: string): Promise<DashboardSnapshot | n
       pullRequests: record.pullRequests as PullRequest[],
       workflowRuns: record.workflowRuns as WorkflowRun[],
       lastRefreshedAt,
-      ...(record.resultsTruncated === true ? { resultsTruncated: true } : {}),
-      ...(record.fetchHadErrors === true ? { fetchHadErrors: true } : {}),
-      ...(isStringArray(record.loadedRepos) ? { loadedRepos: record.loadedRepos } : {}),
+      ...pickCompletenessFlags(record),
     };
   } catch (err) {
     console.warn("[dashboard-snapshot] Failed to load dashboard snapshot:", err);
@@ -182,19 +249,17 @@ async function performWrite(payload: DashboardSnapshot, token: number): Promise<
   try {
     const db = await getDb();
     if (token !== _writeToken) return false;
-    const existing = (await db.get(STORE_NAME, RECORD_KEY)) as Record<string, unknown> | undefined;
-    if (token !== _writeToken) return false;
-    if (
-      existing &&
-      typeof existing.login === "string" &&
-      existing.login.toLowerCase() === payload.login.toLowerCase() &&
-      existing.lastRefreshedAt instanceof Date &&
-      payload.lastRefreshedAt instanceof Date &&
-      existing.lastRefreshedAt.getTime() > payload.lastRefreshedAt.getTime()
-    ) {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.done.catch(() => {});
+    const meta = (await tx.store.get(META_KEY)) as Record<string, unknown> | undefined;
+    const existing = meta ?? ((await tx.store.get(RECORD_KEY)) as Record<string, unknown> | undefined);
+    if (token !== _writeToken || isStoredSnapshotNewer(existing, payload)) {
+      await tx.done;
       return false;
     }
-    await db.put(STORE_NAME, payload, RECORD_KEY);
+    await tx.store.put(payload, RECORD_KEY);
+    await tx.store.put({ login: payload.login, lastRefreshedAt: payload.lastRefreshedAt }, META_KEY);
+    await tx.done;
     return token === _writeToken;
   } catch (err) {
     console.warn("[dashboard-snapshot] Failed to write dashboard snapshot:", err);
@@ -207,12 +272,20 @@ async function performWrite(payload: DashboardSnapshot, token: number): Promise<
   }
 }
 
+async function deleteSnapshotRecords(db: IDBPDatabase<SnapshotDB>): Promise<void> {
+  const tx = db.transaction(STORE_NAME, "readwrite");
+  tx.done.catch(() => {});
+  await tx.store.delete(RECORD_KEY);
+  await tx.store.delete(META_KEY);
+  await tx.done;
+}
+
 async function performDelete(token: number): Promise<void> {
   if (token !== _writeToken) return;
   try {
     const db = await getDb();
     if (token !== _writeToken) return;
-    await db.delete(STORE_NAME, RECORD_KEY);
+    await deleteSnapshotRecords(db);
   } catch (err) {
     console.warn("[dashboard-snapshot] Failed to discard dashboard snapshot:", err);
   }
@@ -320,20 +393,7 @@ export function writeSnapshot(
   const commitPromise = new Promise<boolean>((resolve) => {
     _pendingResolvers.push(resolve);
   });
-  _pendingPayload = {
-    _v: SNAPSHOT_VERSION,
-    login,
-    savedAt: Date.now(),
-    // Copied: the caller's arrays are live and can change before the write flushes,
-    // which would pair newer items with the completeness flags captured below.
-    issues: [...state.issues],
-    pullRequests: [...state.pullRequests],
-    workflowRuns: [...state.workflowRuns],
-    lastRefreshedAt: state.lastRefreshedAt,
-    ...(state.resultsTruncated ? { resultsTruncated: true } : {}),
-    ...(state.fetchHadErrors ? { fetchHadErrors: true } : {}),
-    ...(state.loadedRepos ? { loadedRepos: state.loadedRepos } : {}),
-  };
+  _pendingPayload = buildSnapshotPayload(state, login);
   _pendingToken = capturedToken;
 
   if (coalesceOntoImmediate) {
@@ -374,7 +434,7 @@ export function clearSnapshot(): Promise<void> {
   return enqueueMutation(async () => {
     try {
       const db = await getDb();
-      await db.delete(STORE_NAME, RECORD_KEY);
+      await deleteSnapshotRecords(db);
     } catch (err) {
       console.warn("[dashboard-snapshot] Failed to clear dashboard snapshot:", err);
     }
@@ -400,7 +460,8 @@ export function clearSnapshotIfLogin(login: string): Promise<void> {
       const db = await getDb();
       const tx = db.transaction(STORE_NAME, "readwrite");
       tx.done.catch(() => {});
-      const raw = (await tx.store.get(RECORD_KEY)) as unknown;
+      const meta = (await tx.store.get(META_KEY)) as unknown;
+      const raw = meta ?? ((await tx.store.get(RECORD_KEY)) as unknown);
       if (
         raw &&
         typeof raw === "object" &&
@@ -408,6 +469,7 @@ export function clearSnapshotIfLogin(login: string): Promise<void> {
         ((raw as Record<string, unknown>).login as string).toLowerCase() === targetLower
       ) {
         await tx.store.delete(RECORD_KEY);
+        await tx.store.delete(META_KEY);
       }
       await tx.done;
     } catch (err) {

@@ -35,7 +35,7 @@ import {
 } from "../../services/poll";
 import { user, onAuthCleared, identityEpoch, DEP_META_STORAGE_KEY, jiraAuth, setJiraAuth, isJiraAuthenticated, clearJiraAuth } from "../../stores/auth";
 import { isUnauthorizedError } from "../../lib/http-errors";
-import { loadSnapshot, writeSnapshot, clearSnapshotIfLogin, type DashboardSnapshotState } from "../../lib/dashboard-snapshot";
+import { loadSnapshot, writeSnapshot, clearSnapshotIfLogin, type DashboardSnapshotState, type RefreshScope } from "../../lib/dashboard-snapshot";
 import {
   isLeader,
   startLeaderElection,
@@ -146,7 +146,7 @@ const [dashboardData, setDashboardData] = createStore<DashboardStore>(makeInitia
 function resetDashboardData(): void {
   realDataCommitted = false;
   batch(() => {
-    setLoadedRepos(null);
+    setCleanRefreshScope(null);
     setDashboardData("issues", reconcile([], KEYED));
     setDashboardData("pullRequests", reconcile([], KEYED));
     setDashboardData("workflowRuns", reconcile([], KEYED));
@@ -161,18 +161,75 @@ export function _resetHasFetchedFresh(value = false) { setHasFetchedFresh(value)
 const [lastFetchHadErrors, setLastFetchHadErrors] = createSignal(false);
 /** True while the loaded issues/PRs come from a truncated search (fetched here or by the leader tab). */
 const [resultsTruncated, setResultsTruncated] = createSignal(false);
-/** Repos covered by the refresh behind the loaded issues/PRs; null when unknown. */
-const [loadedRepos, setLoadedRepos] = createSignal<readonly string[] | null>(null);
+/** Scope and start time of the complete, error-free refresh behind the loaded issues/PRs; null when partial or unknown. */
+const [cleanRefreshScope, setCleanRefreshScope] = createSignal<RefreshScope | null>(null);
+/** Monotonic sequence incremented on every pollFetch start, Dashboard unmount, and session reset. */
+let _pollFetchSeq = 0;
 
-function polledRepoNames(): string[] {
-  return [...new Set([...config.selectedRepos, ...config.upstreamRepos].map((r) => r.fullName))];
+function polledRepoSet(): Set<string> {
+  const repos = new Set<string>();
+  for (const r of config.selectedRepos) repos.add(r.fullName);
+  for (const r of config.upstreamRepos) repos.add(r.fullName);
+  return repos;
+}
+
+function buildRefreshScope(startedAt: number): RefreshScope {
+  return {
+    repos: [...polledRepoSet()],
+    searchKey: JSON.stringify([
+      (user()?.login ?? "").toLowerCase(),
+      // Type matters: bots are also searched as `login[bot]`.
+      config.trackedUsers.map((u) => `${u.login.toLowerCase()}:${u.type}`).toSorted(),
+      config.monitoredRepos.map((r) => r.fullName).toSorted(),
+    ]),
+    startedAt,
+  };
 }
 
 /** Restores what a snapshot says about how complete its data is. Call in the batch that applies its items. */
 function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
-  setResultsTruncated(snap.resultsTruncated ?? false);
-  setLastFetchHadErrors(snap.fetchHadErrors ?? false);
-  setLoadedRepos(snap.loadedRepos ?? null);
+  const truncated = snap.resultsTruncated ?? false;
+  const hadErrors = snap.fetchHadErrors ?? false;
+  setResultsTruncated(truncated);
+  setLastFetchHadErrors(hadErrors);
+  setCleanRefreshScope(!truncated && !hadErrors ? (snap.cleanRefreshScope ?? null) : null);
+}
+
+/**
+ * Single authoritative pruning rule for tracked GitHub items.
+ * An item may only be removed when a complete, error-free, non-truncated refresh
+ * that started at or after the item was tracked and covers the current user,
+ * tracked-user/monitored-repo scope, and repository no longer contains it.
+ */
+function pruneTrackedItemsForCleanRefresh(
+  issues: readonly Issue[],
+  pullRequests: readonly PullRequest[],
+  scope: RefreshScope,
+): void {
+  if (!config.enableTracking || viewState.trackedItems.length === 0) return;
+
+  const currentScope = buildRefreshScope(scope.startedAt);
+  if (scope.searchKey !== currentScope.searchKey) return;
+
+  const fetchedRepos = new Set(scope.repos);
+  const prunableRepos = new Set<string>();
+  for (const repo of currentScope.repos) {
+    if (fetchedRepos.has(repo)) prunableRepos.add(repo);
+  }
+  if (prunableRepos.size === 0) return;
+
+  const liveIssueIds = new Set(issues.map((i) => i.id));
+  const livePrIds = new Set(pullRequests.map((p) => p.id));
+
+  const pruneKeys = new Set<string>();
+  for (const item of viewState.trackedItems) {
+    if (item.source === "jira") continue; // explicit guard — Jira items handled separately
+    if (!prunableRepos.has(item.repoFullName)) continue; // repo deselected or not fetched — keep item
+    if (scope.startedAt < item.addedAt) continue; // item tracked after this refresh started — keep item
+    const isLive = item.type === "issue" ? liveIssueIds.has(item.id) : livePrIds.has(item.id);
+    if (!isLive) pruneKeys.add(`${item.type}:${item.id}`);
+  }
+  if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
 }
 
 // Jira state — module-level to persist across DashboardPage remounts (e.g., Settings → Dashboard navigation)
@@ -515,6 +572,7 @@ function refreshMergeQueues(): void {
 
 function clearSessionDashboardState(): void {
   _dashboardSessionEpoch++;
+  _pollFetchSeq++;
   lastRemoteRefreshAt = 0;
   lastAppliedRemoteRefreshAt = 0;
   _targetedPushedEnrichmentDegraded = false;
@@ -620,14 +678,17 @@ async function pollFetch(force = false): Promise<DashboardData> {
   }
   const fetchEpoch = identityEpoch();
   const sessionEpoch = _dashboardSessionEpoch;
-  // Captured before fetching: the selection can change while the fetch is in flight.
-  const fetchedRepos = polledRepoNames();
+  const pollSeq = ++_pollFetchSeq;
+  const isStalePoll = (): boolean =>
+    fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch || pollSeq !== _pollFetchSeq;
+  // Captured before fetching: config or tracked items can change while the fetch is in flight.
+  const requestedScope = untrack(() => buildRefreshScope(Date.now()));
   try {
     // Two-phase rendering: phase 1 callback fires with light issues + PRs
     // so the UI renders immediately. Phase 2 (enrichment + workflow runs)
     // arrives when fetchAllData resolves.
     const data = await fetchAllData((lightData) => {
-      if (fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) return;
+      if (isStalePoll()) return;
       // Phase 1: render light issues + PRs immediately — but only on initial
       // load (no cached or previously loaded data). Replacing existing data
       // with phase-1 results causes PR badge flicker and would overwrite
@@ -635,6 +696,8 @@ async function pollFetch(force = false): Promise<DashboardData> {
       if (dashboardData.pullRequests.length === 0 && dashboardData.issues.length === 0) {
         realDataCommitted = true;
         batch(() => {
+          // Phase 1 only carries partial light results — clear any prior clean-refresh proof.
+          setCleanRefreshScope(null);
           setDashboardData(
             "issues",
             reconcile(
@@ -653,7 +716,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
         });
       }
     }, force);
-    if (fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) {
+    if (isStalePoll()) {
       throw new StaleIdentityError();
     }
     const interrupted = data.rateLimitInterrupted;
@@ -689,11 +752,11 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // MAX_CONSECUTIVE_INTERRUPTED_MERGES refreshes in a row.
     const keepPrevious = (scope: "graphql" | "rest"): boolean =>
       Boolean(interrupted?.[scope]) && _consecutiveInterruptedRefreshes[scope] <= MAX_CONSECUTIVE_INTERRUPTED_MERGES;
-    const polledRepos = new Set(polledRepoNames());
-    const issues = keepPrevious("graphql")
+    const polledRepos = keepPrevious("graphql") ? polledRepoSet() : null;
+    const issues = polledRepos
       ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName)), data.issues)
       : data.issues;
-    const pullRequests = keepPrevious("graphql")
+    const pullRequests = polledRepos
       ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName)), freshPullRequests)
       : freshPullRequests;
     for (const pr of pullRequests) {
@@ -706,19 +769,26 @@ async function pollFetch(force = false): Promise<DashboardData> {
     const filteredRuns = config.enableActions ? runs : [];
     const hasMergedData = issues.length > 0 || pullRequests.length > 0 || filteredRuns.length > 0;
     const hadPreviousData = previousIssues.length > 0 || previousPullRequests.length > 0 || previousRuns.length > 0;
-    if (!wasInterrupted || hasMergedData || hadPreviousData) {
+    const committedData = !wasInterrupted || hasMergedData || hadPreviousData;
+    if (committedData) {
       realDataCommitted = true;
     }
+    const isCompleteClean = !hasErrors && !(data.resultsTruncated ?? false);
     batch(() => {
       setLastFetchHadErrors(hasErrors);
       setResultsTruncated(data.resultsTruncated ?? false);
-      setLoadedRepos(fetchedRepos);
-      setHasFetchedFresh(true);
+      setCleanRefreshScope(isCompleteClean ? requestedScope : null);
+      if (committedData) {
+        setHasFetchedFresh(true);
+      }
       setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(filteredRuns, KEYED));
       setDashboardData({ loading: false, lastRefreshedAt: now });
     });
+    if (isCompleteClean) {
+      untrack(() => pruneTrackedItemsForCleanRefresh(issues, pullRequests, requestedScope));
+    }
     if (_dashboardBodyCache.size > 0 && abandonedDepsMap().size === 0) {
       seedCachedDashboardBodies();
     }
@@ -727,7 +797,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // Persist for stale-while-revalidate on full page reload.
     // Errors are transient and not persisted.
     const snapshotLogin = user()?.login;
-    if (snapshotLogin && (!wasInterrupted || hasMergedData || hadPreviousData)) {
+    if (snapshotLogin && committedData) {
       const writePromise = writeSnapshot(currentSnapshotState(), snapshotLogin, "immediate");
       if (isLeader()) {
         void (async () => {
@@ -735,8 +805,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
           if (
             written &&
             isLeader() &&
-            fetchEpoch === identityEpoch() &&
-            sessionEpoch === _dashboardSessionEpoch &&
+            !isStalePoll() &&
             user()?.login?.toLowerCase() === snapshotLogin.toLowerCase()
           ) {
             broadcast({ type: "refreshed", login: snapshotLogin, at: Date.now() });
@@ -748,9 +817,9 @@ async function pollFetch(force = false): Promise<DashboardData> {
     // Callers (backfill-error escalation, new-item detection) see only freshly fetched PRs.
     return { ...data, pullRequests: freshPullRequests };
   } catch (err) {
-    // A poll started under a previous identity must not touch the current
-    // identity's store, token, or error surfaces.
-    if (fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch) {
+    // A poll started under a previous identity or unmounted dashboard must not touch
+    // the current store, token, or error surfaces.
+    if (isStalePoll()) {
       throw err instanceof StaleIdentityError ? err : new StaleIdentityError();
     }
     setDashboardData("loading", false);
@@ -763,15 +832,17 @@ const [_hotCoordinator, _setHotCoordinator] = createSignal<{ destroy: () => void
 const [_eventsCoordinator, _setEventsCoordinator] = createSignal<{ destroy: () => void } | null>(null);
 
 function currentSnapshotState(): DashboardSnapshotState {
-  const loaded = loadedRepos();
+  const truncated = resultsTruncated();
+  const hadErrors = lastFetchHadErrors();
+  const scope = !truncated && !hadErrors ? cleanRefreshScope() : null;
   return {
     issues: unwrap(dashboardData.issues),
     pullRequests: unwrap(dashboardData.pullRequests),
     workflowRuns: unwrap(dashboardData.workflowRuns),
     lastRefreshedAt: dashboardData.lastRefreshedAt,
-    ...(resultsTruncated() ? { resultsTruncated: true } : {}),
-    ...(lastFetchHadErrors() ? { fetchHadErrors: true } : {}),
-    ...(loaded ? { loadedRepos: [...loaded] } : {}),
+    ...(truncated ? { resultsTruncated: true } : {}),
+    ...(hadErrors ? { fetchHadErrors: true } : {}),
+    ...(scope ? { cleanRefreshScope: { ...scope, repos: [...scope.repos] } } : {}),
   };
 }
 
@@ -975,6 +1046,10 @@ export default function DashboardPage() {
       setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
       setDashboardData({ loading: false, lastRefreshedAt: snap.lastRefreshedAt });
     });
+    if (!snap.fetchHadErrors && !snap.resultsTruncated && snap.cleanRefreshScope) {
+      const adoptedScope = snap.cleanRefreshScope;
+      untrack(() => pruneTrackedItemsForCleanRefresh(snap.issues, snap.pullRequests, adoptedScope));
+    }
     markSeen(
       {
         issueIds: snap.issues.map((i) => i.id),
@@ -1264,37 +1339,6 @@ export default function DashboardPage() {
     }
   });
 
-  // Auto-prune tracked items that are closed/merged (absent from is:open results)
-  createEffect(() => {
-    // IMPORTANT: Access reactive store fields BEFORE early-return guards
-    // so SolidJS registers them as dependencies even when the guard short-circuits
-    const issues = dashboardData.issues;
-    const prs = dashboardData.pullRequests;
-    void issues.length;
-    void prs.length;
-    if (!config.enableTracking || viewState.trackedItems.length === 0 || !hasFetchedFresh()) return;
-    // Never prune when the last fetch had errors (rate limit, network failure, etc.)
-    // — the missing items are likely just unfetched, not closed/merged.
-    if (lastFetchHadErrors()) return;
-    // Same when a search hit a result limit: the missing items may still be open.
-    if (resultsTruncated()) return;
-
-    // Only repos the loaded data covers: a just-reselected repo hasn't been fetched yet.
-    const loaded = new Set(loadedRepos());
-    const prunableRepos = new Set(polledRepoNames().filter((name) => loaded.has(name)));
-    const liveIssueIds = new Set(issues.map((i) => i.id));
-    const livePrIds = new Set(prs.map((p) => p.id));
-
-    const pruneKeys = new Set<string>();
-    for (const item of viewState.trackedItems) {
-      if (item.source === "jira") continue; // explicit guard — Jira items handled separately
-      if (!prunableRepos.has(item.repoFullName)) continue; // repo deselected or not fetched yet — keep item
-      const isLive = item.type === "issue" ? liveIssueIds.has(item.id) : livePrIds.has(item.id);
-      if (!isLive) pruneKeys.add(`${item.type}:${item.id}`);
-    }
-    if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
-  });
-
   const bgIntervalSec = (): number => config.backgroundRefreshInterval ?? 300;
   const isBackgroundSyncEligible = (): boolean =>
     config.notifications.enabled && config.refreshInterval !== 0;
@@ -1423,9 +1467,9 @@ export default function DashboardPage() {
           // (a few ms at ~1000 items) and only fires while hot items are in flight.
           persistDashboardSnapshot();
           // Prune tracked PRs that became closed/merged via hot poll.
-          // Full and targeted refreshes reconcile open-only results into the store
-          // (triggering the auto-prune createEffect via array membership changes),
-          // whereas hot poll receives terminal CLOSED/MERGED status updates directly.
+          // Clean full refreshes and clean follower snapshot adoption prune via
+          // pruneTrackedItemsForCleanRefresh, whereas hot poll receives terminal
+          // CLOSED/MERGED status updates directly.
           if (config.enableTracking && viewState.trackedItems.length > 0 && prUpdates.size > 0) {
             const pruneKeys = new Set<string>();
             for (const [prId, update] of prUpdates) {
@@ -1525,6 +1569,7 @@ export default function DashboardPage() {
     const clockInterval = setInterval(() => setClockTick((t) => t + 1), 60_000);
 
     onCleanup(() => {
+      _pollFetchSeq++;
       document.removeEventListener("visibilitychange", handleFollowerVisibility);
       stopLeader?.();
       stopLeader = undefined;
