@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTools } from "../src/tools.js";
+import { OctokitDataSource, setCachedConfig, clearCachedConfig } from "../src/data-source.js";
 import type { DataSource } from "../src/data-source.js";
 import type {
   DashboardSummary,
@@ -502,5 +503,47 @@ describe("get_rate_limit", () => {
     const result = await callTool(server, "get_rate_limit");
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("Error fetching rate limit");
+  });
+});
+
+describe("GitHub API and config failures through OctokitDataSource", () => {
+  let server: McpServer;
+
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    setCachedConfig({
+      selectedRepos: [{ owner: "owner", name: "repo", fullName: "owner/repo" }],
+      trackedUsers: [],
+      upstreamRepos: [],
+      monitoredRepos: [],
+      enableActions: true,
+    });
+    const request = vi.fn(async (route: string) => {
+      if (route === "GET /user") return { data: { login: "testuser" }, headers: {} };
+      throw Object.assign(new Error("API rate limit exceeded"), { status: 429 });
+    });
+    server = new McpServer({ name: "test", version: "0.0.0" });
+    registerTools(server, new OctokitDataSource({ request }));
+  });
+
+  afterEach(() => {
+    clearCachedConfig();
+    vi.restoreAllMocks();
+  });
+
+  it.each(["get_dashboard_summary", "get_open_prs", "get_open_issues", "get_failing_actions"])(
+    "%s reports a rate limit as an error",
+    async (tool) => {
+      const result = await callTool(server, tool);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("API rate limit exceeded");
+    }
+  );
+
+  it("get_dashboard_summary reports missing configuration as an error", async () => {
+    clearCachedConfig();
+    const result = await callTool(server, "get_dashboard_summary");
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("No repository configuration available");
   });
 });

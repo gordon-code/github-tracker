@@ -637,6 +637,112 @@ describe("OctokitDataSource", () => {
     });
   });
 
+  describe("API and config failures", () => {
+    const RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs";
+    const FAILURES: [string, Error][] = [
+      ["429 rate limit", Object.assign(new Error("API rate limit exceeded"), { status: 429 })],
+      ["5xx", Object.assign(new Error("Bad Gateway"), { status: 502 })],
+      ["network error", new TypeError("fetch failed")],
+    ];
+
+    function setRepos(count: number, enableActions = true) {
+      setCachedConfig({
+        selectedRepos: Array.from({ length: count }, (_, i) => ({
+          owner: "owner", name: `repo${i}`, fullName: `owner/repo${i}`,
+        })),
+        trackedUsers: [],
+        upstreamRepos: [],
+        monitoredRepos: [],
+        enableActions,
+      });
+    }
+
+    // Succeeds with one result per request, except where `fail` returns an error.
+    function makeDs(fail: (route: string, params: Record<string, unknown>) => Error | false) {
+      const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+        if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
+        const error = fail(route, params);
+        if (error) throw error;
+        const data = route === RUNS_ROUTE
+          ? makeWorkflowRunsResponse([makeRawRun()])
+          : makeSearchResponse([], 1);
+        return { data, headers: {} };
+      });
+      return new OctokitDataSource({ request });
+    }
+
+    beforeEach(() => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    describe.each(FAILURES)("%s", (_name, error) => {
+      it("getOpenPRs rejects", async () => {
+        await expect(makeDs(() => error).getOpenPRs()).rejects.toThrow(error.message);
+      });
+
+      it("getOpenIssues rejects", async () => {
+        await expect(makeDs(() => error).getOpenIssues()).rejects.toThrow(error.message);
+      });
+
+      it("getFailingActions rejects", async () => {
+        await expect(makeDs(() => error).getFailingActions()).rejects.toThrow(error.message);
+      });
+
+      it("getDashboardSummary rejects", async () => {
+        await expect(makeDs(() => error).getDashboardSummary("involves_me")).rejects.toThrow(error.message);
+      });
+    });
+
+    it.each(["getOpenPRs", "getOpenIssues"] as const)("%s rejects when only one batch fails", async (method) => {
+      setRepos(21);
+      const ds = makeDs((_route, params) => String(params.q).includes("repo:owner/repo20") && new Error("Bad Gateway"));
+      await expect(ds[method]()).rejects.toThrow(
+        "1 of 2 GitHub API requests failed: owner/repo20: Bad Gateway"
+      );
+    });
+
+    it("getFailingActions rejects when only one request fails", async () => {
+      setRepos(2);
+      const ds = makeDs((_route, params) =>
+        params.repo === "repo1" && params.status === "failure" && new Error("Bad Gateway"));
+      await expect(ds.getFailingActions()).rejects.toThrow(
+        "1 of 4 GitHub API requests failed: owner/repo1 (failure): Bad Gateway"
+      );
+    });
+
+    it.each([
+      ["open PRs", "is:pr+is:open+archived:false+involves:"],
+      ["open issues", "is:issue"],
+      ["needs review", "review-requested:"],
+    ])("getDashboardSummary rejects when only the %s count fails", async (label, qualifier) => {
+      const ds = makeDs((_route, params) => String(params.q).includes(qualifier) && new Error("Bad Gateway"));
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
+        `1 of 3 GitHub API requests failed: ${label}: Bad Gateway`
+      );
+    });
+
+    it("getDashboardSummary rejects when only one repo's failing-run count fails", async () => {
+      setRepos(2);
+      const ds = makeDs((_route, params) => params.repo === "repo1" && new Error("Bad Gateway"));
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
+        "1 of 2 GitHub API requests failed: owner/repo1: Bad Gateway"
+      );
+    });
+
+    it("getDashboardSummary rejects when configuration is missing", async () => {
+      clearCachedConfig();
+      await expect(makeDs(() => false).getDashboardSummary("involves_me")).rejects.toThrow(
+        "No repository configuration available"
+      );
+    });
+
+    it("caps the number of failures listed in the error message", async () => {
+      setRepos(5);
+      const promise = makeDs(() => new Error("Bad Gateway")).getFailingActions();
+      await expect(promise).rejects.toThrow(/^10 of 10 .*\(and 7 more\)$/);
+    });
+  });
+
   describe("getConfig", () => {
     it("returns the cached config", async () => {
       const config = {

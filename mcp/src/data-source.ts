@@ -97,6 +97,37 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
   return chunks;
 }
 
+const MAX_LISTED_FAILURES = 3;
+
+/**
+ * Returns all fulfilled values, or throws if any request was rejected, so a
+ * partial result is never mistaken for a complete one.
+ * `labels[i]` describes `settled[i]`; every failure is also logged to stderr.
+ */
+function unwrapSettled<T>(context: string, settled: PromiseSettledResult<T>[], labels: string[]): T[] {
+  const values: T[] = [];
+  const failures: string[] = [];
+  settled.forEach((result, i) => {
+    if (result.status === "fulfilled") {
+      values.push(result.value);
+      return;
+    }
+    const failure = `${labels[i]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`;
+    console.error(`[mcp] ${context} error for ${failure}`);
+    failures.push(failure);
+  });
+  if (failures.length > 0) {
+    const listed = failures.slice(0, MAX_LISTED_FAILURES).join("; ");
+    const more = failures.length > MAX_LISTED_FAILURES ? ` (and ${failures.length - MAX_LISTED_FAILURES} more)` : "";
+    throw new Error(`${failures.length} of ${settled.length} GitHub API requests failed: ${listed}${more}`);
+  }
+  return values;
+}
+
+function batchLabel(batch: RepoRef[]): string {
+  return batch.map((r) => r.fullName).join(", ");
+}
+
 function repoFullNameFromUrl(repositoryUrl: string): string {
   try {
     const url = new URL(repositoryUrl);
@@ -249,7 +280,6 @@ export class OctokitDataSource implements DataSource {
   async getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]> {
     const login = await this.getLogin();
     const repos = resolveRepos(repo);
-    const results: PullRequest[] = [];
 
     // For needs_review, use review-requested: qualifier — REST search lacks reviewDecision data,
     // so post-filtering on reviewDecision would always return empty.
@@ -278,13 +308,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    for (const settled of batchResults) {
-      if (settled.status === "fulfilled") {
-        results.push(...settled.value);
-      } else {
-        console.error("[mcp] getOpenPRs batch error:", settled.reason instanceof Error ? settled.reason.message : String(settled.reason));
-      }
-    }
+    const results = unwrapSettled("getOpenPRs", batchResults, batches.map(batchLabel)).flat();
 
     if (status && status !== "all") {
       // needs_review is handled by the search qualifier above — no post-filter needed.
@@ -306,7 +330,6 @@ export class OctokitDataSource implements DataSource {
   async getOpenIssues(repo?: string): Promise<Issue[]> {
     const login = await this.getLogin();
     const repos = resolveRepos(repo);
-    const results: Issue[] = [];
 
     // Batch repos to avoid N+1 REST calls.
     const batches = chunkArray(repos, 20);
@@ -330,15 +353,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    for (const settled of batchResults) {
-      if (settled.status === "fulfilled") {
-        results.push(...settled.value);
-      } else {
-        console.error("[mcp] getOpenIssues batch error:", settled.reason instanceof Error ? settled.reason.message : String(settled.reason));
-      }
-    }
-
-    return results;
+    return unwrapSettled("getOpenIssues", batchResults, batches.map(batchLabel)).flat();
   }
 
   async getFailingActions(repo?: string): Promise<WorkflowRun[]> {
@@ -361,18 +376,7 @@ export class OctokitDataSource implements DataSource {
       )
     );
 
-    const results: WorkflowRun[] = [];
-    for (let i = 0; i < settled.length; i++) {
-      const result = settled[i];
-      if (result.status === "fulfilled") {
-        results.push(...result.value);
-      } else {
-        const { r, status } = pairs[i];
-        console.error(`[mcp] getFailingActions error for ${r.fullName} (${status}):`, result.reason instanceof Error ? result.reason.message : String(result.reason));
-      }
-    }
-
-    return results;
+    return unwrapSettled("getFailingActions", settled, pairs.map(({ r, status }) => `${r.fullName} (${status})`)).flat();
   }
 
   async getPRDetails(repo: string, number: number): Promise<PullRequest | null> {
@@ -450,10 +454,12 @@ export class OctokitDataSource implements DataSource {
   }
 
   async getDashboardSummary(scope: string): Promise<DashboardSummary> {
+    if (!_cachedConfig) {
+      throw new Error("No repository configuration available. Connect the SPA to send a config_update.");
+    }
+    const { selectedRepos: repos, enableActions: actionsEnabled } = _cachedConfig;
     const login = await this.getLogin();
-    const repos = _cachedConfig?.selectedRepos ?? [];
 
-    const actionsEnabled = _cachedConfig?.enableActions !== false;
     if (repos.length === 0) {
       return { openPRCount: 0, openIssueCount: 0, failingRunCount: actionsEnabled ? 0 : null, needsReviewCount: 0, approvedUnmergedCount: 0 };
     }
@@ -461,33 +467,18 @@ export class OctokitDataSource implements DataSource {
     const repoFilter = repos.map((r) => `repo:${r.owner}/${r.name}`).join("+");
     const involvesPart = scope === "involves_me" ? `+involves:${login}` : "";
 
-    let openPRCount = 0;
-    let openIssueCount = 0;
-    let needsReviewCount = 0;
     // REST search lacks reviewDecision data — approved count requires GraphQL (relay path only)
     const approvedUnmergedCount = 0;
 
-    const [prResult, issueResult, reviewResult] = await Promise.allSettled([
+    const searchResults = await Promise.allSettled([
       this.octokit.request("GET /search/issues", { q: `is:pr+is:open+archived:false${involvesPart}+${repoFilter}`, per_page: 1 }),
       this.octokit.request("GET /search/issues", { q: `is:issue+is:open+archived:false${involvesPart}+${repoFilter}`, per_page: 1 }),
       this.octokit.request("GET /search/issues", { q: `is:pr+is:open+archived:false+review-requested:${login}+${repoFilter}`, per_page: 1 }),
     ]);
 
-    if (prResult.status === "fulfilled") {
-      openPRCount = (prResult.value.data as { total_count: number }).total_count;
-    } else {
-      console.error("[mcp] getDashboardSummary PR count error:", prResult.reason instanceof Error ? prResult.reason.message : String(prResult.reason));
-    }
-    if (issueResult.status === "fulfilled") {
-      openIssueCount = (issueResult.value.data as { total_count: number }).total_count;
-    } else {
-      console.error("[mcp] getDashboardSummary issue count error:", issueResult.reason instanceof Error ? issueResult.reason.message : String(issueResult.reason));
-    }
-    if (reviewResult.status === "fulfilled") {
-      needsReviewCount = (reviewResult.value.data as { total_count: number }).total_count;
-    } else {
-      console.error("[mcp] getDashboardSummary review count error:", reviewResult.reason instanceof Error ? reviewResult.reason.message : String(reviewResult.reason));
-    }
+    const [openPRCount, openIssueCount, needsReviewCount] = unwrapSettled(
+      "getDashboardSummary", searchResults, ["open PRs", "open issues", "needs review"]
+    ).map(({ data }) => (data as { total_count: number }).total_count);
 
     let finalFailingRunCount: number | null = null;
     if (actionsEnabled) {
@@ -499,12 +490,8 @@ export class OctokitDataSource implements DataSource {
           )
         )
       );
-      finalFailingRunCount = 0;
-      for (const settled of failingRunResults) {
-        if (settled.status === "fulfilled") {
-          finalFailingRunCount += (settled.value.data as { total_count: number }).total_count;
-        }
-      }
+      finalFailingRunCount = unwrapSettled("getDashboardSummary", failingRunResults, repos.map((r) => r.fullName))
+        .reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
     }
 
     return { openPRCount, openIssueCount, failingRunCount: finalFailingRunCount, needsReviewCount, approvedUnmergedCount };
