@@ -253,6 +253,7 @@ describe("OctokitDataSource", () => {
       await expect(ds.getOpenPRs()).rejects.toThrow(
         "No repository configuration available"
       );
+      expect(octokit.request).not.toHaveBeenCalled();
     });
 
     it("rejects invalid repo format", async () => {
@@ -433,6 +434,23 @@ describe("OctokitDataSource", () => {
         q: expect.stringContaining("repo:testorg/testrepo"),
       }));
     });
+
+    it("returns empty array without calling GET /user when config has no repos", async () => {
+      setCachedConfig({ selectedRepos: [], trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true });
+      const request = vi.fn();
+      const ds = new OctokitDataSource({ request });
+      const issues = await ds.getOpenIssues();
+      expect(issues).toEqual([]);
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    it("throws without calling GET /user when no config and no explicit repo", async () => {
+      clearCachedConfig();
+      const request = vi.fn();
+      const ds = new OctokitDataSource({ request });
+      await expect(ds.getOpenIssues()).rejects.toThrow("No repository configuration available");
+      expect(request).not.toHaveBeenCalled();
+    });
   });
 
   describe("getFailingActions", () => {
@@ -481,6 +499,14 @@ describe("OctokitDataSource", () => {
       const ds = new OctokitDataSource({ request: requestMock });
       const runs = await ds.getFailingActions();
       expect(runs).toEqual([]);
+      expect(requestMock).not.toHaveBeenCalled();
+    });
+
+    it("throws when no config and no explicit repo", async () => {
+      clearCachedConfig();
+      const requestMock = vi.fn();
+      const ds = new OctokitDataSource({ request: requestMock });
+      await expect(ds.getFailingActions()).rejects.toThrow("No repository configuration available");
       expect(requestMock).not.toHaveBeenCalled();
     });
   });
@@ -542,6 +568,14 @@ describe("OctokitDataSource", () => {
       expect(rl.remaining).toBe(4200);
       expect(rl.resetAt).toBeInstanceOf(Date);
       expect(rl.resetAt.getTime()).toBe(resetEpoch * 1000);
+    });
+
+    it("propagates API errors", async () => {
+      const octokit = {
+        request: vi.fn().mockRejectedValue(Object.assign(new Error("API rate limit exceeded"), { status: 429 })),
+      };
+      const ds = new OctokitDataSource(octokit);
+      await expect(ds.getRateLimit()).rejects.toThrow("API rate limit exceeded");
     });
   });
 
@@ -645,7 +679,7 @@ describe("OctokitDataSource", () => {
       ["network error", new TypeError("fetch failed")],
     ];
 
-    function setRepos(count: number, enableActions = true) {
+    function setRepos(count: number) {
       setCachedConfig({
         selectedRepos: Array.from({ length: count }, (_, i) => ({
           owner: "owner", name: `repo${i}`, fullName: `owner/repo${i}`,
@@ -653,12 +687,12 @@ describe("OctokitDataSource", () => {
         trackedUsers: [],
         upstreamRepos: [],
         monitoredRepos: [],
-        enableActions,
+        enableActions: true,
       });
     }
 
     // Succeeds with one result per request, except where `fail` returns an error.
-    function makeDs(fail: (route: string, params: Record<string, unknown>) => Error | false) {
+    function makeDs(fail: (route: string, params: Record<string, unknown>) => unknown) {
       const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
         if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
         const error = fail(route, params);
@@ -671,8 +705,10 @@ describe("OctokitDataSource", () => {
       return new OctokitDataSource({ request });
     }
 
+    let errorSpy: ReturnType<typeof vi.spyOn>;
+
     beforeEach(() => {
-      vi.spyOn(console, "error").mockImplementation(() => {});
+      errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     });
 
     describe.each(FAILURES)("%s", (_name, error) => {
@@ -729,17 +765,56 @@ describe("OctokitDataSource", () => {
       );
     });
 
-    it("getDashboardSummary rejects when configuration is missing", async () => {
+    it("getDashboardSummary rejects without calling GET /user when configuration is missing", async () => {
       clearCachedConfig();
-      await expect(makeDs(() => false).getDashboardSummary("involves_me")).rejects.toThrow(
+      const request = vi.fn();
+      const ds = new OctokitDataSource({ request });
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
         "No repository configuration available"
+      );
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    it("caps the number of failures listed in the error message and logs all to stderr", async () => {
+      setRepos(5);
+      let caught: Error | undefined;
+      try {
+        await makeDs(() => new Error("Bad Gateway")).getFailingActions();
+      } catch (err) {
+        caught = err as Error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught!.message).toMatch(/^10 of 10 GitHub API requests failed: .+\(and 7 more\)$/);
+      const body = caught!.message
+        .replace(/^10 of 10 GitHub API requests failed: /, "")
+        .replace(/ \(and 7 more\)$/, "");
+      expect(body.split("; ")).toHaveLength(3);
+      expect(errorSpy).toHaveBeenCalledTimes(10);
+    });
+
+    it("formats non-Error rejection reasons via String()", async () => {
+      const promise = makeDs(() => "raw failure string").getOpenPRs();
+      await expect(promise).rejects.toThrow("1 of 1 GitHub API requests failed: owner/repo: raw failure string");
+    });
+
+    it("truncates large batch labels in the error message", async () => {
+      setRepos(20);
+      const promise = makeDs(() => new Error("Bad Gateway")).getOpenPRs();
+      await expect(promise).rejects.toThrow(
+        "1 of 1 GitHub API requests failed: owner/repo0, owner/repo1, owner/repo2 (+17 more): Bad Gateway"
       );
     });
 
-    it("caps the number of failures listed in the error message", async () => {
-      setRepos(5);
-      const promise = makeDs(() => new Error("Bad Gateway")).getFailingActions();
-      await expect(promise).rejects.toThrow(/^10 of 10 .*\(and 7 more\)$/);
+    it("does not call GET /user when selectedRepos is empty", async () => {
+      setRepos(0);
+      const request = vi.fn().mockRejectedValue(new Error("should not be called"));
+      const ds = new OctokitDataSource({ request });
+      await expect(ds.getDashboardSummary("involves_me")).resolves.toEqual({
+        openPRCount: 0, openIssueCount: 0, failingRunCount: 0, needsReviewCount: 0, approvedUnmergedCount: 0,
+      });
+      await expect(ds.getOpenPRs()).resolves.toEqual([]);
+      await expect(ds.getOpenIssues()).resolves.toEqual([]);
+      expect(request).not.toHaveBeenCalled();
     });
   });
 
@@ -812,6 +887,28 @@ describe("WebSocketDataSource", () => {
       expect(rl.remaining).toBe(4800);
       expect(rl.resetAt).toBeInstanceOf(Date);
       expect(rl.resetAt.toISOString()).toBe(resetAt);
+    });
+
+    it.each([
+      ["{ core: null, graphql: {...} }", { core: null, graphql: { limit: 5000, remaining: 4900, resetAt: "2024-01-12T16:00:00Z" } }],
+      ["null payload", null],
+      ["empty object", {}],
+      ["non-numeric limit", { core: { limit: "5000", remaining: 4900, resetAt: "2024-01-12T16:00:00Z" } }],
+      ["NaN remaining", { core: { limit: 5000, remaining: Number.NaN, resetAt: "2024-01-12T16:00:00Z" } }],
+      ["non-string resetAt", { core: { limit: 5000, remaining: 4900, resetAt: 1705075200 } }],
+    ])("rejects on malformed relay payload: %s", async (_label, payload) => {
+      _mockSendRequest = vi.fn().mockResolvedValue(payload);
+      const ds = new WebSocketDataSource();
+      await expect(ds.getRateLimit()).rejects.toThrow("Core rate limit data not available from relay");
+    });
+
+    it("rejects when relay returns an invalid resetAt timestamp", async () => {
+      _mockSendRequest = vi.fn().mockResolvedValue({
+        core: { limit: 5000, remaining: 4900, resetAt: "not-a-date" },
+      });
+
+      const ds = new WebSocketDataSource();
+      await expect(ds.getRateLimit()).rejects.toThrow("Invalid rate limit resetAt timestamp from relay");
     });
   });
 });
@@ -911,6 +1008,26 @@ describe("CompositeDataSource", () => {
     const result = await composite.getDashboardSummary("involves_me");
     expect(result).toEqual(expectedSummary);
     expect(octokitDs.getDashboardSummary).toHaveBeenCalled();
+  });
+
+  it("falls back to Octokit for getRateLimit when relay returns { core: null }", async () => {
+    _mockIsConnected = true;
+    const resetAt = new Date("2024-01-12T17:00:00Z");
+    _mockSendRequest = vi.fn().mockResolvedValue({
+      core: null,
+      graphql: { limit: 5000, remaining: 4900, resetAt: resetAt.toISOString() },
+    });
+
+    const expected = { limit: 5000, remaining: 4321, resetAt };
+    const octokitDs = makeOctokitDs({
+      getRateLimit: vi.fn().mockResolvedValue(expected),
+    });
+    const wsDs = new WebSocketDataSource();
+    const composite = new CompositeDataSource(wsDs, octokitDs);
+
+    const result = await composite.getRateLimit();
+    expect(result).toEqual(expected);
+    expect(octokitDs.getRateLimit).toHaveBeenCalled();
   });
 
   it("throws when both relay fails and Octokit throws", async () => {

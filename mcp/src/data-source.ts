@@ -98,6 +98,7 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
 }
 
 const MAX_LISTED_FAILURES = 3;
+const MAX_LISTED_REPOS_IN_BATCH = 3;
 
 /**
  * Returns all fulfilled values, or throws if any request was rejected, so a
@@ -125,7 +126,11 @@ function unwrapSettled<T>(context: string, settled: PromiseSettledResult<T>[], l
 }
 
 function batchLabel(batch: RepoRef[]): string {
-  return batch.map((r) => r.fullName).join(", ");
+  const listed = batch.slice(0, MAX_LISTED_REPOS_IN_BATCH).map((r) => r.fullName).join(", ");
+  const more = batch.length > MAX_LISTED_REPOS_IN_BATCH
+    ? ` (+${batch.length - MAX_LISTED_REPOS_IN_BATCH} more)`
+    : "";
+  return `${listed}${more}`;
 }
 
 function repoFullNameFromUrl(repositoryUrl: string): string {
@@ -278,8 +283,9 @@ export class OctokitDataSource implements DataSource {
   }
 
   async getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]> {
-    const login = await this.getLogin();
     const repos = resolveRepos(repo);
+    if (repos.length === 0) return [];
+    const login = await this.getLogin();
 
     // For needs_review, use review-requested: qualifier — REST search lacks reviewDecision data,
     // so post-filtering on reviewDecision would always return empty.
@@ -328,8 +334,9 @@ export class OctokitDataSource implements DataSource {
   }
 
   async getOpenIssues(repo?: string): Promise<Issue[]> {
-    const login = await this.getLogin();
     const repos = resolveRepos(repo);
+    if (repos.length === 0) return [];
+    const login = await this.getLogin();
 
     // Batch repos to avoid N+1 REST calls.
     const batches = chunkArray(repos, 20);
@@ -458,11 +465,12 @@ export class OctokitDataSource implements DataSource {
       throw new Error("No repository configuration available. Connect the SPA to send a config_update.");
     }
     const { selectedRepos: repos, enableActions: actionsEnabled } = _cachedConfig;
-    const login = await this.getLogin();
 
     if (repos.length === 0) {
       return { openPRCount: 0, openIssueCount: 0, failingRunCount: actionsEnabled ? 0 : null, needsReviewCount: 0, approvedUnmergedCount: 0 };
     }
+
+    const login = await this.getLogin();
 
     const repoFilter = repos.map((r) => `repo:${r.owner}/${r.name}`).join("+");
     const involvesPart = scope === "involves_me" ? `+involves:${login}` : "";
@@ -537,16 +545,30 @@ export class WebSocketDataSource implements DataSource {
   async getRateLimit(): Promise<RateLimitInfo> {
     // SPA relay returns { core: {...}, graphql: {...} } — unwrap the core property.
     const raw = await sendRelayRequest(METHODS.GET_RATE_LIMIT, {}) as {
-      core?: { limit: number; remaining: number; resetAt: string };
+      core?: { limit: number; remaining: number; resetAt: string } | null;
       limit?: number;
       remaining?: number;
       resetAt?: string;
-    };
-    const core = raw.core ?? (raw as { limit: number; remaining: number; resetAt: string });
+    } | null;
+    const candidate = raw && typeof raw === "object" && Object.hasOwn(raw, "core") ? raw.core : raw;
+    if (
+      !candidate ||
+      typeof candidate.limit !== "number" ||
+      !Number.isFinite(candidate.limit) ||
+      typeof candidate.remaining !== "number" ||
+      !Number.isFinite(candidate.remaining) ||
+      typeof candidate.resetAt !== "string"
+    ) {
+      throw new Error("Core rate limit data not available from relay");
+    }
+    const resetAt = new Date(candidate.resetAt);
+    if (Number.isNaN(resetAt.getTime())) {
+      throw new Error("Invalid rate limit resetAt timestamp from relay");
+    }
     return {
-      limit: core.limit,
-      remaining: core.remaining,
-      resetAt: new Date(core.resetAt),
+      limit: candidate.limit,
+      remaining: candidate.remaining,
+      resetAt,
     };
   }
 
