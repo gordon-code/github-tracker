@@ -125,6 +125,11 @@ vi.mock("../../src/app/services/github-status", () => ({
   fetchGitHubStatus: vi.fn(() => Promise.resolve()),
 }));
 
+// Its merge queue requests would add to the GraphQL calls counted here.
+vi.mock("../../src/app/lib/merge-queue-controller", () => ({
+  createMergeQueueController: () => ({ onFullRefresh: vi.fn(), destroy: vi.fn() }),
+}));
+
 // capturedFetchAll is populated by the createPollCoordinator mock each time
 // the module is reset and DashboardPage re-mounts, creating a fresh coordinator.
 let capturedFetchAll: (() => Promise<DashboardData>) | null = null;

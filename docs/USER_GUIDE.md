@@ -240,6 +240,24 @@ CI systems that report through commit statuses rather than GitHub check runs (fo
 
 When GitHub auto-merge is enabled on a pull request, a read-only `auto` badge appears next to the review badge (in both comfortable and compact density across the Pull Requests, Dependencies, and Tracked tabs). Hover or focus the badge to view the configured merge method (`merge`, `squash`, or `rebase`).
 
+#### Merge Queue Badge
+
+When a pull request is in a GitHub merge queue, a badge next to the auto-merge badge shows its place in line, in both densities across the Pull Requests, Dependencies, and Tracked tabs. Click it to open the queue on GitHub, or hover or focus it for details such as `Number 3 of 5 in the merge queue, 15 of 17 checks finished`.
+
+| Badge | Meaning |
+|-------|---------|
+| `Queue 3 of 5` | Third of five pull requests in the queue |
+| `Queue #3` | Third in the queue, but the whole queue isn't loaded. Clicking opens the pull request |
+| `Queue: conflict` | Conflicts with the base branch or a pull request ahead of it |
+| `Queue: checks failed` | Checks failed on the merge group |
+| `Queue: can't merge` | GitHub can't merge it as it is |
+
+In compact density the badge shows only the position (`Q3`), in red when something is wrong. A failed check that isn't required doesn't turn the badge red.
+
+Whole queues are loaded for pull requests you opened, added to the queue, or [track](#tracked-items), for up to 20 queues at a time, starting with those that hold your own. Other queued pull requests show `Queue #3`.
+
+If your token can't read a repository's merge queue (for example `acme/widgets`), a warning in the notification drawer names the repository. It clears once the queue can be read.
+
 #### Draft Badge & Mark Ready Action
 
 Draft pull requests display a `Draft` badge (`D` in compact mode) across the Pull Requests, Dependencies, and Tracked tabs. When you are the author of an open draft PR, the badge is interactive and uses a two-step confirmation to mark the PR ready for review on GitHub:
@@ -463,6 +481,15 @@ The hot poll pauses automatically when the browser tab is hidden (since visual f
 
 Hover the rate limit display in the dashboard footer to see detailed remaining counts for the Core and GraphQL API pools, plus the reset time.
 
+### Merge Queue Poll
+
+Merge queue badges update every **CI status refresh** interval (30 seconds by default), but never more often than every **30 seconds**. The poll runs only while an open pull request targets a branch with a merge queue, and re-checks up to 100 of those each time.
+
+- **Each poll** costs at most 6 GraphQL points per 30 seconds.
+- **Each full refresh** also looks for new queues: 1 point per 50 open pull requests, plus 1 point per 25 repositories. Repositories without a merge queue are skipped for the next 30 minutes.
+
+When requests fail, the badges keep their last known state and the poll slows down to at most 8 times its interval. It sends no requests during an **API Requests** outage or a GraphQL [secondary rate limit](#secondary-rate-limits) pause.
+
 ### Events Poll
 
 A lightweight poll runs every **60 seconds** to detect new activity across all your tracked repos. Instead of re-fetching all issues, PRs, and workflow runs, it checks your recent GitHub events (pushes, PR updates, issue comments, etc.) and compares event IDs against the last seen ID.
@@ -476,6 +503,7 @@ The events poll uses about **1 REST request per cycle** (~1% of your hourly rate
 When the tab is hidden:
 
 - The **hot poll always pauses** (it provides only visual feedback).
+- **Merge queue badges** stop their 30-second poll and follow the **Background refresh** interval instead, in the one tab that keeps refreshing (see the next point). Other hidden tabs update their badges when you return to them.
 - When **browser notifications are enabled** and **Refresh interval** is not **Off**, **one open dashboard tab** keeps refreshing in the background at your **Background refresh** interval (and continues running the lightweight events poll). If that tab is frozen or becomes unresponsive, another open dashboard tab automatically takes over.
 - All other hidden dashboard tabs pause both the full refresh and the events poll to avoid duplicate API requests.
 - Hidden tabs other than that single active tab never send browser notifications, while a tab you are actively viewing notifies for anything it detects. If you navigate away from the dashboard (for example, to **Settings**), that tab pauses background checks until a dashboard tab is open again.

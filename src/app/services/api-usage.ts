@@ -9,7 +9,7 @@ import { onApiRequest, type ApiRequestInfo } from "./github";
 const API_CALL_SOURCES = [
   "lightSearch", "heavyBackfill", "forkCheck", "globalUserSearch", "unfilteredSearch",
   "upstreamDiscovery", "workflowRuns", "hotPRStatus", "hotRunStatus", "userEvents",
-  "validateUser", "fetchOrgs", "fetchRepos", "rateLimitCheck", "approvePR", "markPRReady", "graphql", "rest",
+  "validateUser", "fetchOrgs", "fetchRepos", "rateLimitCheck", "approvePR", "markPRReady", "mergeQueue", "graphql", "rest",
 ] as const;
 
 export type ApiCallSource = (typeof API_CALL_SOURCES)[number];
@@ -35,6 +35,7 @@ export const SOURCE_LABELS: Record<ApiCallSource, string> = {
   rateLimitCheck: "Rate Limit Check",
   approvePR: "Approve PR",
   markPRReady: "Mark PR Ready",
+  mergeQueue: "Merge Queue",
   graphql: "GraphQL (other)",
   rest: "REST (other)",
 };

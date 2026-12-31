@@ -25,6 +25,7 @@ import StatusDot from "../shared/StatusDot";
 import SizeBadge from "../shared/SizeBadge";
 import ReviewBadge from "../shared/ReviewBadge";
 import AutoMergeBadge from "../shared/AutoMergeBadge";
+import MergeQueueBadge from "../shared/MergeQueueBadge";
 import DraftBadge from "../shared/DraftBadge";
 import ItemRow from "./ItemRow";
 import SkeletonRows from "../shared/SkeletonRows";
@@ -486,6 +487,9 @@ function StatusGroup(props: StatusGroupProps) {
                         <StatusDot status={pr.checkStatus} href={isSafeGitHubUrl(pr.htmlUrl) ? `${pr.htmlUrl}/checks` : undefined} />
                         <ReviewBadge decision={pr.reviewDecision} />
                         <AutoMergeBadge method={pr.autoMergeMethod} compact={config.viewDensity === "compact"} />
+                      </Show>
+                      <MergeQueueBadge prId={pr.id} compact={config.viewDensity === "compact"} />
+                      <Show when={pr.enriched !== false}>
                         <Show when={pr.checkStatus === "conflict"}>
                           <span class="badge badge-warning badge-sm gap-1">
                             <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">

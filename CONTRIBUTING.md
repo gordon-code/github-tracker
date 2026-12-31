@@ -66,7 +66,7 @@ CI runs typecheck, lint (`oxlint`), unit tests, and E2E tests (Chromium, plus th
 To run a specific test file:
 
 ```bash
-pnpm test -- tests/path/to/test.ts
+pnpm test tests/path/to/test.ts
 ```
 
 ## Code style

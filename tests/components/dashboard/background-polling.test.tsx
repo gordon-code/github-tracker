@@ -260,6 +260,11 @@ describe("DashboardPage multi-tab background polling integration", () => {
       };
     });
 
+    // Its merge queue requests would add to the GraphQL calls counted here.
+    vi.doMock("../../../src/app/lib/merge-queue-controller", () => ({
+      createMergeQueueController: () => ({ onFullRefresh: vi.fn(), destroy: vi.fn() }),
+    }));
+
     vi.doMock("../../../src/app/services/events", () => ({
       fetchUserEvents: vi.fn().mockResolvedValue({ events: [], changed: false }),
       parseRepoEvents: vi.fn(() => new Map()),

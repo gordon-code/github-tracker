@@ -9,6 +9,7 @@ import ItemRow from "./ItemRow";
 import StatusDot from "../shared/StatusDot";
 import ReviewBadge from "../shared/ReviewBadge";
 import AutoMergeBadge from "../shared/AutoMergeBadge";
+import MergeQueueBadge from "../shared/MergeQueueBadge";
 import DraftBadge from "../shared/DraftBadge";
 import SizeBadge from "../shared/SizeBadge";
 import RoleBadge from "../shared/RoleBadge";
@@ -299,6 +300,9 @@ export default function TrackedTab(props: TrackedTabProps) {
                                               <ReviewBadge decision={prData().reviewDecision} />
                                               <Show when={prData().enriched !== false}>
                                                 <AutoMergeBadge method={prData().autoMergeMethod} />
+                                              </Show>
+                                              <MergeQueueBadge prId={prData().id} />
+                                              <Show when={prData().enriched !== false}>
                                                 <SizeBadge additions={prData().additions} deletions={prData().deletions} changedFiles={prData().changedFiles} category={sizeCategory()} filesUrl={isSafeGitHubUrl(prData().htmlUrl) ? `${prData().htmlUrl}/files` : undefined} />
                                                 <StatusDot status={prData().checkStatus} href={isSafeGitHubUrl(prData().htmlUrl) ? `${prData().htmlUrl}/checks` : undefined} />
                                                 <Show when={prData().checkStatus === "conflict"}>
@@ -331,6 +335,9 @@ export default function TrackedTab(props: TrackedTabProps) {
                                             <ReviewBadge decision={prData().reviewDecision} />
                                             <Show when={prData().enriched !== false}>
                                               <AutoMergeBadge method={prData().autoMergeMethod} compact />
+                                            </Show>
+                                            <MergeQueueBadge prId={prData().id} compact />
+                                            <Show when={prData().enriched !== false}>
                                               <SizeBadge additions={prData().additions} deletions={prData().deletions} changedFiles={prData().changedFiles} category={sizeCategory()} filesUrl={isSafeGitHubUrl(prData().htmlUrl) ? `${prData().htmlUrl}/files` : undefined} />
                                             </Show>
                                             <Show when={prData().checkStatus === "conflict"}>

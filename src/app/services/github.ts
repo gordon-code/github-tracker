@@ -20,6 +20,14 @@ import {
 import { pushNotification } from "../lib/errors";
 import { APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE, isReadOnlyGraphqlQuery } from "../../shared/validation";
 
+/**
+ * Merge queue badges are optional, so their failures are only logged: the main poll
+ * decides whether the session ended and tells the user about rate limits.
+ */
+function isLogOnlySource(apiSource: string | undefined): boolean {
+  return apiSource === "mergeQueue";
+}
+
 function scopeForUrl(url: string): SecondaryRateLimitScope {
   return url === "/graphql" ? "graphql" : "rest";
 }
@@ -273,6 +281,9 @@ function anyAbortSignal(signals: AbortSignal[]): AbortSignal {
 }
 
 export function createGitHubClient(authToken: string): GitHubOctokitInstance {
+  const createdGeneration = _rateLimitGeneration;
+  const isStaleClient = (): boolean => createdGeneration !== _rateLimitGeneration;
+
   const boundedFetch: typeof fetch = (url, init) => {
     const baseFetch = globalThis.fetch;
     const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -291,14 +302,17 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
     throttle: {
       onRateLimit: (
         retryAfter: number,
-        options: { method: string; url: string; request?: { signal?: AbortSignal } },
+        options: { method: string; url: string; request?: { signal?: AbortSignal; apiSource?: string } },
         _octokit: GitHubOctokitInstance,
         retryCount: number
       ) => {
+        if (isStaleClient()) return false;
         console.warn(
           `[github] Rate limit hit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
         );
-        pushNotification("rate-limit", `Rate limit hit — retrying in ${retryAfter}s`, "warning", true);
+        if (!isLogOnlySource(options.request?.apiSource)) {
+          pushNotification("rate-limit", `Rate limit hit — retrying in ${retryAfter}s`, "warning", true);
+        }
         return (
           retryCount < 1 &&
           retryAfter <= MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC &&
@@ -307,10 +321,11 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
       },
       onSecondaryRateLimit: (
         retryAfter: number,
-        options: { method: string; url: string; request?: { signal?: AbortSignal } },
+        options: { method: string; url: string; request?: { signal?: AbortSignal; apiSource?: string } },
         _octokit: GitHubOctokitInstance,
         retryCount: number
       ) => {
+        if (isStaleClient()) return false;
         console.warn(
           `[github] Secondary rate limit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
         );
@@ -325,7 +340,9 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
           // recorded by the request wrap hook, which sees the real headers and applies
           // backoff when there's no Retry-After.
           recordSecondaryRateLimit(scopeForUrl(options.url), retryAfter);
-          pushNotification("rate-limit", `Secondary rate limit — retrying in ${retryAfter}s. Consider reducing tracked repos.`, "warning", true);
+          if (!isLogOnlySource(options.request?.apiSource)) {
+            pushNotification("rate-limit", `Secondary rate limit — retrying in ${retryAfter}s. Consider reducing tracked repos.`, "warning", true);
+          }
         }
         return shouldRetry;
       },
@@ -365,6 +382,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
       response = await request(options);
       status = response.status;
     } catch (err) {
+      if (isStaleClient()) throw err;
       if (typeof err === "object" && err !== null && "status" in err) {
         status = (err as { status: number }).status;
       }
@@ -403,7 +421,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
       } else if (isSecondaryRateLimitError(err)) {
         const wasCooling = isSecondaryRateLimited(scope);
         recordSecondaryRateLimit(scope, extractRetryAfterSeconds(err));
-        if (!wasCooling) {
+        if (!wasCooling && !isLogOnlySource(apiSource)) {
           const seconds = Math.ceil(getSecondaryRateLimitRemainingMs(scope) / 1000);
           pushNotification(
             "rate-limit",
@@ -413,7 +431,7 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
           );
         }
       }
-      if (isUnauthorizedError(err)) {
+      if (isUnauthorizedError(err) && !isLogOnlySource(apiSource)) {
         if (typeof reqMeta?.onUnauthorized === "function") {
           try {
             (reqMeta.onUnauthorized as () => void)();
@@ -429,6 +447,8 @@ export function createGitHubClient(authToken: string): GitHubOctokitInstance {
       }
       throw err;
     }
+
+    if (isStaleClient()) return response;
 
     if (status >= 200 && status < 300) {
       clearAuthOutageSuspension();

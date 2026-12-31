@@ -32,6 +32,9 @@ vi.mock("../../../src/app/lib/url", () => ({
 import TrackedTab, { _getItemRefsCount } from "../../../src/app/components/dashboard/TrackedTab";
 import { viewState, resetViewState, updateViewState, untrackItem, untrackJiraItem } from "../../../src/app/stores/view";
 import { setConfig, resetConfig } from "../../../src/app/stores/config";
+import { commitMergeQueueState, resetMergeQueueState } from "../../../src/app/stores/merge-queue";
+import { mapMembership, mapMergeQueue } from "../../../src/shared/merge-queue";
+import { healthyQueue, prDbId, rawMembership } from "../../fixtures/merge-queue";
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -663,5 +666,57 @@ describe("TrackedTab — itemRefs cleanup on untrack and unmount", () => {
 
     unmount();
     expect(_getItemRefsCount()).toBe(0);
+  });
+});
+
+describe("TrackedTab — merge queue badge", () => {
+  it("follows the auto-merge badge in comfortable and compact density", () => {
+    commitMergeQueueState({
+      queues: [mapMergeQueue(healthyQueue)!],
+      members: { [prDbId(103)]: mapMembership(rawMembership(103, 3)) },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    const pr = makePullRequest({ id: prDbId(103), number: 103, title: "Queued PR", autoMergeMethod: "SQUASH" });
+    updateViewState({ trackedItems: [makeTrackedItem({ id: pr.id, number: 103, type: "pullRequest", title: "Queued PR" })] });
+    const expectBadge = (text: string) => {
+      const badge = screen.getByTestId("merge-queue-badge");
+      expect(badge.textContent).toBe(text);
+      const auto = screen.getByTestId("auto-merge-badge");
+      expect(auto.parentElement?.nextElementSibling).toBe(badge.parentElement);
+    };
+
+    const { unmount } = render(() => <TrackedTab issues={[]} pullRequests={[pr]} userLogin="octocat" />);
+    expectBadge("Queue 3 of 5");
+    unmount();
+
+    setConfig("viewDensity", "compact");
+    render(() => <TrackedTab issues={[]} pullRequests={[pr]} userLogin="octocat" />);
+    expectBadge("Q3");
+    resetMergeQueueState();
+    expect(screen.queryByTestId("merge-queue-badge")).toBeNull();
+  });
+
+  it("shows the badge before the pull request's details have loaded", () => {
+    commitMergeQueueState({
+      queues: [mapMergeQueue(healthyQueue)!],
+      members: { [prDbId(103)]: mapMembership(rawMembership(103, 3)) },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    const pr = makePullRequest({ id: prDbId(103), number: 103, title: "Queued PR", enriched: false });
+    updateViewState({ trackedItems: [makeTrackedItem({ id: pr.id, number: 103, type: "pullRequest", title: "Queued PR" })] });
+    const { unmount } = render(() => <TrackedTab issues={[]} pullRequests={[pr]} userLogin="octocat" />);
+    expect(screen.getByTestId("merge-queue-badge").textContent).toBe("Queue 3 of 5");
+    unmount();
+
+    setConfig("viewDensity", "compact");
+    render(() => <TrackedTab issues={[]} pullRequests={[pr]} userLogin="octocat" />);
+    expect(screen.getByTestId("merge-queue-badge").textContent).toBe("Q3");
+    resetMergeQueueState();
   });
 });

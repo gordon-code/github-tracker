@@ -35,6 +35,9 @@ import { config, resetConfig, updateConfig } from "../../../src/app/stores/confi
 import { setTabFilter, resetViewState, viewState, setDependencyExpandedGroups } from "../../../src/app/stores/view.js";
 import { makePullRequest } from "../../helpers/factories.js";
 import type { AbandonedDependency } from "../../../src/app/lib/dependency-dashboard.js";
+import { commitMergeQueueState, resetMergeQueueState } from "../../../src/app/stores/merge-queue.js";
+import { mapMembership, mapMergeQueue } from "../../../src/shared/merge-queue.js";
+import { healthyQueue, prDbId, rawMembership } from "../../fixtures/merge-queue.js";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -1264,5 +1267,56 @@ describe("DependenciesTab — unknown bot banner", () => {
     fireEvent.click(screen.getByRole("button", { name: "Track bot" }));
 
     expect(config.trackedUsers.some((u) => u.login === "custom-dep-bot" && u.type === "bot")).toBe(true);
+  });
+});
+
+describe("DependenciesTab — merge queue badge", () => {
+  it("follows the auto-merge badge in comfortable and compact density", () => {
+    commitMergeQueueState({
+      queues: [mapMergeQueue(healthyQueue)!],
+      members: { [prDbId(103)]: mapMembership(rawMembership(103, 3)) },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    const pr = makeMergeablePR({ id: prDbId(103), number: 103, title: "Queued PR", autoMergeMethod: "SQUASH" });
+
+    const expectBadge = (text: string) => {
+      const badge = screen.getByTestId("merge-queue-badge");
+      expect(badge.textContent).toBe(text);
+      const auto = screen.getByTestId("auto-merge-badge");
+      expect(auto.parentElement?.nextElementSibling).toBe(badge.parentElement);
+    };
+
+    const { unmount } = renderTab({ pullRequests: [pr] });
+    expectBadge("Queue 3 of 5");
+    unmount();
+
+    updateConfig({ viewDensity: "compact" });
+    renderTab({ pullRequests: [pr] });
+    expectBadge("Q3");
+    resetMergeQueueState();
+    expect(screen.queryByTestId("merge-queue-badge")).toBeNull();
+  });
+
+  it("shows the badge before the pull request's details have loaded", () => {
+    commitMergeQueueState({
+      queues: [mapMergeQueue(healthyQueue)!],
+      members: { [prDbId(103)]: mapMembership(rawMembership(103, 3)) },
+      watchedPrIds: {},
+      unreadableQueueIds: {},
+      updatedAt: 1,
+      loadFailed: false,
+    });
+    const pr = makeMergeablePR({ id: prDbId(103), number: 103, title: "Queued PR", enriched: false });
+    const { unmount } = renderTab({ pullRequests: [pr] });
+    expect(screen.getByTestId("merge-queue-badge").textContent).toBe("Queue 3 of 5");
+    unmount();
+
+    updateConfig({ viewDensity: "compact" });
+    renderTab({ pullRequests: [pr] });
+    expect(screen.getByTestId("merge-queue-badge").textContent).toBe("Q3");
+    resetMergeQueueState();
   });
 });

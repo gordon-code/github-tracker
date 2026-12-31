@@ -1,12 +1,13 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { createSignal } from "solid-js";
 import { render, fireEvent } from "@solidjs/testing-library";
 import { rateLimitCssClass } from "../../../src/app/lib/format";
 import { applyHotPollPRUpdates } from "../../../src/app/components/dashboard/DashboardPage";
-import { makeIssue, makePullRequest } from "../../helpers/index";
+import { makeIssue, makePullRequest, makeTrackedItem } from "../../helpers/index";
 import type { PullRequest } from "../../../src/shared/types";
 import type { HotPRStatusUpdate } from "../../../src/app/services/api";
 import type { DashboardData } from "../../../src/app/services/poll";
+import type { MergeQueueControllerDeps } from "../../../src/app/lib/merge-queue-controller";
 
 describe("rateLimitCssClass", () => {
   it("remaining: 0 gives text-error", () => {
@@ -852,5 +853,215 @@ describe("DashboardPage — Jira load fetch deduplication", () => {
     } finally {
       unmount();
     }
+  });
+});
+
+// ── Merge queue controller wiring ─────────────────────────────────────────────
+
+describe("DashboardPage — merge queue controller", () => {
+  const CONTROLLER_PATH = "../../../src/app/lib/merge-queue-controller";
+  const refreshData = (pullRequests: PullRequest[]): DashboardData => ({ issues: [], pullRequests, workflowRuns: [], errors: [] });
+
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    warn.mockRestore();
+    vi.doUnmock(CONTROLLER_PATH);
+    vi.resetModules();
+  });
+
+  /** `loadModule` stands in for the chunk download; it runs on each import() attempt. */
+  async function setup(loadModule?: () => Promise<void>) {
+    vi.resetModules();
+    const authClearCallbacks: (() => void)[] = [];
+    const onFullRefresh = vi.fn();
+    const destroy = vi.fn();
+    const createMergeQueueController = vi.fn((_deps: MergeQueueControllerDeps) => ({ onFullRefresh, destroy }));
+    let fetchAll: () => Promise<DashboardData> = () => Promise.reject(new Error("not mounted"));
+    let onTargeted: (data: DashboardData, repos: string[], epoch: number) => void = () => {};
+    const fetchAllData = vi.fn().mockResolvedValue(refreshData([]));
+
+    vi.doMock("@solidjs/router", () => ({ useNavigate: () => vi.fn() }));
+    vi.doMock("../../../src/app/stores/auth", () => ({
+      clearAuth: vi.fn(),
+      expireToken: vi.fn(),
+      token: () => "fake-token",
+      user: () => ({ login: "octocat", avatar_url: "", name: "Octocat" }),
+      isAuthenticated: () => true,
+      onAuthCleared: (cb: () => void) => { authClearCallbacks.push(cb); },
+      DEP_META_STORAGE_KEY: "github-tracker:dep-meta",
+      jiraAuth: () => null,
+      isJiraAuthenticated: () => false,
+      setJiraAuth: vi.fn(),
+      clearJiraAuth: vi.fn(),
+      ensureJiraTokenValid: vi.fn().mockResolvedValue(false),
+      identityEpoch: () => 0,
+    }));
+    vi.doMock("../../../src/app/lib/dashboard-snapshot", () => ({
+      loadSnapshot: vi.fn().mockResolvedValue(null),
+      writeSnapshot: vi.fn().mockResolvedValue(false),
+      clearSnapshotIfLogin: vi.fn().mockResolvedValue(undefined),
+    }));
+    vi.doMock("../../../src/app/services/github", () => ({
+      getCoreRateLimit: () => null,
+      getGraphqlRateLimit: () => null,
+      getClient: () => null,
+      fetchRateLimitDetails: vi.fn().mockResolvedValue(null),
+      updateGraphqlRateLimit: vi.fn(),
+      onApiRequest: vi.fn(),
+    }));
+    vi.doMock("../../../src/app/services/poll", () => ({
+      fetchAllData,
+      createPollCoordinator: (_interval: unknown, fetch: () => Promise<DashboardData>) => {
+        fetchAll = fetch;
+        return { isRefreshing: () => false, lastRefreshAt: () => null, manualRefresh: vi.fn(), destroy: vi.fn() };
+      },
+      createHotPollCoordinator: () => ({ destroy: vi.fn() }),
+      createEventsPollCoordinator: (_u: unknown, _r: unknown, _f: unknown, onData: typeof onTargeted) => {
+        onTargeted = onData;
+        return { destroy: vi.fn() };
+      },
+      rebuildHotSets: vi.fn(),
+      seedHotSetsFromTargeted: vi.fn(),
+      clearHotSets: vi.fn(),
+      getHotPollGeneration: () => 0,
+      StaleIdentityError: class StaleIdentityError extends Error {},
+    }));
+    const chunkReload = { lazyWithReload: () => () => null, withManagedChunkImport: vi.fn() };
+    chunkReload.withManagedChunkImport.mockImplementation(async (loader: () => Promise<unknown>) => {
+      await loadModule?.();
+      return loader();
+    });
+    vi.doMock("../../../src/app/lib/chunk-reload", () => chunkReload);
+    vi.doMock(CONTROLLER_PATH, () => ({ createMergeQueueController }));
+
+    const store = await import("../../../src/app/stores/merge-queue");
+    const view = await import("../../../src/app/stores/view");
+    const configStore = await import("../../../src/app/stores/config");
+    const { default: Page } = await import("../../../src/app/components/dashboard/DashboardPage");
+    view.resetViewState();
+    configStore.resetConfig();
+    return {
+      Page, store, view, configStore, onFullRefresh, destroy, createMergeQueueController, chunkReload,
+      poll: async (pullRequests: PullRequest[]) => {
+        fetchAllData.mockResolvedValue(refreshData(pullRequests));
+        await fetchAll();
+      },
+      targeted: (pullRequests: PullRequest[]) => onTargeted(refreshData(pullRequests), ["acme/widgets"], 0),
+      signOut: () => { for (const cb of authClearCallbacks) cb(); },
+    };
+  }
+
+  const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+
+  it("creates the controller once and refreshes it after each dashboard refresh", async () => {
+    const t = await setup();
+    const { unmount } = render(() => <t.Page />);
+    await vi.waitFor(() => expect(t.createMergeQueueController).toHaveBeenCalledTimes(1));
+    expect(t.onFullRefresh).not.toHaveBeenCalled();
+    await t.poll([makePullRequest({ id: 1 })]);
+    expect(t.onFullRefresh).toHaveBeenCalledTimes(1);
+    await settle();
+    await t.poll([makePullRequest({ id: 1 })]);
+    expect(t.onFullRefresh).toHaveBeenCalledTimes(2);
+    unmount();
+    expect(t.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes once when loading finishes after the data arrived", async () => {
+    let finish!: () => void;
+    const t = await setup(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const { unmount } = render(() => <t.Page />);
+    await t.poll([makePullRequest({ id: 1 })]);
+    expect(t.onFullRefresh).not.toHaveBeenCalled();
+    finish();
+    await vi.waitFor(() => expect(t.onFullRefresh).toHaveBeenCalledTimes(1));
+    unmount();
+  });
+
+  it("refreshes when the events poll adds an unknown pull request, not when it updates a known one", async () => {
+    const t = await setup();
+    const { unmount } = render(() => <t.Page />);
+    await vi.waitFor(() => expect(t.createMergeQueueController).toHaveBeenCalled());
+    const known = { id: 1, repoFullName: "acme/widgets" };
+    await t.poll([makePullRequest(known)]);
+    t.onFullRefresh.mockClear();
+    t.targeted([makePullRequest({ ...known, title: "Renamed" })]);
+    expect(t.onFullRefresh).not.toHaveBeenCalled();
+    t.targeted([makePullRequest({ id: 2, repoFullName: "acme/widgets" })]);
+    expect(t.onFullRefresh).toHaveBeenCalledTimes(1);
+    t.onFullRefresh.mockClear();
+    // Removing a PR (e.g. repo deselected or PR closed) also triggers a refresh.
+    t.targeted([makePullRequest({ id: 2, repoFullName: "acme/widgets", state: "CLOSED" })]);
+    expect(t.onFullRefresh).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it.each(["unmount", "sign-out"])("creates nothing when the chunk arrives after %s", async (how) => {
+    let finish!: () => void;
+    const t = await setup(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const { unmount } = render(() => <t.Page />);
+    if (how === "unmount") unmount();
+    else t.signOut();
+    finish();
+    await settle();
+    await settle();
+    expect(t.createMergeQueueController).not.toHaveBeenCalled();
+    expect(t.store.mergeQueueState.loadFailed).toBe(false);
+    if (how === "sign-out") unmount();
+  });
+
+  it("marks the load as failed and retries it on the next refresh", async () => {
+    let attempts = 0;
+    const t = await setup(() => (++attempts === 1 ? Promise.reject(new Error("chunk missing")) : Promise.resolve()));
+    const { unmount } = render(() => <t.Page />);
+    await vi.waitFor(() => expect(t.store.mergeQueueState.loadFailed).toBe(true));
+    expect(warn).toHaveBeenCalled();
+    expect(attempts).toBe(1);
+    await t.poll([makePullRequest({ id: 1 })]);
+    await vi.waitFor(() => expect(t.onFullRefresh).toHaveBeenCalledTimes(1));
+    expect(attempts).toBe(2);
+    unmount();
+  });
+
+  it("treats an undefined module as a failed load", async () => {
+    const t = await setup();
+    t.chunkReload.withManagedChunkImport.mockResolvedValue(undefined);
+    const { unmount } = render(() => <t.Page />);
+    await vi.waitFor(() => expect(t.store.mergeQueueState.loadFailed).toBe(true));
+    unmount();
+  });
+
+  it("clears the store and destroys the controller on sign-out", async () => {
+    const t = await setup();
+    const { unmount } = render(() => <t.Page />);
+    await vi.waitFor(() => expect(t.createMergeQueueController).toHaveBeenCalled());
+    t.store.commitMergeQueueState({ queues: [], members: {}, watchedPrIds: { 1: true }, unreadableQueueIds: {}, updatedAt: 1, loadFailed: false });
+    t.signOut();
+    expect(t.store.mergeQueueState.updatedAt).toBeNull();
+    expect(t.store.mergeQueueState.watchedPrIds).toEqual({});
+    expect(t.destroy).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it("gives the controller deduplicated repos and pinned pull requests", async () => {
+    const t = await setup();
+    const repo = (name: string) => ({ owner: "acme", name, fullName: `acme/${name}` });
+    t.configStore.updateConfig({ selectedRepos: [repo("widgets")], upstreamRepos: [repo("widgets"), repo("gears")], enableTracking: true });
+    t.view.updateViewState({
+      trackedItems: [makeTrackedItem({ id: 7, type: "pullRequest" }), makeTrackedItem({ id: 8, type: "issue" })],
+    });
+    const { unmount } = render(() => <t.Page />);
+    await vi.waitFor(() => expect(t.createMergeQueueController).toHaveBeenCalled());
+    const deps = t.createMergeQueueController.mock.calls[0][0];
+    expect(deps.getRepos().map((r) => r.fullName)).toEqual(["acme/widgets", "acme/gears"]);
+    expect([...deps.getPinnedPrIds()]).toEqual([7]);
+    expect(deps.getLogin()).toBe("octocat");
+    expect(deps.getIntervalSec()).toBe(30);
+    t.configStore.updateConfig({ enableTracking: false });
+    expect(deps.getPinnedPrIds().size).toBe(0);
+    unmount();
   });
 });

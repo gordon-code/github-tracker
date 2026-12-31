@@ -23,6 +23,7 @@ vi.mock("../../src/app/stores/auth", async (importOriginal) => {
 });
 import { createRoot } from "solid-js";
 import { createGitHubClient, cachedRequest, getClient, initClientWatcher, getGraphqlRateLimit, updateGraphqlRateLimit, updateRateLimitFromHeaders, getCoreRateLimit, fetchRateLimitDetails, onApiRequest, APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE, REQUEST_TIMEOUT_MS, MAX_INLINE_RATE_LIMIT_RETRY_AFTER_SEC, type ApiRequestInfo } from "../../src/app/services/github";
+import { fetchQueueMembership } from "../../src/app/services/merge-queue";
 import { clearCache } from "../../src/app/stores/cache";
 import { getNotifications, clearNotifications } from "../../src/app/lib/errors";
 import { isSecondaryRateLimited, getSecondaryRateLimitRemainingMs, recordSecondaryRateLimit, resetSecondaryRateLimit } from "../../src/app/lib/secondary-rate-limit";
@@ -1460,6 +1461,18 @@ describe("hook.wrap — runtime 401 interception and outage suspension clearing"
     expect(mockClearAuthOutageSuspension).not.toHaveBeenCalled();
   });
 
+  it("leaves session verification to the main poll when a merge queue request gets a 401", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ message: "Bad credentials" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })
+    ));
+
+    await expect(fetchQueueMembership(createGitHubClient("ghp_test"), ["PR_101"])).rejects.toMatchObject({ status: 401 });
+    expect(mockHandleRuntimeUnauthorized).not.toHaveBeenCalled();
+  });
+
   it.each([403, 404, 422, 500])("non-401 error (%i) does not call handleRuntimeUnauthorized or request.onUnauthorized", async (status) => {
     const onUnauthorized = vi.fn();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
@@ -1942,6 +1955,29 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
     }
   });
 
+  it.each<{ name: string; message: string; headers: Record<string, string>; cooling: boolean }>([
+    { name: "a long secondary limit", message: "You have exceeded a secondary rate limit", headers: { "retry-after": "120" }, cooling: true },
+    { name: "a secondary limit retried inline", message: "You have exceeded a secondary rate limit", headers: { "retry-after": "5" }, cooling: true },
+    { name: "the primary limit", message: "API rate limit exceeded", headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1" }, cooling: false },
+  ])("only logs when a merge queue request hits $name", async ({ message, headers, cooling }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ message }), { status: 403, headers: { "content-type": "application/json", ...headers } })
+    ));
+    try {
+      const { value } = await settleWithTimers(fetchQueueMembership(createGitHubClient("test-token"), ["PR_101"]), 10_000);
+      expect(value).toMatchObject({ hadErrors: true, rateLimited: true });
+      expect(isSecondaryRateLimited("graphql")).toBe(cooling);
+      expect(warnSpy).toHaveBeenCalled();
+      expect(getNotifications()).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it("pauses the request's API while an inline secondary-rate-limit retry waits", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(fakeTimeCursor);
@@ -2168,6 +2204,49 @@ describe("createGitHubClient — preThrottlingPlugin abort handling and rate-lim
       vi.useRealTimers();
       const auth = await import("../../src/app/stores/auth");
       auth.clearAuth();
+    }
+  });
+
+  it("ignores a late 429 from a superseded client after switching accounts", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(fakeTimeCursor);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resetSecondaryRateLimit();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let resolveFetch!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    })));
+    const authModule = await import("../../src/app/stores/auth");
+    try {
+      authModule.setAuthFromPat("ghp_" + "a".repeat(36), {
+        login: "alice",
+        avatar_url: "https://avatars.githubusercontent.com/u/1",
+        name: "Alice",
+      });
+      const clientA = getClient()!;
+      const abort = new AbortController();
+      const inFlight = fetchQueueMembership(clientA, ["PR_101"], () => abort.signal.aborted, abort.signal);
+      await vi.advanceTimersByTimeAsync(100);
+      // Switch to account B and destroy account A's controller before A's 429 arrives.
+      authModule.setAuthFromPat("ghp_" + "b".repeat(36), {
+        login: "bob",
+        avatar_url: "https://avatars.githubusercontent.com/u/2",
+        name: "Bob",
+      });
+      getClient();
+      abort.abort();
+      resolveFetch(new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": "120" },
+      }));
+      await settleWithTimers(inFlight, 5_000);
+      expect(isSecondaryRateLimited("graphql")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      authModule.clearAuth();
+      resetSecondaryRateLimit();
+      warnSpy.mockRestore();
     }
   });
 });
