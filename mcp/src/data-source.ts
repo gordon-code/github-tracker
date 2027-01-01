@@ -158,13 +158,15 @@ function isRepoUnreadable(reason: unknown): boolean {
 /**
  * Like `unwrapSettled`, but if the only failures are unreadable repositories and
  * something else succeeded, reports those repositories and returns the rest.
+ * With `allowNone`, nothing else has to succeed: the result may then be empty.
  * `requests[i]` describes `settled[i]`.
  */
 function unwrapPerRepo<T>(
   context: string,
   settled: PromiseSettledResult<T>[],
   requests: { label: string; repos: RepoRef[] }[],
-  onUnreadable?: OnUnreadableRepos
+  onUnreadable?: OnUnreadableRepos,
+  { allowNone = false } = {}
 ): T[] {
   const values: T[] = [];
   const unreadable = new Set<string>();
@@ -174,7 +176,7 @@ function unwrapPerRepo<T>(
     else if (isRepoUnreadable(result.reason)) requests[i].repos.forEach((r) => unreadable.add(r.fullName));
     else fatal = true;
   });
-  if (!onUnreadable || fatal || values.length === 0) {
+  if (!onUnreadable || fatal || (values.length === 0 && !allowNone)) {
     return unwrapSettled(context, settled, requests.map((r) => r.label));
   }
   if (unreadable.size > 0) {
@@ -562,17 +564,17 @@ export class OctokitDataSource implements DataSource {
           )
         )
       );
-      if (onUnreadable && failingRunResults.every((r) => r.status === "rejected" && isRepoUnreadable(r.reason))) {
-        // The search counts are still valid, e.g. when the token lacks only the Actions permission.
-        logFailures("getDashboardSummary", failingRunResults, repos.map((r) => r.fullName));
-        onUnreadable(repos.map((r) => r.fullName));
-      } else {
-        finalFailingRunCount = unwrapPerRepo(
-          "getDashboardSummary",
-          failingRunResults,
-          repos.map((r) => ({ label: r.fullName, repos: [r] })),
-          onUnreadable
-        ).reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
+      // If no runs are readable, e.g. because the token lacks only the Actions permission,
+      // the search counts are still valid.
+      const readable = unwrapPerRepo(
+        "getDashboardSummary",
+        failingRunResults,
+        repos.map((r) => ({ label: r.fullName, repos: [r] })),
+        onUnreadable,
+        { allowNone: true }
+      );
+      if (readable.length > 0) {
+        finalFailingRunCount = readable.reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
       }
     }
 
@@ -740,4 +742,24 @@ export class CompositeDataSource implements DataSource {
       () => this.octokit.getRepos()
     );
   }
+}
+
+// ── Unavailable data source stub ──────────────────────────────────────────────
+// Used when no GITHUB_TOKEN is set — every data request fails with a clear error.
+
+export function createUnavailableDataSource(): DataSource {
+  const err = () => Promise.reject(new Error(
+    "No GITHUB_TOKEN set, and the SPA relay could not provide this data. " +
+      "Set GITHUB_TOKEN, or check that the dashboard is open and has finished loading."
+  ));
+  return {
+    getDashboardSummary: (): Promise<DashboardSummary> => err(),
+    getOpenPRs: (): Promise<PullRequest[]> => err(),
+    getOpenIssues: (): Promise<Issue[]> => err(),
+    getFailingActions: (): Promise<WorkflowRun[]> => err(),
+    getPRDetails: (): Promise<PullRequest | null> => err(),
+    getRateLimit: (): Promise<RateLimitInfo> => err(),
+    getConfig: () => Promise.resolve(null),
+    getRepos: (): Promise<RepoRef[]> => Promise.resolve([]),
+  };
 }

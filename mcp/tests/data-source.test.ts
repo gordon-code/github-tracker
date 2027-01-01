@@ -803,6 +803,9 @@ describe("OctokitDataSource", () => {
           .getFailingActions(undefined, onUnreadable);
         expect(new Set(runs.map((r) => r.repoFullName)).size).toBe(39);
         expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo7"]);
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(
+          new RegExp(`^\\[mcp\\] getFailingActions error for owner/repo7.*: ${error.message}$`)
+        ));
       });
 
       it.each(UNREADABLE)("getDashboardSummary counts 39 of 40 repos and names the one with %s", async (_name, error) => {
@@ -893,6 +896,9 @@ describe("OctokitDataSource", () => {
         const ds = makeDs((_route, params) => params.repo === "repo1" && httpError(404, "Not Found"));
         await expect(ds.getFailingActions()).rejects.toThrow("2 of 4 GitHub API requests failed");
         await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow("1 of 2 GitHub API requests failed");
+
+        const noRuns = makeDs((route) => route === RUNS_ROUTE && httpError(403, "Resource not accessible"));
+        await expect(noRuns.getDashboardSummary("involves_me")).rejects.toThrow("2 of 2 GitHub API requests failed");
       });
     });
 

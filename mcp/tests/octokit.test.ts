@@ -148,6 +148,13 @@ describe("createOctokitClient — errors", () => {
     expect(error.message).not.toContain("FAKE");
   });
 
+  it("redacts a token that crosses the length limit", async () => {
+    const token = `ghp_${"FAKE".repeat(9)}`;
+    stubFetch(401, JSON.stringify({ message: "x".repeat(490) + token }));
+    const error = await requestError(token);
+    expect(error.message).not.toContain("ghp_");
+  });
+
   // The throttling plugin waits on timers, so these are faked.
   it.each([
     ["primary", 10, 2], ["primary", 11, 1],
