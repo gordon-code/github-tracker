@@ -176,7 +176,7 @@ export function isUserInvolved(
 ): boolean {
   const surfacedBy = item.surfacedBy ?? [];
   if (surfacedBy.length > 0) return true;
-  if (monitoredRepos.has(item.repoFullName)) {
+  if (monitoredRepos.has(item.repoFullName.toLowerCase())) {
     return item.userLogin.toLowerCase() === login ||
       item.assigneeLogins.some(a => a.toLowerCase() === login) ||
       (reviewerLogins != null && reviewerLogins.some(r => r.toLowerCase() === login));

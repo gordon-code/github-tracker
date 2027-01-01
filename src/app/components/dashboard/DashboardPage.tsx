@@ -10,7 +10,7 @@ import PullRequestsTab from "./PullRequestsTab";
 import TrackedTab from "./TrackedTab";
 import PersonalSummaryStrip from "./PersonalSummaryStrip";
 import { config, setConfig, getCustomTab, isBuiltinTab, isActionsBasedTab, isTabUnscoped, updateJiraConfig, type TrackedUser } from "../../stores/config";
-import { viewState, updateViewState, setSortPreference, pruneClosedTrackedItems, removeCustomTabState, untrackJiraItem, setTabFilter, IssueFiltersSchema, PullRequestFiltersSchema, ActionsFiltersSchema, pruneJiraCustomOrder, JIRA_CUSTOM_ORDER_SCOPE } from "../../stores/view";
+import { type TrackedItem, viewState, updateViewState, setSortPreference, pruneClosedTrackedItems, removeCustomTabState, untrackJiraItem, setTabFilter, IssueFiltersSchema, PullRequestFiltersSchema, ActionsFiltersSchema, pruneJiraCustomOrder, JIRA_CUSTOM_ORDER_SCOPE } from "../../stores/view";
 import DependenciesTab from "./DependenciesTab";
 import { isDependencyPr, expandBotLogins, needsBodyFallback, parseRenovateBody, type VersionInfo } from "../../lib/dependency-detection";
 import { isRepoExcludedFromDependencies } from "../../lib/dependency-exclusion";
@@ -19,7 +19,7 @@ import { fetchDashboardIssueBodies, fetchDepPRBodies, fallbackToPreviousEnrichme
 import { PR_ENRICHMENT_NOTIFICATION_SOURCE, DASHBOARD_BODIES_STORAGE_KEY } from "../../../shared/types";
 import type { SortOption } from "../shared/SortDropdown";
 import type { Issue, PullRequest, WorkflowRun, HotPRStatusUpdate } from "../../services/api";
-import { fetchOrgs } from "../../services/api";
+import { fetchClosedPinKeys, fetchOrgs } from "../../services/api";
 import {
   createPollCoordinator,
   createHotPollCoordinator,
@@ -127,6 +127,7 @@ interface DashboardStore {
   workflowRuns: WorkflowRun[];
   loading: boolean;
   lastRefreshedAt: Date | null;
+  refreshStartedAt: number | undefined;
 }
 
 function makeInitialDashboardState(): DashboardStore {
@@ -136,6 +137,7 @@ function makeInitialDashboardState(): DashboardStore {
     workflowRuns: [],
     loading: true,
     lastRefreshedAt: null,
+    refreshStartedAt: undefined,
   };
 }
 
@@ -168,8 +170,8 @@ let _pollFetchSeq = 0;
 
 function polledRepoSet(): Set<string> {
   const repos = new Set<string>();
-  for (const r of config.selectedRepos) repos.add(r.fullName);
-  for (const r of config.upstreamRepos) repos.add(r.fullName);
+  for (const r of config.selectedRepos) repos.add(r.fullName.toLowerCase());
+  for (const r of config.upstreamRepos) repos.add(r.fullName.toLowerCase());
   return repos;
 }
 
@@ -180,7 +182,7 @@ function buildRefreshScope(startedAt: number): RefreshScope {
       (user()?.login ?? "").toLowerCase(),
       // Type matters: bots are also searched as `login[bot]`.
       config.trackedUsers.map((u) => `${u.login.toLowerCase()}:${u.type}`).toSorted(),
-      config.monitoredRepos.map((r) => r.fullName).toSorted(),
+      config.monitoredRepos.map((r) => r.fullName.toLowerCase()).toSorted(),
     ]),
     startedAt,
   };
@@ -190,40 +192,51 @@ function buildRefreshScope(startedAt: number): RefreshScope {
 function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
   const truncated = snap.resultsTruncated ?? false;
   const hadErrors = snap.fetchHadErrors ?? false;
+  setDashboardData("refreshStartedAt", snap.cleanRefreshScope?.startedAt ?? snap.refreshStartedAt);
   setResultsTruncated(truncated);
   setLastFetchHadErrors(hadErrors);
   setCleanRefreshScope(!truncated && !hadErrors ? (snap.cleanRefreshScope ?? null) : null);
 }
 
-/**
- * Only a complete, clean refresh for the current scope can establish that a
- * missing item closed. It must include the item's repo and start no earlier
- * than the time the item was pinned.
- */
+/** Recheck scope and pin times after any asynchronous verification and on snapshot adoption. */
+function missingTrackedItems(
+  issues: readonly Issue[],
+  pullRequests: readonly PullRequest[],
+  scope: RefreshScope,
+): TrackedItem[] {
+  if (!config.enableTracking || viewState.trackedItems.length === 0) return [];
+
+  const currentScope = buildRefreshScope(scope.startedAt);
+  if (scope.searchKey !== currentScope.searchKey) return [];
+
+  const fetchedRepos = new Set(scope.repos.map((repo) => repo.toLowerCase()));
+  // An import or another tab can change the repo set while retaining the pinned repo.
+  if (fetchedRepos.size === 0 || !setsEqual(fetchedRepos, new Set(currentScope.repos))) return [];
+
+  const liveIssueIds = new Set(issues.map((i) => i.id));
+  const livePrIds = new Set(pullRequests.map((p) => p.id));
+  return viewState.trackedItems.filter((item) =>
+    item.source === "github" && item.type !== "jiraIssue" &&
+    fetchedRepos.has(item.repoFullName.toLowerCase()) && scope.startedAt >= item.addedAt &&
+    !(item.type === "issue" ? liveIssueIds : livePrIds).has(item.id),
+  );
+}
+
+function monitorsAllActivity(item: TrackedItem): boolean {
+  return config.monitoredRepos.some((r) => r.fullName.toLowerCase() === item.repoFullName.toLowerCase());
+}
+
 function pruneTrackedItemsForCleanRefresh(
   issues: readonly Issue[],
   pullRequests: readonly PullRequest[],
   scope: RefreshScope,
 ): void {
-  if (!config.enableTracking || viewState.trackedItems.length === 0) return;
-
-  const currentScope = buildRefreshScope(scope.startedAt);
-  if (scope.searchKey !== currentScope.searchKey) return;
-
-  const fetchedRepos = new Set(scope.repos);
-  // An import or another tab can change the repo set while retaining the pinned repo.
-  if (fetchedRepos.size === 0 || !setsEqual(fetchedRepos, new Set(currentScope.repos))) return;
-
-  const liveIssueIds = new Set(issues.map((i) => i.id));
-  const livePrIds = new Set(pullRequests.map((p) => p.id));
-
+  const confirmed = new Set(scope.closedPinKeys);
   const pruneKeys = new Set<string>();
-  for (const item of viewState.trackedItems) {
-    if (item.source === "jira") continue; // explicit guard — Jira items handled separately
-    if (!fetchedRepos.has(item.repoFullName)) continue; // repo deselected or not fetched — keep item
-    if (scope.startedAt < item.addedAt) continue; // item tracked after this refresh started — keep item
-    const isLive = item.type === "issue" ? liveIssueIds.has(item.id) : livePrIds.has(item.id);
-    if (!isLive) pruneKeys.add(`${item.type}:${item.id}`);
+  for (const item of missingTrackedItems(issues, pullRequests, scope)) {
+    const key = `${item.type}:${item.id}`;
+    // Only monitor-all searches cover every open item in a repository.
+    if (monitorsAllActivity(item) || confirmed.has(key)) pruneKeys.add(key);
   }
   if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
 }
@@ -657,10 +670,10 @@ const _consecutiveInterruptedRefreshes = { graphql: 0, rest: 0 };
 
 /** Fetched runs win; previous runs are kept only for selected repos with no fetched runs. */
 function mergeRunsForSkippedRepos(previous: readonly WorkflowRun[], fetched: readonly WorkflowRun[]): WorkflowRun[] {
-  const selectedRepos = new Set(config.selectedRepos.map((r) => r.fullName));
-  const fetchedRepos = new Set(fetched.map((run) => run.repoFullName));
+  const selectedRepos = new Set(config.selectedRepos.map((r) => r.fullName.toLowerCase()));
+  const fetchedRepos = new Set(fetched.map((run) => run.repoFullName.toLowerCase()));
   return mergeById(
-    previous.filter((run) => selectedRepos.has(run.repoFullName) && !fetchedRepos.has(run.repoFullName)),
+    previous.filter((run) => selectedRepos.has(run.repoFullName.toLowerCase()) && !fetchedRepos.has(run.repoFullName.toLowerCase())),
     fetched,
   );
 }
@@ -708,7 +721,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
               KEYED,
             ),
           );
-          setDashboardData({ loading: false, lastRefreshedAt: new Date() });
+          setDashboardData({ loading: false, lastRefreshedAt: new Date(), refreshStartedAt: requestedScope.startedAt });
         });
       }
     }, force);
@@ -737,6 +750,14 @@ async function pollFetch(force = false): Promise<DashboardData> {
       return data;
     }
 
+    const isCompleteClean = !hasErrors && !(data.resultsTruncated ?? false);
+    const missing = isCompleteClean ? missingTrackedItems(data.issues, data.pullRequests, requestedScope) : [];
+    const toVerify = missing.filter((item) => !monitorsAllActivity(item));
+    if (toVerify.length > 0) {
+      requestedScope.closedPinKeys = await fetchClosedPinKeys(toVerify);
+      if (isStalePoll()) throw new StaleIdentityError();
+    }
+
     const now = new Date();
     const currentLogin = user()?.login ?? "";
     const previousIssues = unwrap(dashboardData.issues);
@@ -750,10 +771,10 @@ async function pollFetch(force = false): Promise<DashboardData> {
       Boolean(interrupted?.[scope]) && _consecutiveInterruptedRefreshes[scope] <= MAX_CONSECUTIVE_INTERRUPTED_MERGES;
     const polledRepos = keepPrevious("graphql") ? polledRepoSet() : null;
     const issues = polledRepos
-      ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName)), data.issues)
+      ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName.toLowerCase())), data.issues)
       : data.issues;
     const pullRequests = polledRepos
-      ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName)), freshPullRequests)
+      ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName.toLowerCase())), freshPullRequests)
       : freshPullRequests;
     for (const pr of pullRequests) {
       applyRecentReadyGuard(pr);
@@ -769,7 +790,6 @@ async function pollFetch(force = false): Promise<DashboardData> {
     if (committedData) {
       realDataCommitted = true;
     }
-    const isCompleteClean = !hasErrors && !(data.resultsTruncated ?? false);
     batch(() => {
       setLastFetchHadErrors(hasErrors);
       setResultsTruncated(data.resultsTruncated ?? false);
@@ -780,11 +800,8 @@ async function pollFetch(force = false): Promise<DashboardData> {
       setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(filteredRuns, KEYED));
-      setDashboardData({ loading: false, lastRefreshedAt: now });
+      setDashboardData({ loading: false, lastRefreshedAt: now, refreshStartedAt: requestedScope.startedAt });
     });
-    if (isCompleteClean) {
-      untrack(() => pruneTrackedItemsForCleanRefresh(issues, pullRequests, requestedScope));
-    }
     if (_dashboardBodyCache.size > 0 && abandonedDepsMap().size === 0) {
       seedCachedDashboardBodies();
     }
@@ -807,6 +824,17 @@ async function pollFetch(force = false): Promise<DashboardData> {
             broadcast({ type: "refreshed", login: snapshotLogin, at: Date.now() });
           }
         })();
+      }
+      if (missing.length > 0) {
+        // Pin removals sync separately from the dashboard. A losing writer must not
+        // publish a removal, but unavailable snapshot storage shouldn't block cleanup.
+        const written = await writePromise;
+        const stored = written ? null : await loadSnapshot(snapshotLogin);
+        if (isStalePoll()) throw new StaleIdentityError();
+        const newer = (stored?.refreshStartedAt ?? 0) > requestedScope.startedAt;
+        if (!newer && cleanRefreshScope() === requestedScope) {
+          untrack(() => pruneTrackedItemsForCleanRefresh(issues, pullRequests, requestedScope));
+        }
       }
     }
     _targetedPushedEnrichmentDegraded = false;
@@ -836,6 +864,7 @@ function currentSnapshotState(): DashboardSnapshotState {
     pullRequests: unwrap(dashboardData.pullRequests),
     workflowRuns: unwrap(dashboardData.workflowRuns),
     lastRefreshedAt: dashboardData.lastRefreshedAt,
+    refreshStartedAt: dashboardData.refreshStartedAt,
     ...(truncated ? { resultsTruncated: true } : {}),
     ...(hadErrors ? { fetchHadErrors: true } : {}),
     ...(scope ? { cleanRefreshScope: { ...scope, repos: [...scope.repos] } } : {}),
@@ -1022,7 +1051,12 @@ export default function DashboardPage() {
     }
     const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
     const snapTime = snap.lastRefreshedAt?.getTime() || snap.savedAt || 0;
-    if (currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs) {
+    const startedAt = snap.cleanRefreshScope?.startedAt ?? snap.refreshStartedAt;
+    const currentStart = dashboardData.refreshStartedAt;
+    const older = startedAt !== undefined && currentStart !== undefined
+      ? startedAt < currentStart
+      : currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs;
+    if (older) {
       lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
       if (
         typeof document !== "undefined" &&
@@ -1388,7 +1422,7 @@ export default function DashboardPage() {
     const hasUnappliedFreshRemoteRefresh = (): boolean => {
       if (isLeader() || lastRemoteRefreshAt <= lastAppliedRemoteRefreshAt) return false;
       const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
-      if (lastRemoteRefreshAt < currentRefreshedMs) return false;
+      if (lastRemoteRefreshAt < (dashboardData.refreshStartedAt ?? currentRefreshedMs)) return false;
       const elapsed = Date.now() - lastRemoteRefreshAt;
       const maxWindowMs = isBackgroundSyncEligible()
         ? 2 * bgIntervalSec() * 1000
@@ -1767,7 +1801,7 @@ export default function DashboardPage() {
 
     const builtinFilter = { org, repo };
     const login = userLogin().toLowerCase();
-    const monitoredSet = new Set((config.monitoredRepos ?? []).map((r) => r.fullName));
+    const monitoredSet = new Set((config.monitoredRepos ?? []).map((r) => r.fullName.toLowerCase()));
     const users = allUsers();
     const exclusiveData = exclusiveCustomTabData();
     const customCounts: Record<string, number> = {};
@@ -1792,7 +1826,7 @@ export default function DashboardPage() {
           if (f.comments === "none" && (i.comments ?? 0) > 0) return false;
           if (f.user !== "all") {
             const validUser = !users.length || users.some((u) => u.login === f.user);
-            if (validUser && !monitoredSet.has(i.repoFullName)) {
+            if (validUser && !monitoredSet.has(i.repoFullName.toLowerCase())) {
               const surfacedBy = i.surfacedBy ?? [login];
               if (!surfacedBy.includes(f.user)) return false;
             }
@@ -1833,7 +1867,7 @@ export default function DashboardPage() {
           }
           if (f.user !== "all") {
             const validUser = !users.length || users.some((u) => u.login === f.user);
-            if (validUser && !monitoredSet.has(p.repoFullName)) {
+            if (validUser && !monitoredSet.has(p.repoFullName.toLowerCase())) {
               const surfacedBy = p.surfacedBy ?? [login];
               if (!surfacedBy.includes(f.user)) return false;
             }

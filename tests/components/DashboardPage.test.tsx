@@ -269,7 +269,7 @@ beforeEach(async () => {
   vi.mocked(errorsLib.dismissNotificationBySource).mockClear();
   vi.mocked(errorsLib.getNotifications).mockReturnValue([]);
   vi.mocked(snapshotLib.loadSnapshot).mockReset().mockResolvedValue(null);
-  vi.mocked(snapshotLib.writeSnapshot).mockReset();
+  vi.mocked(snapshotLib.writeSnapshot).mockReset().mockResolvedValue(true);
   vi.mocked(snapshotLib.flushSnapshot).mockReset().mockResolvedValue(undefined);
   vi.mocked(snapshotLib.clearSnapshot).mockReset().mockResolvedValue(undefined);
   vi.mocked(notificationsLib.detectNewItems)
@@ -1527,11 +1527,18 @@ describe("DashboardPage — tracked tab", () => {
     });
   });
 
-  it("auto-prunes tracked items absent from open poll data", async () => {
+  function mockClosedPin(id: number) {
+    const graphql = vi.fn().mockResolvedValue({ r0: { item: { databaseId: id, state: "CLOSED" } } });
+    vi.mocked(githubService.getClient).mockReturnValue({ graphql } as unknown as ReturnType<typeof githubService.getClient>);
+    return graphql;
+  }
+
+  it("auto-prunes tracked items absent from monitor-all poll data", async () => {
     render(() => <DashboardPage />);
     configStore.updateConfig({
       enableTracking: true,
       selectedRepos: [{ owner: "org", name: "repo", fullName: "org/repo" }],
+      monitoredRepos: [{ owner: "org", name: "repo", fullName: "org/repo" }],
     });
     viewStore.updateViewState({
       trackedItems: [{
@@ -1546,7 +1553,7 @@ describe("DashboardPage — tracked tab", () => {
     });
     _resetHasFetchedFresh(true);
 
-    // Trigger poll with empty issues — item 999 absent means it was closed
+    // A complete monitor-all search needs no individual lookup.
     if (capturedFetchAll) {
       vi.mocked(pollService.fetchAllData).mockResolvedValue({
         issues: [],
@@ -1599,6 +1606,7 @@ describe("DashboardPage — tracked tab", () => {
   });
 
   it("does not prune tracked items while search results are truncated, and prunes again once they are complete", async () => {
+    const lookup = mockClosedPin(997);
     const data = { issues: [], pullRequests: [], workflowRuns: [], errors: [] };
     vi.mocked(pollService.fetchAllData).mockResolvedValue({ ...data, resultsTruncated: true });
     render(() => <DashboardPage />);
@@ -1620,6 +1628,7 @@ describe("DashboardPage — tracked tab", () => {
     });
     await capturedFetchAll?.();
     expect(viewStore.viewState.trackedItems.map((t) => t.id)).toEqual([997]);
+    expect(lookup).not.toHaveBeenCalled();
 
     vi.mocked(pollService.fetchAllData).mockResolvedValue(data);
     await capturedFetchAll?.();
@@ -1671,6 +1680,7 @@ describe("DashboardPage — tracked tab", () => {
 
     // Mounts with only org/kept selected while an item from org/reselected is still tracked.
     async function mountWithRepoDeselected(): Promise<void> {
+      mockClosedPin(889);
       configStore.updateConfig({ enableTracking: true, selectedRepos: [kept] });
       viewStore.updateViewState({
         trackedItems: [{
@@ -1694,7 +1704,7 @@ describe("DashboardPage — tracked tab", () => {
       configStore.updateConfig({ selectedRepos: [kept, reselected] });
       expect(trackedIds()).toEqual([889]);
 
-      // The next refresh includes the repo and no longer finds the item: it was closed.
+      // The next refresh includes the repo and verifies the item is closed.
       await capturedFetchAll!();
       expect(trackedIds()).toEqual([]);
     });
@@ -1753,6 +1763,87 @@ describe("DashboardPage — tracked tab", () => {
     const empty: DashboardData = { issues: [], pullRequests: [], workflowRuns: [], errors: [] };
     const trackedIds = () => viewStore.viewState.trackedItems.map((t) => t.id);
 
+    const pin = {
+      id: 555, number: 55, type: "issue" as const, source: "github" as const,
+      repoFullName: REPO_A.fullName, title: "Someone else's issue", addedAt: 1,
+    };
+
+    it("keeps an open pin when monitor-all is turned off and verifies closure on later refreshes", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A], monitoredRepos: [REPO_A] });
+      vi.mocked(pollService.fetchAllData).mockResolvedValue({
+        ...empty, issues: [makeIssue({ ...pin, userLogin: "other", assigneeLogins: [] })],
+      });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      viewStore.trackItem(pin);
+
+      configStore.setMonitoredRepo(REPO_A, false);
+      vi.mocked(pollService.fetchAllData).mockResolvedValue(empty);
+      const graphql = vi.fn()
+        .mockResolvedValueOnce({ r0: { item: { databaseId: pin.id, state: "OPEN" } } })
+        .mockRejectedValueOnce(new Error("Unavailable"))
+        .mockResolvedValueOnce({ r0: { item: { databaseId: pin.id, state: "CLOSED" } } });
+      vi.mocked(githubService.getClient).mockReturnValue({ graphql } as unknown as ReturnType<typeof githubService.getClient>);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([pin.id]);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([pin.id]);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([]);
+      expect(graphql).toHaveBeenCalledTimes(3);
+    });
+
+    it("rechecks the scope when a missing pin lookup finishes", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      viewStore.trackItem(pin);
+      const pending = Promise.withResolvers<unknown>();
+      const graphql = mockClosedPin(pin.id).mockReturnValueOnce(pending.promise);
+      const refresh = capturedFetchAll!();
+      await vi.waitFor(() => expect(graphql).toHaveBeenCalledOnce());
+      configStore.updateConfig({ selectedRepos: [REPO_A, REPO_B] });
+      pending.resolve({ r0: { item: { databaseId: pin.id, state: "CLOSED" } } });
+      await refresh;
+      expect(trackedIds()).toEqual([pin.id]);
+    });
+
+    it("checks up to 200 missing pins in four batches and only removes matching closed or merged items", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      const pins = Array.from({ length: 200 }, (_, i) => ({
+        ...pin, id: i + 1, number: i + 1, type: i === 0 ? "pullRequest" as const : "issue" as const,
+      }));
+      viewStore.updateViewState({ trackedItems: pins });
+      const graphql = vi.fn()
+        .mockResolvedValueOnce({
+          r0: { item: { databaseId: 1, state: "MERGED" } },
+          r1: { item: { databaseId: 999, state: "CLOSED" } },
+          r2: null,
+        })
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({ r49: { item: { databaseId: 200, state: "CLOSED" } } });
+      vi.mocked(githubService.getClient).mockReturnValue({ graphql } as unknown as ReturnType<typeof githubService.getClient>);
+      await capturedFetchAll!();
+      expect(graphql).toHaveBeenCalledTimes(4);
+      expect(graphql.mock.calls[0][0]).toContain('repository(owner: "org", name: "repo-a")');
+      expect(graphql.mock.calls[0][0]).toContain("pullRequest(number: 1)");
+      expect(graphql.mock.calls[3][0]).toContain("issue(number: 200)");
+      expect(trackedIds()).toEqual(pins.slice(1, -1).map((p) => p.id));
+    });
+
+    it("prunes a closed pin when a manually selected upstream repo differs in case", async () => {
+      configStore.updateConfig({ enableTracking: true, upstreamRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      viewStore.trackItem({ ...pin, repoFullName: "Org/Repo-A" });
+      mockClosedPin(pin.id);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([]);
+    });
+
     it.each([
       { label: "selects a new repo", imported: { selectedRepos: [REPO_B] }, pinRepo: REPO_B },
       { label: "adds an upstream repo", imported: { upstreamRepos: [REPO_B] }, pinRepo: REPO_B },
@@ -1765,22 +1856,15 @@ describe("DashboardPage — tracked tab", () => {
         pinRepo: REPO_A,
       },
     ])("keeps an imported pin until the new scope is fetched when import $label", async ({ initial, imported, pinRepo }) => {
-      const pin = {
-        id: 555,
-        number: 55,
-        type: "issue" as const,
-        source: "github" as const,
-        repoFullName: pinRepo.fullName,
-        title: "Imported pin",
-        addedAt: Date.now() - 10_000,
-      };
+      mockClosedPin(pin.id);
+      const importedPin = { ...pin, repoFullName: pinRepo.fullName, title: "Imported pin", addedAt: Date.now() - 10_000 };
       configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A], ...initial });
       const { unmount } = render(() => <DashboardPage />);
       await capturedFetchAll?.();
       unmount();
 
       configStore.setConfig({ ...configStore.config, ...imported });
-      viewStore.applyImportedViewState({ trackedItems: [pin] });
+      viewStore.applyImportedViewState({ trackedItems: [importedPin] });
       expect(trackedIds()).toEqual([555]);
 
       let resolveFetch!: (data: DashboardData) => void;
@@ -1796,7 +1880,7 @@ describe("DashboardPage — tracked tab", () => {
       });
       expect(trackedIds()).toEqual([555]);
 
-      // Once the new scope is cleanly fetched without the item, it is pruned.
+      // The next clean refresh can confirm closure in the new scope.
       vi.mocked(pollService.fetchAllData).mockResolvedValue(empty);
       await capturedFetchAll?.();
       expect(trackedIds()).toEqual([]);
@@ -1823,6 +1907,7 @@ describe("DashboardPage — tracked tab", () => {
       render(() => <DashboardPage />);
       await capturedFetchAll!();
 
+      mockClosedPin(556);
       const pending = Promise.withResolvers<DashboardData>();
       vi.mocked(pollService.fetchAllData).mockReturnValueOnce(pending.promise);
       const inFlight = capturedFetchAll!();
@@ -2018,6 +2103,7 @@ describe("DashboardPage — tracked tab", () => {
   });
 
   it("prunes tracked items from upstream repos", async () => {
+    mockClosedPin(666);
     render(() => <DashboardPage />);
     configStore.updateConfig({
       enableTracking: true,

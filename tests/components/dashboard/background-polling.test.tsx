@@ -144,7 +144,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     vi.restoreAllMocks();
   });
 
-  async function createTab(login = "alice"): Promise<SimulatedTab> {
+  async function createTab(login = "alice", closedIssueId?: number): Promise<SimulatedTab> {
     vi.resetModules();
 
     let currentUser: { login: string; avatar_url: string; name: string | null } | null = {
@@ -233,10 +233,13 @@ describe("DashboardPage multi-tab background polling integration", () => {
       updateJiraConfig: vi.fn(),
     }));
 
+    const client = closedIssueId === undefined ? null : {
+      graphql: vi.fn().mockResolvedValue({ r0: { item: { databaseId: closedIssueId, state: "CLOSED" } } }),
+    };
     vi.doMock("../../../src/app/services/github", () => ({
       getCoreRateLimit: () => null,
       getGraphqlRateLimit: () => null,
-      getClient: () => null,
+      getClient: () => client,
       fetchRateLimitDetails: vi.fn().mockResolvedValue(null),
       updateGraphqlRateLimit: vi.fn(),
       onApiRequest: vi.fn(),
@@ -1374,6 +1377,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
   it("applyFollowerSnapshot does not prune tracked items when the leader's results were truncated", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
+    await leader.snapshot.clearSnapshot();
     const follower = await createTab("alice");
     // Module registry still holds the follower's (last created) stores.
     const { viewState, issue } = await seedTrackedIssue(811);
@@ -1408,7 +1412,9 @@ describe("DashboardPage multi-tab background polling integration", () => {
 
   it("applyFollowerSnapshot does not prune tracked items when the leader's refresh was partial, and prunes after a clean one", async () => {
     setDocumentVisibility("hidden");
-    const leader = await createTab("alice");
+    const leader = await createTab("alice", 811);
+    await leader.snapshot.clearSnapshot();
+    await seedTrackedIssue(811);
     const follower = await createTab("alice");
     // Module registry still holds the follower's (last created) stores.
     const { viewState, issue } = await seedTrackedIssue(811);
@@ -1515,6 +1521,82 @@ describe("DashboardPage multi-tab background polling integration", () => {
     }
   });
 
+  it("loads a legacy leader snapshot without a start time for display without removing pins", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    await leader.snapshot.clearSnapshot();
+    const follower = await createTab("alice");
+    const { config, viewState } = await seedTrackedIssue(829);
+    Object.assign(config, { monitoredRepos: config.selectedRepos });
+    leader.mount();
+    follower.mount();
+    await flushAsync();
+    const finished = new Date();
+    await leader.snapshot.writeSnapshot({ ...emptyData, lastRefreshedAt: finished }, "alice", "immediate");
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true));
+    dispatchVisibility("visible");
+    await vi.waitFor(() => expect(follower.markExternalRefreshSpy).toHaveBeenCalledWith(finished));
+    expect(viewState.trackedItems.map((item) => item.id)).toEqual([829]);
+  });
+
+  it("does not sync a local pin removal when the leader loses the snapshot write race", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    await leader.snapshot.clearSnapshot();
+    const { config, viewState, issue } = await seedTrackedIssue(830);
+    Object.assign(config, { monitoredRepos: config.selectedRepos });
+    const follower = await createTab("alice");
+    const pending = Promise.withResolvers<DashboardData>();
+    leader.setFetchImplementation(() => pending.promise);
+    leader.mount();
+    follower.setFetchResult({ ...emptyData, issues: [issue] });
+    follower.mount();
+
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    const slow = leader.triggerPoll();
+    vi.setSystemTime(start + 1000);
+    await follower.triggerPoll();
+    await follower.snapshot.flushSnapshot();
+    vi.setSystemTime(start + 2000);
+    pending.resolve(emptyData);
+    await slow;
+    await leader.snapshot.flushSnapshot();
+    expect((await leader.snapshot.loadSnapshot("alice"))?.issues.map((item) => item.id)).toEqual([830]);
+    expect(viewState.trackedItems.map((item) => item.id)).toEqual([830]);
+  });
+
+  it("rejects an earlier leader refresh that finishes after the follower saw the pin", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice");
+    await leader.snapshot.clearSnapshot();
+    const follower = await createTab("alice");
+    const { config, viewState, issue } = await seedTrackedIssue(831);
+    Object.assign(config, { monitoredRepos: config.selectedRepos });
+    leader.mount();
+    follower.setFetchResult({ ...emptyData, issues: [issue] });
+    follower.mount();
+    await follower.triggerPoll();
+    await follower.snapshot.flushSnapshot();
+
+    const local = (await follower.snapshot.loadSnapshot("alice"))!;
+    const scope = local.cleanRefreshScope!;
+    vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValueOnce({
+      ...local, issues: [],
+      refreshStartedAt: scope.startedAt - 1000,
+      cleanRefreshScope: { ...scope, startedAt: scope.startedAt - 1000 },
+      lastRefreshedAt: new Date(local.lastRefreshedAt!.getTime() + 1000),
+    });
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true));
+    dispatchVisibility("visible");
+    await vi.waitFor(() => expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false));
+    expect(viewState.trackedItems.map((item) => item.id)).toEqual([831]);
+    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+  });
+
   it("applyFollowerSnapshot rejects a snapshot whose lastRefreshedAt is older than local data even when savedAt is newer", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
@@ -1571,9 +1653,12 @@ describe("DashboardPage multi-tab background polling integration", () => {
     try {
       setDocumentVisibility("hidden");
       const leader = await createTab("alice");
+      const { config: leaderConfig } = await import("../../../src/app/stores/config");
+      Object.assign(leaderConfig, { monitoredRepos: leaderConfig.selectedRepos });
       await leader.snapshot.clearSnapshot();
       const follower = await createTab("alice");
       const { config, viewState } = await seedTrackedIssue(841);
+      Object.assign(config, { monitoredRepos: config.selectedRepos });
 
       leader.mount();
       follower.mount();

@@ -765,7 +765,8 @@ describe("RepoSelector — upstream discovery", () => {
     });
   });
 
-  it("manual entry: typing owner/repo and clicking Add calls onUpstreamChange", async () => {
+  it("manual entry: stores GitHub's spelling of the repository", async () => {
+    mockRequest.mockResolvedValueOnce({ data: { owner: { login: "Some-Owner" }, name: "Some-Repo", full_name: "Some-Owner/Some-Repo" } });
     const user = userEvent.setup();
     const onUpstreamChange = vi.fn();
 
@@ -789,7 +790,7 @@ describe("RepoSelector — upstream discovery", () => {
     await user.click(screen.getByRole("button", { name: /^Add$/ }));
 
     expect(onUpstreamChange).toHaveBeenCalledWith([
-      { owner: "some-owner", name: "some-repo", fullName: "some-owner/some-repo" },
+      { owner: "Some-Owner", name: "Some-Repo", fullName: "Some-Owner/Some-Repo" },
     ]);
   });
 

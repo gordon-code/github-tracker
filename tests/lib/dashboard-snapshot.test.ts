@@ -178,6 +178,7 @@ describe("dashboard-snapshot", () => {
 
   it.each([
     { label: "non-string repos", badScope: { repos: [123], searchKey: "bad", startedAt: 10 } },
+    { label: "missing startedAt", badScope: { repos: ["org/repo"], searchKey: "ok" } },
     { label: "negative startedAt", badScope: { repos: ["org/repo"], searchKey: "ok", startedAt: -1 } },
     { label: "non-finite startedAt", badScope: { repos: ["org/repo"], searchKey: "ok", startedAt: Number.POSITIVE_INFINITY } },
   ])("drops corrupt cleanRefreshScope ($label) and non-boolean fetchHadErrors without discarding the snapshot", async ({ badScope }) => {
@@ -223,6 +224,17 @@ describe("dashboard-snapshot", () => {
     expect(loaded?.pullRequests.map((p) => p.id)).toEqual([10]);
     expect(loaded?.workflowRuns.map((r) => r.id)).toEqual([100]);
     expect(loaded?.cleanRefreshScope?.repos).toEqual(["org/repo"]);
+  });
+
+  it("rejects a refresh that starts earlier but finishes later", async () => {
+    const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
+    const snapshot = (startedAt: number, finishedAt: number) => makeSampleState({
+      lastRefreshedAt: new Date(finishedAt),
+      cleanRefreshScope: { repos: ["org/repo"], searchKey: '["alice",[],[]]', startedAt },
+    });
+    expect(await writeSnapshot(snapshot(20, 30), "alice", "immediate")).toBe(true);
+    expect(await writeSnapshot(snapshot(10, 40), "alice", "immediate")).toBe(false);
+    expect((await loadSnapshot("alice"))?.cleanRefreshScope?.startedAt).toBe(20);
   });
 
   it("rejects stale writes with older or null lastRefreshedAt for the same user, while allowing equal/newer or other-user writes", async () => {
