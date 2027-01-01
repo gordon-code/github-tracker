@@ -778,9 +778,9 @@ describe("OctokitDataSource", () => {
       expect(new Set(request.mock.calls.map(([route]) => route))).toEqual(new Set(["GET /user"]));
     });
 
-    it("getDashboardSummary rejects when only the workflow-run response is broken", async () => {
+    it.each(["GET /search/issues", RUNS_ROUTE])("getDashboardSummary rejects when only the response of %s is broken", async (broken) => {
       const request = vi.fn(async (route: string) => ({
-        data: route === "GET /user" ? makeUserResponse() : route === RUNS_ROUTE ? "" : makeSearchResponse([], 1), headers: {},
+        data: route === "GET /user" ? makeUserResponse() : route === broken ? "" : makeSearchResponse([], 1), headers: {},
       }));
       await expect(new OctokitDataSource({ request }).getDashboardSummary("involves_me", vi.fn()))
         .rejects.toThrow("Unexpected response from GitHub");
@@ -907,6 +907,8 @@ describe("OctokitDataSource", () => {
         expect(onUnreadable).toHaveBeenCalledOnce();
         const names = onUnreadable.mock.calls[0][0] as string[];
         expect(names.filter((name) => name === `owner/${last}`)).toHaveLength(1);
+        // Shares the refused search with the last repo, and its runs are readable.
+        expect(names).toContain("owner/a-rather-long-repository-name-198");
         expect(new Set(names).size).toBe(names.length);
       });
 
