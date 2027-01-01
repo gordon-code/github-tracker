@@ -58,7 +58,7 @@
     "fake-indexeddb": "6.2.9",
     "happy-dom": "21.0.4",
     "oxlint": "1.98.0",
-    "oxlint-tsgolint": "7.0.2009",
+    "oxlint-tsgolint": "7.1.2000",
     "rollup-plugin-visualizer": "7.3.0",
     "tailwindcss": "4.3.5",
     "typescript": "7.1.2",
