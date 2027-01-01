@@ -570,7 +570,7 @@ describe("partial answers", () => {
     return server;
   }
 
-  it("says only workflow runs were unreadable in the summary", async () => {
+  it("warns that any summary count may leave out unreadable repos", async () => {
     const text = (await callTool(serverWithUnreadable(["owner/gone"]), "get_dashboard_summary")).content[0].text;
     expect(text.startsWith(`${NOTE}\nAny of the counts below may leave them out.\n\n`)).toBe(true);
   });

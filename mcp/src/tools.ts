@@ -243,7 +243,7 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
       try {
         const pr = await dataSource.getPRDetails(repo, number);
         if (!pr) {
-          const text = `Pull request #${number} not found in ${repo}. It may not exist, or the repository may not be accessible.`;
+          const text = `Pull request #${number} not found in ${repo}. It may not exist, the repository may not be accessible, or the connected dashboard may not have it loaded.`;
           return { content: [{ type: "text" as const, text }] };
         }
         const header = `PR #${pr.number}: ${pr.title}`;
