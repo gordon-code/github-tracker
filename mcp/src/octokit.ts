@@ -82,14 +82,6 @@ export function createOctokitClient(rawToken: string): GitHubOctokitInstance {
     );
   });
 
-  // Octokit returns the raw text when a successful response is cut off or isn't JSON,
-  // which would otherwise read as an answer without results.
-  client.hook.after("request", ({ data }) => {
-    if (typeof data !== "object" || data === null) {
-      throw new Error("GitHub's response was incomplete or not JSON");
-    }
-  });
-
   // Registered last, so it runs after the throttling and retry plugins have read the original error.
   client.hook.error("request", (error) => {
     error.message = sanitizeErrorMessage(error.message, token);

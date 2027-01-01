@@ -1,8 +1,9 @@
 // ── Data source abstractions ──────────────────────────────────────────────────
-// Defines the DataSource interface plus two concrete implementations:
+// Defines the DataSource interface plus its implementations:
 //   OctokitDataSource — fetches directly from GitHub REST API
 //   WebSocketDataSource — forwards requests to the SPA via WebSocket relay
 //   CompositeDataSource — tries WebSocket first, falls back to Octokit
+//   createUnavailableDataSource — stands in for Octokit when GITHUB_TOKEN is not set
 
 import { z } from "zod";
 import { VALID_REPO_NAME } from "../../src/shared/validation.js";
@@ -96,6 +97,28 @@ function resolveRepos(repo?: string): RepoRef[] {
     );
   }
   return _cachedConfig.selectedRepos;
+}
+
+const SearchResponseSchema = z.object({ items: z.array(z.custom<SearchItem>()) });
+const WorkflowRunsResponseSchema = z.object({ workflow_runs: z.array(z.custom<WorkflowRunRaw>()) });
+const TotalCountSchema = z.object({ total_count: z.number() });
+const PullRequestResponseSchema = z.object({ number: z.number() });
+const RateLimitResponseSchema = z.object({
+  rate: z.object({ limit: z.number(), remaining: z.number(), reset: z.number() }),
+});
+
+/**
+ * Checks the fields a tool relies on. Octokit also hands through successful responses that
+ * were cut off or didn't come from GitHub, which would otherwise read as "no results".
+ */
+function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
+  const result = schema.safeParse(data);
+  if (!result.success) throw new Error("Unexpected response from GitHub: incomplete, or not from its API");
+  return result.data;
+}
+
+function sum(numbers: number[]): number {
+  return numbers.reduce((total, n) => total + n, 0);
 }
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
@@ -199,7 +222,7 @@ function unwrapPerRepo<T>(
   return values;
 }
 
-function batchRequest(batch: RepoRef[]): { label: string; repos: RepoRef[] } {
+function describeBatch(batch: RepoRef[]): { label: string; repos: RepoRef[] } {
   const listed = batch.slice(0, MAX_LISTED_REPOS_IN_BATCH).map((r) => r.fullName).join(", ");
   const more = batch.length > MAX_LISTED_REPOS_IN_BATCH
     ? ` (+${batch.length - MAX_LISTED_REPOS_IN_BATCH} more)`
@@ -374,7 +397,7 @@ export class OctokitDataSource implements DataSource {
       batches.map((batch) => {
         const q = `is:pr+is:open+archived:false+${userQualifier}+${repoFilter(batch)}`;
         return this.octokit.request("GET /search/issues", { q, per_page: 100 }).then(({ data }) => {
-          const items = (data as { items: SearchItem[] }).items ?? [];
+          const { items } = parseResponse(SearchResponseSchema, data);
           const prs: PullRequest[] = [];
           for (const item of items) {
             if (item.pull_request !== undefined) {
@@ -387,7 +410,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    const results = unwrapPerRepo("getOpenPRs", batchResults, batches.map(batchRequest), onUnreadable).flat();
+    const results = unwrapPerRepo("getOpenPRs", batchResults, batches.map(describeBatch), onUnreadable).flat();
 
     if (status && status !== "all") {
       // needs_review is handled by the search qualifier above — no post-filter needed.
@@ -418,7 +441,7 @@ export class OctokitDataSource implements DataSource {
       batches.map((batch) => {
         const q = `is:issue+is:open+archived:false+involves:${login}+${repoFilter(batch)}`;
         return this.octokit.request("GET /search/issues", { q, per_page: 100 }).then(({ data }) => {
-          const items = (data as { items: SearchItem[] }).items ?? [];
+          const { items } = parseResponse(SearchResponseSchema, data);
           const issues: Issue[] = [];
           for (const item of items) {
             // Filter out PRs from issue search
@@ -432,7 +455,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    return unwrapPerRepo("getOpenIssues", batchResults, batches.map(batchRequest), onUnreadable).flat();
+    return unwrapPerRepo("getOpenIssues", batchResults, batches.map(describeBatch), onUnreadable).flat();
   }
 
   async getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]> {
@@ -449,7 +472,7 @@ export class OctokitDataSource implements DataSource {
           "GET /repos/{owner}/{repo}/actions/runs",
           { owner: r.owner, repo: r.name, status, per_page: 20 }
         ).then(({ data }) => {
-          const runs = (data as { workflow_runs: WorkflowRunRaw[] }).workflow_runs ?? [];
+          const { workflow_runs: runs } = parseResponse(WorkflowRunsResponseSchema, data);
           return runs.map((run) => mapWorkflowRun(run, r.fullName));
         })
       )
@@ -471,6 +494,7 @@ export class OctokitDataSource implements DataSource {
         "GET /repos/{owner}/{repo}/pulls/{pull_number}",
         { owner, repo: name, pull_number: number }
       );
+      parseResponse(PullRequestResponseSchema, data);
       const raw = data as {
         id: number;
         number: number;
@@ -529,7 +553,7 @@ export class OctokitDataSource implements DataSource {
 
   async getRateLimit(): Promise<RateLimitInfo> {
     const { data } = await this.octokit.request("GET /rate_limit");
-    const core = (data as { rate: { limit: number; remaining: number; reset: number } }).rate;
+    const { rate: core } = parseResponse(RateLimitResponseSchema, data);
     return {
       limit: core.limit,
       remaining: core.remaining,
@@ -558,26 +582,27 @@ export class OctokitDataSource implements DataSource {
     const unreadable = new Set<string>();
     const collectUnreadable = onUnreadable && ((names: string[]) => names.forEach((name) => unreadable.add(name)));
 
-    const sumTotals = (responses: { data: unknown }[]) =>
-      responses.reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
-
     const chunks = chunkBySearchLength(repos);
-    const countMatches = async (label: string, qualifiers: string) => {
-      const settled = await Promise.allSettled(
-        chunks.map((chunk) => this.octokit.request("GET /search/issues", {
-          q: `${qualifiers}+${repoFilter(chunk)}`,
-          per_page: 1,
-        }))
-      );
-      return sumTotals(unwrapPerRepo(
-        "getDashboardSummary", settled, chunks.map((chunk) => ({ label, repos: chunk })), collectUnreadable
-      ));
+    const searches = [
+      { label: "open PRs", qualifiers: `is:pr+is:open+archived:false${involvesPart}` },
+      { label: "open issues", qualifiers: `is:issue+is:open+archived:false${involvesPart}` },
+      { label: "needs review", qualifiers: `is:pr+is:open+archived:false+review-requested:${login}` },
+    ].flatMap(({ label, qualifiers }) => chunks.map((chunk) => ({ label, qualifiers, repos: chunk })));
+    const searchResults = await Promise.allSettled(
+      searches.map(async ({ label, qualifiers, repos: chunk }) => {
+        const { data } = await this.octokit.request("GET /search/issues", { q: `${qualifiers}+${repoFilter(chunk)}`, per_page: 1 });
+        return { label, total: parseResponse(TotalCountSchema, data).total_count };
+      })
+    );
+    const readableSearches = unwrapPerRepo("getDashboardSummary", searchResults, searches, collectUnreadable);
+    const sumSearches = (label: string): number => {
+      const totals = readableSearches.filter((search) => search.label === label).map(({ total }) => total);
+      if (totals.length === 0) throw new Error(`GitHub could not search any tracked repository for ${label}`);
+      return sum(totals);
     };
-    const [openPRCount, openIssueCount, needsReviewCount] = await Promise.all([
-      countMatches("open PRs", `is:pr+is:open+archived:false${involvesPart}`),
-      countMatches("open issues", `is:issue+is:open+archived:false${involvesPart}`),
-      countMatches("needs review", `is:pr+is:open+archived:false+review-requested:${login}`),
-    ]);
+    const openPRCount = sumSearches("open PRs");
+    const openIssueCount = sumSearches("open issues");
+    const needsReviewCount = sumSearches("needs review");
 
     let finalFailingRunCount: number | null = null;
     if (actionsEnabled) {
@@ -586,7 +611,7 @@ export class OctokitDataSource implements DataSource {
           this.octokit.request(
             "GET /repos/{owner}/{repo}/actions/runs",
             { owner: r.owner, repo: r.name, status: "failure", per_page: 1 }
-          )
+          ).then(({ data }) => parseResponse(TotalCountSchema, data).total_count)
         )
       );
       // If no runs are readable, e.g. because the token lacks only the Actions permission,
@@ -599,7 +624,7 @@ export class OctokitDataSource implements DataSource {
         { allowNone: true }
       );
       if (readable.length > 0) {
-        finalFailingRunCount = sumTotals(readable);
+        finalFailingRunCount = sum(readable);
       }
     }
 

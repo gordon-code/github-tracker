@@ -192,16 +192,6 @@ describe("createOctokitClient — errors", () => {
     expect(error.message).toMatch(/^<html>x+…$/);
   });
 
-  it.each([
-    ["cut-off JSON", '{"total_count": 3, "items": [', {}],
-    ["an empty body", "", {}],
-    ["an HTML page", "<html>Sign in to the network</html>", { "content-type": "text/html" }],
-  ])("rejects a successful response with %s", async (_name, body, headers) => {
-    stubFetch(200, body, headers);
-    const error = await requestError("fake-token");
-    expect(error.message).toBe("GitHub's response was incomplete or not JSON");
-  });
-
   it("retries once when the rate limit has already reset", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchMock = stubFetch(403, JSON.stringify({ message: "API rate limit exceeded" }), {
