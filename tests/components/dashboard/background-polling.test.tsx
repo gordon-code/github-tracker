@@ -1553,7 +1553,18 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
   });
 
-  it("cold follower adopting a clean leader snapshot prunes closed items when scope matches, and keeps them when scope differs", async () => {
+  it.each([
+    {
+      scope: "tracked users",
+      extra: { trackedUsers: [
+        { login: "renovate", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "bot" },
+      ] },
+    },
+    {
+      scope: "upstream repos",
+      extra: { upstreamRepos: [{ owner: "org", name: "other", fullName: "org/other" }] },
+    },
+  ])("cold follower keeps pins until a clean leader snapshot matches its $scope", async ({ extra }) => {
     const baseNow = Date.now();
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(baseNow - 60_000);
@@ -1568,10 +1579,8 @@ describe("DashboardPage multi-tab background polling integration", () => {
       follower.mount();
       // Cold follower: never ran its own pollFetch.
 
-      // 1. Leader writes a clean snapshot with a DIFFERENT search scope (follower tracks a bot user leader didn't).
-      (config as { trackedUsers: Array<{ login: string; avatarUrl: string; name: null; type: "bot" }> }).trackedUsers = [
-        { login: "renovate", avatarUrl: "https://avatars.githubusercontent.com/u/1", name: null, type: "bot" },
-      ];
+      // Both tabs include the pinned repo, but the follower has a wider scope.
+      Object.assign(config, extra);
       leader.setFetchResult({
         issues: [makeIssue({ id: 842, title: "Other", repoFullName: "org/repo" })],
         pullRequests: [],
@@ -1592,7 +1601,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
       // 2. Now follower's config matches leader's scope -> adopting a clean leader snapshot prunes closed item 841.
       dispatchVisibility("hidden");
       follower.markExternalRefreshSpy.mockClear();
-      (config as { trackedUsers: unknown[] }).trackedUsers = [];
+      Object.assign(config, { trackedUsers: [], upstreamRepos: [] });
       vi.setSystemTime(baseNow);
       await leader.triggerPoll();
       await vi.waitFor(() => {
