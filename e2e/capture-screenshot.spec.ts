@@ -1,6 +1,52 @@
-import { test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const RESET_AT = new Date(Date.now() + 3600_000).toISOString();
+
+/** The moment the fixture timestamps are written against. */
+const FIXTURE_NOW = Date.parse("2026-04-03T12:05:00Z");
+
+/** Moves a fixture timestamp so its age at capture time matches its age at FIXTURE_NOW. */
+function fromCapture(iso: string): string {
+  return new Date(Date.now() - (FIXTURE_NOW - Date.parse(iso))).toISOString();
+}
+
+const AVATAR_COLORS = ["#7c3aed", "#0891b2", "#db2777", "#ca8a04", "#059669"];
+
+const STATUS_COMPONENTS = ["Actions", "API Requests", "Git Operations", "Issues", "Pull Requests"];
+
+/** Mocks shared by every capture: an all-clear GitHub status and placeholder avatars instead of real people's photos. */
+async function mockPageChrome(page: Page): Promise<void> {
+  await page.route("https://www.githubstatus.com/**", (route) =>
+    route.fulfill({
+      status: 200,
+      json: {
+        components: STATUS_COMPONENTS.map((name) => ({ id: name, name, status: "operational" })),
+        incidents: [],
+      },
+    })
+  );
+  await page.route("https://avatars.githubusercontent.com/**", (route) => {
+    const id = Number(/\/(\d+)/.exec(new URL(route.request().url()).pathname)?.[1] ?? 0);
+    const color = AVATAR_COLORS[id % AVATAR_COLORS.length];
+    return route.fulfill({
+      status: 200,
+      contentType: "image/svg+xml",
+      body: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="${color}"/><circle cx="20" cy="15" r="7" fill="#fff"/><path d="M6 40a14 14 0 0 1 28 0z" fill="#fff"/></svg>`,
+    });
+  });
+}
+
+/** Resolves once the full refresh (including CI status and size enrichment) has landed. */
+async function waitForRefresh(page: Page): Promise<void> {
+  await expect(page.getByText(/^Updated \d+s ago$/)).toBeVisible({ timeout: 20_000 });
+}
+
+async function capture(page: Page, path: string): Promise<void> {
+  await waitForRefresh(page);
+  // Park the pointer where nothing reacts to hover, and finish CSS transitions.
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path, animations: "disabled" });
+}
 
 // ── Synthetic data ────────────────────────────────────────────────────────────
 
@@ -14,8 +60,8 @@ const lightPRNodes = [
     state: "OPEN",
     isDraft: false,
     url: "https://github.com/acme-corp/web-platform/pull/247",
-    createdAt: "2026-03-28T09:15:00Z",
-    updatedAt: "2026-04-03T10:30:00Z",
+    createdAt: fromCapture("2026-03-28T09:15:00Z"),
+    updatedAt: fromCapture("2026-04-03T10:30:00Z"),
     author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
     repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
     headRefName: "feat/passkey-auth",
@@ -31,8 +77,8 @@ const lightPRNodes = [
     state: "OPEN",
     isDraft: false,
     url: "https://github.com/acme-corp/api-gateway/pull/312",
-    createdAt: "2026-04-01T14:20:00Z",
-    updatedAt: "2026-04-03T08:45:00Z",
+    createdAt: fromCapture("2026-04-01T08:20:00Z"),
+    updatedAt: fromCapture("2026-04-03T08:45:00Z"),
     author: { login: "msmith", avatarUrl: "https://avatars.githubusercontent.com/u/67890?v=4" },
     repository: { nameWithOwner: "acme-corp/api-gateway", stargazerCount: 573 },
     headRefName: "fix/n-plus-one-profile",
@@ -48,8 +94,8 @@ const lightPRNodes = [
     state: "OPEN",
     isDraft: true,
     url: "https://github.com/acme-corp/design-system/pull/89",
-    createdAt: "2026-04-02T11:00:00Z",
-    updatedAt: "2026-04-03T09:00:00Z",
+    createdAt: fromCapture("2026-04-02T11:00:00Z"),
+    updatedAt: fromCapture("2026-04-03T09:00:00Z"),
     author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
     repository: { nameWithOwner: "acme-corp/design-system", stargazerCount: 228 },
     headRefName: "chore/design-token-rename",
@@ -65,8 +111,8 @@ const lightPRNodes = [
     state: "OPEN",
     isDraft: false,
     url: "https://github.com/jdoe/dotfiles/pull/15",
-    createdAt: "2026-03-30T16:45:00Z",
-    updatedAt: "2026-04-02T20:10:00Z",
+    createdAt: fromCapture("2026-03-30T16:45:00Z"),
+    updatedAt: fromCapture("2026-04-02T20:10:00Z"),
     author: { login: "rlee", avatarUrl: "https://avatars.githubusercontent.com/u/99001?v=4" },
     repository: { nameWithOwner: "jdoe/dotfiles", stargazerCount: 47 },
     headRefName: "docs/fish-shell-guide",
@@ -82,8 +128,8 @@ const lightPRNodes = [
     state: "OPEN",
     isDraft: false,
     url: "https://github.com/openstack/nova/pull/4821",
-    createdAt: "2026-03-25T07:30:00Z",
-    updatedAt: "2026-04-03T11:15:00Z",
+    createdAt: fromCapture("2026-03-25T07:30:00Z"),
+    updatedAt: fromCapture("2026-04-03T11:15:00Z"),
     author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
     repository: { nameWithOwner: "openstack/nova", stargazerCount: 5102 },
     headRefName: "perf/parallel-volume-attach",
@@ -99,8 +145,8 @@ const lightPRNodes = [
     state: "OPEN",
     isDraft: false,
     url: "https://github.com/acme-corp/web-platform/pull/248",
-    createdAt: "2026-04-03T08:00:00Z",
-    updatedAt: "2026-04-03T12:00:00Z",
+    createdAt: fromCapture("2026-04-03T08:00:00Z"),
+    updatedAt: fromCapture("2026-04-03T12:00:00Z"),
     author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
     repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
     headRefName: "refactor/rate-limit-middleware",
@@ -219,8 +265,8 @@ const lightIssueNodes = [
     title: "OAuth login fails on Safari when third-party cookies are blocked",
     state: "OPEN",
     url: "https://github.com/acme-corp/web-platform/issues/1023",
-    createdAt: "2026-03-29T10:00:00Z",
-    updatedAt: "2026-04-02T15:30:00Z",
+    createdAt: fromCapture("2026-03-29T10:00:00Z"),
+    updatedAt: fromCapture("2026-04-02T15:30:00Z"),
     author: { login: "bwilson", avatarUrl: "https://avatars.githubusercontent.com/u/44444?v=4" },
     assignees: { nodes: [{ login: "jdoe" }] },
     labels: { nodes: [{ name: "bug", color: "d73a4a" }, { name: "auth", color: "e4e669" }] },
@@ -233,8 +279,8 @@ const lightIssueNodes = [
     title: "Add request tracing headers for distributed debugging",
     state: "OPEN",
     url: "https://github.com/acme-corp/api-gateway/issues/445",
-    createdAt: "2026-04-01T09:20:00Z",
-    updatedAt: "2026-04-03T11:00:00Z",
+    createdAt: fromCapture("2026-04-01T09:20:00Z"),
+    updatedAt: fromCapture("2026-04-03T11:00:00Z"),
     author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
     assignees: { nodes: [] },
     labels: { nodes: [{ name: "enhancement", color: "a2eeef" }, { name: "observability", color: "c5def5" }] },
@@ -247,8 +293,8 @@ const lightIssueNodes = [
     title: "Button component missing aria-disabled when loading state active",
     state: "OPEN",
     url: "https://github.com/acme-corp/design-system/issues/62",
-    createdAt: "2026-03-31T13:45:00Z",
-    updatedAt: "2026-04-01T09:00:00Z",
+    createdAt: fromCapture("2026-03-31T13:45:00Z"),
+    updatedAt: fromCapture("2026-04-01T09:00:00Z"),
     author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
     assignees: { nodes: [{ login: "jdoe" }] },
     labels: { nodes: [{ name: "accessibility", color: "7057ff" }, { name: "bug", color: "d73a4a" }] },
@@ -261,8 +307,8 @@ const lightIssueNodes = [
     title: "Live migration fails when instance has SR-IOV NIC attached",
     state: "OPEN",
     url: "https://github.com/openstack/nova/issues/7834",
-    createdAt: "2026-03-20T08:00:00Z",
-    updatedAt: "2026-04-03T10:00:00Z",
+    createdAt: fromCapture("2026-03-20T08:00:00Z"),
+    updatedAt: fromCapture("2026-04-03T10:00:00Z"),
     author: { login: "kpatel", avatarUrl: "https://avatars.githubusercontent.com/u/55555?v=4" },
     assignees: { nodes: [{ login: "jdoe" }, { login: "msmith" }] },
     labels: { nodes: [{ name: "bug", color: "d73a4a" }, { name: "compute", color: "c5def5" }, { name: "high-priority", color: "e11d48" }] },
@@ -285,10 +331,10 @@ const workflowRunsResponse = {
       head_branch: "main",
       run_number: 412,
       html_url: "https://github.com/acme-corp/web-platform/actions/runs/9001",
-      created_at: "2026-04-03T09:00:00Z",
-      updated_at: "2026-04-03T09:12:00Z",
-      run_started_at: "2026-04-03T09:00:30Z",
-      completed_at: "2026-04-03T09:12:00Z",
+      created_at: fromCapture("2026-04-03T09:00:00Z"),
+      updated_at: fromCapture("2026-04-03T09:12:00Z"),
+      run_started_at: fromCapture("2026-04-03T09:00:30Z"),
+      completed_at: fromCapture("2026-04-03T09:12:00Z"),
       run_attempt: 1,
       display_title: "feat: passkey auth",
       actor: { login: "jdoe" },
@@ -304,10 +350,10 @@ const workflowRunsResponse = {
       head_branch: "fix/n-plus-one-profile",
       run_number: 87,
       html_url: "https://github.com/acme-corp/api-gateway/actions/runs/9002",
-      created_at: "2026-04-03T08:30:00Z",
-      updated_at: "2026-04-03T08:41:00Z",
-      run_started_at: "2026-04-03T08:30:15Z",
-      completed_at: "2026-04-03T08:41:00Z",
+      created_at: fromCapture("2026-04-03T08:30:00Z"),
+      updated_at: fromCapture("2026-04-03T08:41:00Z"),
+      run_started_at: fromCapture("2026-04-03T08:30:15Z"),
+      completed_at: fromCapture("2026-04-03T08:41:00Z"),
       run_attempt: 1,
       display_title: "fix: resolve N+1 query",
       actor: { login: "msmith" },
@@ -323,9 +369,9 @@ const workflowRunsResponse = {
       head_branch: "chore/design-token-rename",
       run_number: 34,
       html_url: "https://github.com/acme-corp/design-system/actions/runs/9003",
-      created_at: "2026-04-03T11:55:00Z",
-      updated_at: "2026-04-03T12:01:00Z",
-      run_started_at: "2026-04-03T11:55:30Z",
+      created_at: fromCapture("2026-04-03T11:55:00Z"),
+      updated_at: fromCapture("2026-04-03T12:01:00Z"),
+      run_started_at: fromCapture("2026-04-03T11:55:30Z"),
       completed_at: null,
       run_attempt: 1,
       display_title: "chore: design token rename",
@@ -333,6 +379,13 @@ const workflowRunsResponse = {
     },
   ],
 };
+
+/** The runs endpoint is per repo, so only return the requested repo's runs. */
+function workflowRunsFor(url: string): typeof workflowRunsResponse {
+  const repo = /\/repos\/([^/]+\/[^/]+)\//.exec(url)?.[1];
+  const runs = workflowRunsResponse.workflow_runs.filter((run) => run.html_url.includes(`/${repo}/`));
+  return { total_count: runs.length, workflow_runs: runs };
+}
 
 // ── Synthetic Jira data ──────────────────────────────────────────────────────
 
@@ -534,6 +587,7 @@ test("capture dashboard screenshot", async ({ page }) => {
   // Register the catch-all FIRST so specific routes registered after it take priority.
   // The catch-all aborts unmocked requests so they fail loudly instead of silently succeeding.
   await page.route("https://api.github.com/**", (route) => route.abort());
+  await mockPageChrome(page);
 
   await page.route("https://api.github.com/notifications*", (route) =>
     route.fulfill({ status: 200, json: [] })
@@ -542,7 +596,7 @@ test("capture dashboard screenshot", async ({ page }) => {
   await page.route("https://api.github.com/repos/*/*/actions/runs*", (route) =>
     route.fulfill({
       status: 200,
-      json: workflowRunsResponse,
+      json: workflowRunsFor(route.request().url()),
     })
   );
 
@@ -629,7 +683,7 @@ test("capture dashboard screenshot", async ({ page }) => {
     }
   }
 
-  await page.screenshot({ path: "docs/dashboard-screenshot.png" });
+  await capture(page, "docs/dashboard-screenshot.png");
 
   // Switch to compact density via settings UI (client-side nav to preserve store state)
   await page.getByRole("link", { name: "Settings" }).click();
@@ -651,7 +705,7 @@ test("capture dashboard screenshot", async ({ page }) => {
     }
   }
 
-  await page.screenshot({ path: "docs/dashboard-screenshot-compact.png" });
+  await capture(page, "docs/dashboard-screenshot-compact.png");
 });
 
 test("capture dependencies screenshot", async ({ page }) => {
@@ -671,7 +725,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/web-platform/pull/501",
-      createdAt: "2026-04-01T10:00:00Z",
+      createdAt: fromCapture("2026-04-01T10:00:00Z"),
       updatedAt: recentDate,
       author: { login: "dependabot[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/29110?v=4" },
       repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
@@ -688,7 +742,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/web-platform/pull/502",
-      createdAt: "2026-04-02T09:00:00Z",
+      createdAt: fromCapture("2026-03-31T09:00:00Z"),
       updatedAt: recentDate,
       author: { login: "dependabot[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/29110?v=4" },
       repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
@@ -705,7 +759,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/api-gateway/pull/127",
-      createdAt: "2026-04-01T14:00:00Z",
+      createdAt: fromCapture("2026-03-27T14:00:00Z"),
       updatedAt: olderDate,
       author: { login: "renovate[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/2740?v=4" },
       repository: { nameWithOwner: "acme-corp/api-gateway", stargazerCount: 573 },
@@ -722,7 +776,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/api-gateway/pull/128",
-      createdAt: "2026-03-28T11:00:00Z",
+      createdAt: fromCapture("2026-03-28T11:00:00Z"),
       updatedAt: olderDate,
       author: { login: "renovate[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/2740?v=4" },
       repository: { nameWithOwner: "acme-corp/api-gateway", stargazerCount: 573 },
@@ -739,7 +793,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/web-platform/pull/503",
-      createdAt: "2026-03-25T08:00:00Z",
+      createdAt: fromCapture("2026-03-25T08:00:00Z"),
       updatedAt: olderDate,
       author: { login: "dependabot[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/29110?v=4" },
       repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
@@ -756,7 +810,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/design-system/pull/45",
-      createdAt: "2026-03-10T10:00:00Z",
+      createdAt: fromCapture("2026-03-10T10:00:00Z"),
       updatedAt: staleDate,
       author: { login: "renovate[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/2740?v=4" },
       repository: { nameWithOwner: "acme-corp/design-system", stargazerCount: 228 },
@@ -773,7 +827,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/web-platform/pull/504",
-      createdAt: "2026-02-20T09:00:00Z",
+      createdAt: fromCapture("2026-02-20T09:00:00Z"),
       updatedAt: veryStaleDate,
       author: { login: "dependabot[bot]", avatarUrl: "https://avatars.githubusercontent.com/in/29110?v=4" },
       repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
@@ -889,7 +943,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/web-platform/pull/247",
-      createdAt: "2026-03-28T09:15:00Z",
+      createdAt: fromCapture("2026-03-28T09:15:00Z"),
       updatedAt: recentDate,
       author: { login: "jdoe", avatarUrl: "https://avatars.githubusercontent.com/u/12345?v=4" },
       repository: { nameWithOwner: "acme-corp/web-platform", stargazerCount: 1842 },
@@ -906,7 +960,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       state: "OPEN",
       isDraft: false,
       url: "https://github.com/acme-corp/api-gateway/pull/312",
-      createdAt: "2026-04-01T14:20:00Z",
+      createdAt: fromCapture("2026-04-01T08:20:00Z"),
       updatedAt: recentDate,
       author: { login: "msmith", avatarUrl: "https://avatars.githubusercontent.com/u/67890?v=4" },
       repository: { nameWithOwner: "acme-corp/api-gateway", stargazerCount: 573 },
@@ -949,7 +1003,7 @@ test("capture dependencies screenshot", async ({ page }) => {
       title: "OAuth login fails on Safari when third-party cookies are blocked",
       state: "OPEN",
       url: "https://github.com/acme-corp/web-platform/issues/1023",
-      createdAt: "2026-03-29T10:00:00Z",
+      createdAt: fromCapture("2026-03-29T10:00:00Z"),
       updatedAt: recentDate,
       author: { login: "bwilson", avatarUrl: "https://avatars.githubusercontent.com/u/44444?v=4" },
       assignees: { nodes: [{ login: "jdoe" }] },
@@ -998,6 +1052,7 @@ test("capture dependencies screenshot", async ({ page }) => {
 
   // API mocks — catch-all first, specific routes override
   await page.route("https://api.github.com/**", (route) => route.abort());
+  await mockPageChrome(page);
 
   await page.route("https://api.github.com/notifications*", (route) =>
     route.fulfill({ status: 200, json: [] })
@@ -1084,7 +1139,7 @@ test("capture dependencies screenshot", async ({ page }) => {
   await page.getByRole("button", { name: /expand all/i }).click();
   await page.getByText("express").first().waitFor();
 
-  await page.screenshot({ path: "docs/dependencies-screenshot.png" });
+  await capture(page, "docs/dependencies-screenshot.png");
 });
 
 test("capture jira screenshot", async ({ page }) => {
@@ -1146,6 +1201,7 @@ test("capture jira screenshot", async ({ page }) => {
 
   // GitHub API mocks (catch-all first, specific routes override via reverse registration priority)
   await page.route("https://api.github.com/**", (route) => route.abort());
+  await mockPageChrome(page);
 
   await page.route("https://api.github.com/notifications*", (route) =>
     route.fulfill({ status: 200, json: [] })
@@ -1223,5 +1279,5 @@ test("capture jira screenshot", async ({ page }) => {
   await page.locator(".filter-popover-content").waitFor({ state: "detached" });
   await page.getByText("PLATFORM-1234").waitFor();
 
-  await page.screenshot({ path: "docs/jira-screenshot.png" });
+  await capture(page, "docs/jira-screenshot.png");
 });
