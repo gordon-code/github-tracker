@@ -184,6 +184,66 @@ describe("createOctokitClient — errors", () => {
     }
   });
 
+  it("names the code when a network error has no message", async () => {
+    const cause = Object.assign(new AggregateError([], ""), { code: "ECONNREFUSED" });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed", { cause })));
+    expect((await requestError("fake-token")).message).toBe("Network error (ECONNREFUSED)");
+  });
+
+  describe("read by the data source", () => {
+    // Answers with an error where `fail` returns one, and with one result elsewhere.
+    async function makeDs(repoCount: number, fail: (url: string) => { status: number; message: string; headers?: Record<string, string> } | false) {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+        const error = fail(decodeURIComponent(url));
+        const body = error ? { message: error.message } : { login: "me", total_count: 0, items: [], workflow_runs: [] };
+        return new Response(JSON.stringify(body), {
+          status: error ? error.status : 200,
+          headers: { "content-type": "application/json", ...(error ? error.headers : {}) },
+        });
+      }));
+      const { createOctokitClient } = await import("../src/octokit.js");
+      const { OctokitDataSource, setCachedConfig } = await import("../src/data-source.js");
+      setCachedConfig({
+        selectedRepos: Array.from({ length: repoCount }, (_, i) => ({ owner: "owner", name: `repo${i}`, fullName: `owner/repo${i}` })),
+        trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true,
+      });
+      return new OctokitDataSource(createOctokitClient("fake-token"));
+    }
+
+    it("treats a 404 as an unreadable repository", async () => {
+      const ds = await makeDs(2, (url) => url.includes("/repo1/") && { status: 404, message: "Not Found" });
+      const onUnreadable = vi.fn();
+      await expect(ds.getFailingActions(undefined, onUnreadable)).resolves.toEqual([]);
+      expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo1"]);
+    });
+
+    it("treats a 403 with retry-after as fatal", async () => {
+      const ds = await makeDs(2, (url) => url.includes("/repo1/") &&
+        { status: 403, message: "Forbidden", headers: { "retry-after": "60" } });
+      await expect(ds.getFailingActions(undefined, vi.fn())).rejects.toThrow("Forbidden");
+    });
+
+    it("treats a search GitHub refuses as unreadable repositories", async () => {
+      // The throttling plugin spaces searches with timers. The fake clock is in the past, so that
+      // the limiter shared between tests doesn't delay the next one.
+      const ds = await makeDs(21, (url) => url.includes("repo:owner/repo20") && {
+        status: 422,
+        message: "The listed users and repositories cannot be searched either because the resources do not exist or you do not have permission to view them.",
+      });
+      vi.useFakeTimers({ now: 1_000_000_000_000 });
+      try {
+        const onUnreadable = vi.fn();
+        const pending = ds.getOpenIssues(undefined, onUnreadable);
+        await vi.advanceTimersByTimeAsync(30_000);
+        await expect(pending).resolves.toEqual([]);
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo20"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("shortens an HTML error page and keeps the status", async () => {
     stubFetch(502, `<html>${"x".repeat(50_000)}</html>`, { "content-type": "text/html" });
     const error = await requestError("fake-token");

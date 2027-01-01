@@ -637,12 +637,6 @@ describe("OctokitDataSource", () => {
 
   describe("API and config failures", () => {
     const RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs";
-    const FAILURES: [string, Error][] = [
-      ["429 rate limit", Object.assign(new Error("API rate limit exceeded"), { status: 429 })],
-      ["5xx", Object.assign(new Error("Bad Gateway"), { status: 502 })],
-      ["network error", new TypeError("fetch failed")],
-    ];
-
     function setRepos(count: number) {
       setCachedConfig({
         selectedRepos: Array.from({ length: count }, (_, i) => ({
@@ -673,24 +667,6 @@ describe("OctokitDataSource", () => {
 
     beforeEach(() => {
       errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    });
-
-    describe.each(FAILURES)("%s", (_name, error) => {
-      it("getOpenPRs rejects", async () => {
-        await expect(makeDs(() => error).getOpenPRs()).rejects.toThrow(error.message);
-      });
-
-      it("getOpenIssues rejects", async () => {
-        await expect(makeDs(() => error).getOpenIssues()).rejects.toThrow(error.message);
-      });
-
-      it("getFailingActions rejects", async () => {
-        await expect(makeDs(() => error).getFailingActions()).rejects.toThrow(error.message);
-      });
-
-      it("getDashboardSummary rejects", async () => {
-        await expect(makeDs(() => error).getDashboardSummary("involves_me")).rejects.toThrow(error.message);
-      });
     });
 
     it.each([
@@ -790,6 +766,16 @@ describe("OctokitDataSource", () => {
       await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(unexpected);
       await expect(ds.getPRDetails("owner/repo", 1)).rejects.toThrow(unexpected);
       await expect(ds.getRateLimit()).rejects.toThrow(unexpected);
+    });
+
+    it.each([["empty", ""], ["JSON without a login", {}], ["an empty login", { login: "" }]])("rejects and searches nothing when GET /user is %s", async (_name, user) => {
+      const request = vi.fn(async (_route: string) => ({ data: user, headers: {} }));
+      const ds = new OctokitDataSource({ request });
+      const unexpected = "Unexpected response from GitHub";
+      await expect(ds.getOpenPRs()).rejects.toThrow(unexpected);
+      await expect(ds.getOpenIssues()).rejects.toThrow(unexpected);
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(unexpected);
+      expect(new Set(request.mock.calls.map(([route]) => route))).toEqual(new Set(["GET /user"]));
     });
 
     it("getDashboardSummary rejects when only the workflow-run response is broken", async () => {

@@ -362,7 +362,12 @@ describe("Integration: Edge cases (no server)", () => {
     const wsDs = new WebSocketDataSource();
     const composite = new CompositeDataSource(wsDs, createUnavailableDataSource());
 
-    await expect(composite.getDashboardSummary("involves_me")).rejects.toThrow(/GITHUB_TOKEN/);
+    await expect(composite.getDashboardSummary("involves_me")).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getOpenPRs()).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getOpenIssues()).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getFailingActions()).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getPRDetails("owner/repo", 1)).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getRateLimit()).rejects.toThrow("No GITHUB_TOKEN");
     const config = await composite.getConfig();
     expect(config).toBeNull();
     const repos = await composite.getRepos();

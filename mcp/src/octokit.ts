@@ -14,7 +14,7 @@ type GitHubOctokitInstance = InstanceType<typeof GitHubOctokit>;
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
 
-// Longer waits outlast an AI client's tool timeout, so the limit is reported instead.
+// Longer waits can outlast an AI client's tool timeout, so the limit is reported instead.
 const MAX_RATE_LIMIT_WAIT_S = 10;
 
 function shouldRetryRateLimit(retryAfter: number, retryCount: number): boolean {
@@ -30,6 +30,15 @@ function sanitizeErrorMessage(message: string, token: string): string {
   return redacted.length > MAX_ERROR_MESSAGE_LENGTH
     ? `${redacted.slice(0, MAX_ERROR_MESSAGE_LENGTH)}…`
     : redacted;
+}
+
+/**
+ * Node gives no message when every address of a host refuses the connection;
+ * the reason is then only in the code of the nested cause.
+ */
+function describeNetworkError(error: Error): string {
+  const code = (error.cause as { cause?: { code?: string } } | undefined)?.cause?.code;
+  return code ? `Network error (${code})` : "Network error";
 }
 
 // ── Client factory ───────────────────────────────────────────────────────────
@@ -84,7 +93,7 @@ export function createOctokitClient(rawToken: string): GitHubOctokitInstance {
 
   // Registered last, so it runs after the throttling and retry plugins have read the original error.
   client.hook.error("request", (error) => {
-    error.message = sanitizeErrorMessage(error.message, token);
+    error.message = sanitizeErrorMessage(error.message || describeNetworkError(error), token);
     throw error;
   });
 

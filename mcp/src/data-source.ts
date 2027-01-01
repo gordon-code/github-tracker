@@ -102,13 +102,21 @@ function resolveRepos(repo?: string): RepoRef[] {
 const SearchResponseSchema = z.object({ items: z.array(z.custom<SearchItem>()) });
 const WorkflowRunsResponseSchema = z.object({ workflow_runs: z.array(z.custom<WorkflowRunRaw>()) });
 const TotalCountSchema = z.object({ total_count: z.number() });
-const PullRequestResponseSchema = z.object({ number: z.number() });
+// An empty login would produce a broken "involves:" query.
+const UserResponseSchema = z.object({ login: z.string().min(1) });
+const PullRequestResponseSchema = z.object({
+  number: z.number(),
+  title: z.string(),
+  state: z.string(),
+  head: z.object({ sha: z.string(), ref: z.string() }),
+  base: z.object({ ref: z.string() }),
+});
 const RateLimitResponseSchema = z.object({
   rate: z.object({ limit: z.number(), remaining: z.number(), reset: z.number() }),
 });
 
 /**
- * Checks the fields a tool relies on. Octokit also hands through successful responses that
+ * Checks the fields a tool can't answer without. Octokit also hands through successful responses that
  * were cut off or didn't come from GitHub, which would otherwise read as "no results".
  */
 function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
@@ -372,9 +380,7 @@ export class OctokitDataSource implements DataSource {
   private async getLogin(): Promise<string> {
     if (this._login) return this._login;
     const { data } = await this.octokit.request("GET /user");
-    const login = (data as { login: string }).login;
-    // Must throw — an empty login produces a broken "involves:" query string
-    if (!login) throw new Error("Could not determine authenticated user login from GET /user");
+    const { login } = parseResponse(UserResponseSchema, data);
     this._login = login;
     return this._login;
   }
@@ -583,11 +589,12 @@ export class OctokitDataSource implements DataSource {
     const collectUnreadable = onUnreadable && ((names: string[]) => names.forEach((name) => unreadable.add(name)));
 
     const chunks = chunkBySearchLength(repos);
-    const searches = [
+    const counts = [
       { label: "open PRs", qualifiers: `is:pr+is:open+archived:false${involvesPart}` },
       { label: "open issues", qualifiers: `is:issue+is:open+archived:false${involvesPart}` },
       { label: "needs review", qualifiers: `is:pr+is:open+archived:false+review-requested:${login}` },
-    ].flatMap(({ label, qualifiers }) => chunks.map((chunk) => ({ label, qualifiers, repos: chunk })));
+    ] as const;
+    const searches = counts.flatMap(({ label, qualifiers }) => chunks.map((chunk) => ({ label, qualifiers, repos: chunk })));
     const searchResults = await Promise.allSettled(
       searches.map(async ({ label, qualifiers, repos: chunk }) => {
         const { data } = await this.octokit.request("GET /search/issues", { q: `${qualifiers}+${repoFilter(chunk)}`, per_page: 1 });
@@ -595,7 +602,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
     const readableSearches = unwrapPerRepo("getDashboardSummary", searchResults, searches, collectUnreadable);
-    const sumSearches = (label: string): number => {
+    const sumSearches = (label: (typeof counts)[number]["label"]): number => {
       const totals = readableSearches.filter((search) => search.label === label).map(({ total }) => total);
       if (totals.length === 0) throw new Error(`GitHub could not search any tracked repository for ${label}`);
       return sum(totals);

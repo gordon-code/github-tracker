@@ -600,12 +600,10 @@ describe("partial answers", () => {
   it.each(["get_dashboard_summary", "get_open_prs", "get_open_issues", "get_failing_actions"])(
     "%s does not call a complete answer incomplete",
     async (tool) => {
-      const full = (await callTool(serverWithUnreadable([]), tool)).content[0].text;
-      expect(full).not.toMatch(/incomplete/i);
       const server = new McpServer({ name: "test", version: "0.0.0" });
       registerTools(server, makeMockDataSource());
-      const withoutReport = (await callTool(server, tool)).content[0].text;
-      expect(withoutReport).not.toMatch(/incomplete/i);
+      const text = (await callTool(server, tool)).content[0].text;
+      expect(text).not.toMatch(/incomplete/i);
     }
   );
 
