@@ -737,12 +737,17 @@ describe("OctokitDataSource", () => {
     it("getDashboardSummary splits searches that are too long for one URL and adds up the counts", async () => {
       setManyRepos();
       const queries: string[] = [];
-      const ds = makeDs((route, params) => {
-        if (route === "GET /search/issues") queries.push(String(params.q));
-        return undefined;
+      const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+        if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
+        if (route === RUNS_ROUTE) return { data: { total_count: params.status === "failure" ? 1 : 0 }, headers: {} };
+        const q = String(params.q);
+        queries.push(q);
+        // A different total for each kind of search, so that no count can stand in for another.
+        const total = q.startsWith("is:issue") ? 5 : q.includes("review-requested:") ? 7 : 3;
+        return { data: makeSearchResponse([], total), headers: {} };
       });
-      await expect(ds.getDashboardSummary("involves_me")).resolves.toMatchObject({
-        openPRCount: 2, openIssueCount: 2, needsReviewCount: 2, failingRunCount: 200,
+      await expect(new OctokitDataSource({ request }).getDashboardSummary("involves_me")).resolves.toMatchObject({
+        openPRCount: 6, openIssueCount: 10, needsReviewCount: 14, failingRunCount: 200,
       });
       expect(queries).toHaveLength(6);
       for (const q of queries) expect(encodeURIComponent(q).length).toBeLessThan(6500);
