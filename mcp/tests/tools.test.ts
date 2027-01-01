@@ -388,6 +388,8 @@ describe("get_pr_details", () => {
     });
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toContain("#999 not found in owner/repo");
+    expect(result.content[0].text).toContain("may not be accessible");
+    expect(result.content[0].text).toContain("may not have it loaded");
   });
 
   it("returns detailed PR info for existing PR", async () => {
@@ -549,7 +551,7 @@ describe("GitHub API and config failures through OctokitDataSource", () => {
 });
 
 describe("partial answers", () => {
-  const NOTE = "INCOMPLETE: 1 tracked repository could not be read (not found, or the token has no access): owner/gone";
+  const NOTE = "INCOMPLETE: 1 tracked repository could not be read (not found, renamed, or the token has no access): owner/gone";
 
   const report = <T>(repos: string[], value: T) => vi.fn(async (...args: unknown[]) => {
     (args.at(-1) as (names: string[]) => void)(repos);
@@ -600,11 +602,10 @@ describe("partial answers", () => {
     expect(result.content[0].text).toMatch(/Failing CI Runs: +2 \(incomplete\)/);
   });
 
-  it("does not claim Actions monitoring is disabled when no runs could be read", async () => {
+  it("names both possible reasons when there is no failing-run count and a repository is unreadable", async () => {
     const server = serverWithUnreadable(["owner/gone"], { failingRunCount: null });
     const text = (await callTool(server, "get_dashboard_summary")).content[0].text;
-    expect(text).toContain("workflow runs not available");
-    expect(text).not.toContain("monitoring disabled");
+    expect(text).toContain("Actions monitoring is disabled, or no runs could be read");
   });
 
   it("caps the number of repositories listed", async () => {

@@ -75,13 +75,13 @@ function unreadableNote(repos: string[], effect = ""): string {
   const listed = repos.slice(0, MAX_LISTED_UNREADABLE).join(", ");
   const more = repos.length > MAX_LISTED_UNREADABLE ? ` (+${repos.length - MAX_LISTED_UNREADABLE} more)` : "";
   return `INCOMPLETE: ${repos.length} tracked ${repos.length === 1 ? "repository" : "repositories"} ` +
-    `could not be read (not found, or the token has no access): ${listed}${more}${effect}\n\n`;
+    `could not be read (not found, renamed, or the token has no access): ${listed}${more}${effect}\n\n`;
 }
 
 function formatSummary(summary: DashboardSummary, scope: string, unreadable: string[]): string {
   let failing: string;
   if (summary.failingRunCount === null) {
-    failing = unreadable.length > 0 ? "— (workflow runs not available)" : "— (Actions monitoring disabled)";
+    failing = unreadable.length > 0 ? "— (Actions monitoring is disabled, or no runs could be read)" : "— (Actions monitoring disabled)";
   } else {
     failing = `${summary.failingRunCount}${unreadable.length > 0 ? " (incomplete)" : ""}`;
   }

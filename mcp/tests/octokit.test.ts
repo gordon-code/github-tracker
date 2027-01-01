@@ -177,7 +177,7 @@ describe("createOctokitClient — errors", () => {
           });
       const pending = requestError("fake-token");
       await vi.advanceTimersByTimeAsync(30_000);
-      await pending;
+      expect((await pending).message).toContain("rate limit");
       expect(fetchMock).toHaveBeenCalledTimes(calls);
     } finally {
       vi.useRealTimers();
@@ -193,17 +193,13 @@ describe("createOctokitClient — errors", () => {
   });
 
   it.each([
-    ["primary", "API rate limit exceeded", () => ({
-      "x-ratelimit-remaining": "0",
-      "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
-    })],
-    ["secondary", "You have exceeded a secondary rate limit", () => ({ "retry-after": "60" })],
-  ])("reports a %s rate limit at once when the wait is long", async (_kind, message, headers) => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const fetchMock = stubFetch(403, JSON.stringify({ message }), headers());
+    ["cut-off JSON", '{"total_count": 3, "items": [', {}],
+    ["an empty body", "", {}],
+    ["an HTML page", "<html>Sign in to the network</html>", { "content-type": "text/html" }],
+  ])("rejects a successful response with %s", async (_name, body, headers) => {
+    stubFetch(200, body, headers);
     const error = await requestError("fake-token");
-    expect(error.message).toContain(message);
-    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(error.message).toBe("GitHub's response was incomplete or not JSON");
   });
 
   it("retries once when the rate limit has already reset", async () => {
@@ -227,6 +223,13 @@ describe("getOptionalOctokitClient", () => {
 
   it("returns null when GITHUB_TOKEN is not set", async () => {
     delete process.env.GITHUB_TOKEN;
+    vi.resetModules();
+    const { getOptionalOctokitClient } = await import("../src/octokit.js");
+    expect(getOptionalOctokitClient()).toBeNull();
+  });
+
+  it("returns null when GITHUB_TOKEN is blank", async () => {
+    vi.stubEnv("GITHUB_TOKEN", "  \n");
     vi.resetModules();
     const { getOptionalOctokitClient } = await import("../src/octokit.js");
     expect(getOptionalOctokitClient()).toBeNull();

@@ -109,12 +109,16 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
 // GitHub rejects search URLs of about 8,000 characters; the rest of the URL needs a few hundred.
 const MAX_REPO_FILTER_LENGTH = 6000;
 
+function repoFilter(repos: RepoRef[]): string {
+  return repos.map((r) => `repo:${r.fullName}`).join("+");
+}
+
 /** Splits repositories into as few groups as fit into one search URL each. */
 function chunkBySearchLength(repos: RepoRef[]): RepoRef[][] {
   const chunks: RepoRef[][] = [];
   let length = Infinity;
   for (const repo of repos) {
-    const added = encodeURIComponent(`+repo:${repo.fullName}`).length;
+    const added = encodeURIComponent(`+${repoFilter([repo])}`).length;
     if (length + added > MAX_REPO_FILTER_LENGTH) {
       chunks.push([]);
       length = 0;
@@ -127,31 +131,6 @@ function chunkBySearchLength(repos: RepoRef[]): RepoRef[][] {
 
 const MAX_LISTED_FAILURES = 3;
 const MAX_LISTED_REPOS_IN_BATCH = 3;
-
-/** Logs every rejection to stderr and returns their descriptions; `labels[i]` describes `settled[i]`. */
-function logFailures(context: string, settled: PromiseSettledResult<unknown>[], labels: string[]): string[] {
-  return settled.flatMap((result, i) => {
-    if (result.status === "fulfilled") return [];
-    const failure = `${labels[i]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`;
-    console.error(`[mcp] ${context} error for ${failure}`);
-    return [failure];
-  });
-}
-
-/**
- * Returns all fulfilled values, or throws if any request was rejected, so a
- * partial result is never mistaken for a complete one.
- * `labels[i]` describes `settled[i]`; every failure is also logged to stderr.
- */
-function unwrapSettled<T>(context: string, settled: PromiseSettledResult<T>[], labels: string[]): T[] {
-  const failures = logFailures(context, settled, labels);
-  if (failures.length > 0) {
-    const listed = failures.slice(0, MAX_LISTED_FAILURES).join("; ");
-    const more = failures.length > MAX_LISTED_FAILURES ? ` (and ${failures.length - MAX_LISTED_FAILURES} more)` : "";
-    throw new Error(`${failures.length} of ${settled.length} GitHub API requests failed: ${listed}${more}`);
-  }
-  return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
-}
 
 /**
  * True when an error concerns only the requested repositories (deleted, or no
@@ -175,10 +154,12 @@ function isRepoUnreadable(reason: unknown): boolean {
 }
 
 /**
- * Like `unwrapSettled`, but if the only failures are unreadable repositories and
- * something else succeeded, reports those repositories and returns the rest.
- * With `allowNone`, nothing else has to succeed: the result may then be empty.
- * `requests[i]` describes `settled[i]`.
+ * Returns all fulfilled values, or throws if any request was rejected, so a partial
+ * result is never mistaken for a complete one. With `onUnreadable`, if the only
+ * failures are unreadable repositories and something else succeeded, reports those
+ * repositories and returns the rest. With `allowNone`, nothing else has to succeed:
+ * the result may then be empty.
+ * `requests[i]` describes `settled[i]`; every failure is also logged to stderr.
  */
 function unwrapPerRepo<T>(
   context: string,
@@ -188,20 +169,33 @@ function unwrapPerRepo<T>(
   { allowNone = false } = {}
 ): T[] {
   const values: T[] = [];
-  const unreadable = new Set<string>();
-  let fatal = false;
+  const fatal: string[] = [];
+  const unreadable: string[] = [];
+  const unreadableRepos = new Set<string>();
   settled.forEach((result, i) => {
-    if (result.status === "fulfilled") values.push(result.value);
-    else if (isRepoUnreadable(result.reason)) requests[i].repos.forEach((r) => unreadable.add(r.fullName));
-    else fatal = true;
+    if (result.status === "fulfilled") {
+      values.push(result.value);
+      return;
+    }
+    const { label, repos } = requests[i];
+    const failure = `${label}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`;
+    console.error(`[mcp] ${context} error for ${failure}`);
+    if (isRepoUnreadable(result.reason)) {
+      unreadable.push(failure);
+      repos.forEach((r) => unreadableRepos.add(r.fullName));
+    } else {
+      fatal.push(failure);
+    }
   });
-  if (!onUnreadable || fatal || (values.length === 0 && !allowNone)) {
-    return unwrapSettled(context, settled, requests.map((r) => r.label));
+  // Fatal failures come first, so that unreadable repositories can't crowd out the real cause.
+  const failures = [...fatal, ...unreadable];
+  if (failures.length === 0) return values;
+  if (!onUnreadable || fatal.length > 0 || (values.length === 0 && !allowNone)) {
+    const listed = failures.slice(0, MAX_LISTED_FAILURES).join("; ");
+    const more = failures.length > MAX_LISTED_FAILURES ? ` (and ${failures.length - MAX_LISTED_FAILURES} more)` : "";
+    throw new Error(`${failures.length} of ${settled.length} GitHub API requests failed: ${listed}${more}`);
   }
-  if (unreadable.size > 0) {
-    logFailures(context, settled, requests.map((r) => r.label));
-    onUnreadable([...unreadable]);
-  }
+  onUnreadable([...unreadableRepos]);
   return values;
 }
 
@@ -378,8 +372,7 @@ export class OctokitDataSource implements DataSource {
 
     const batchResults = await Promise.allSettled(
       batches.map((batch) => {
-        const repoFilter = batch.map((r) => `repo:${r.owner}/${r.name}`).join("+");
-        const q = `is:pr+is:open+archived:false+${userQualifier}+${repoFilter}`;
+        const q = `is:pr+is:open+archived:false+${userQualifier}+${repoFilter(batch)}`;
         return this.octokit.request("GET /search/issues", { q, per_page: 100 }).then(({ data }) => {
           const items = (data as { items: SearchItem[] }).items ?? [];
           const prs: PullRequest[] = [];
@@ -423,8 +416,7 @@ export class OctokitDataSource implements DataSource {
 
     const batchResults = await Promise.allSettled(
       batches.map((batch) => {
-        const repoFilter = batch.map((r) => `repo:${r.owner}/${r.name}`).join("+");
-        const q = `is:issue+is:open+archived:false+involves:${login}+${repoFilter}`;
+        const q = `is:issue+is:open+archived:false+involves:${login}+${repoFilter(batch)}`;
         return this.octokit.request("GET /search/issues", { q, per_page: 100 }).then(({ data }) => {
           const items = (data as { items: SearchItem[] }).items ?? [];
           const issues: Issue[] = [];
@@ -573,7 +565,7 @@ export class OctokitDataSource implements DataSource {
     const countMatches = async (label: string, qualifiers: string) => {
       const settled = await Promise.allSettled(
         chunks.map((chunk) => this.octokit.request("GET /search/issues", {
-          q: `${qualifiers}+${chunk.map((r) => `repo:${r.fullName}`).join("+")}`,
+          q: `${qualifiers}+${repoFilter(chunk)}`,
           per_page: 1,
         }))
       );
@@ -593,7 +585,7 @@ export class OctokitDataSource implements DataSource {
         repos.map((r) =>
           this.octokit.request(
             "GET /repos/{owner}/{repo}/actions/runs",
-            { owner: r.owner, repo: r.name, status: "failure", per_page: 5 }
+            { owner: r.owner, repo: r.name, status: "failure", per_page: 1 }
           )
         )
       );

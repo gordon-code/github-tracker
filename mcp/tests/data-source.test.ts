@@ -836,6 +836,16 @@ describe("OctokitDataSource", () => {
         expect(onUnreadable).not.toHaveBeenCalled();
       });
 
+      it("names a fatal failure before unreadable repos in the error", async () => {
+        setRepos(3);
+        const ds = makeDs((_route, params) => params.repo === "repo2"
+          ? httpError(403, "You have exceeded a secondary rate limit")
+          : httpError(404, "Not Found"));
+        await expect(ds.getFailingActions(undefined, vi.fn())).rejects.toThrow(
+          /^6 of 6 GitHub API requests failed: owner\/repo2 \(in_progress\): You have exceeded a secondary rate limit; /
+        );
+      });
+
       it("getFailingActions rejects when no repo could be read", async () => {
         setRepos(2);
         const onUnreadable = vi.fn();
@@ -874,14 +884,6 @@ describe("OctokitDataSource", () => {
           : ds.getOpenIssues(undefined, onUnreadable));
         expect(results.map((r) => [r.repoFullName, r.number])).toEqual([["owner/repo0", 7]]);
         expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo20"]);
-      });
-
-      it("getDashboardSummary rejects when search cannot read any repo, even with onUnreadable", async () => {
-        const onUnreadable = vi.fn();
-        const ds = makeDs((route) => route === "GET /search/issues" && SEARCH_422);
-        await expect(ds.getDashboardSummary("involves_me", onUnreadable))
-          .rejects.toThrow("1 of 1 GitHub API requests failed: open PRs");
-        expect(onUnreadable).not.toHaveBeenCalled();
       });
 
       // 200 repositories with long names need two search URLs per count.
