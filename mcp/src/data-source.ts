@@ -626,7 +626,7 @@ export class WebSocketDataSource implements DataSource {
     // SPA relay returns { core: {...}, graphql: {...} } — unwrap the core property.
     const raw = await sendRelayRequest(METHODS.GET_RATE_LIMIT, {});
     const parsed = RelayRateLimitSchema.safeParse(
-      raw && typeof raw === "object" && Object.hasOwn(raw, "core") ? (raw as { core: unknown }).core : raw
+      raw && typeof raw === "object" && "core" in raw ? raw.core : raw
     );
     if (!parsed.success) {
       throw new Error("Core rate limit data not available from relay");

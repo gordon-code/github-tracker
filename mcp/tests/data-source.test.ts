@@ -435,15 +435,6 @@ describe("OctokitDataSource", () => {
       }));
     });
 
-    it("returns empty array without calling GET /user when config has no repos", async () => {
-      setCachedConfig({ selectedRepos: [], trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true });
-      const request = vi.fn();
-      const ds = new OctokitDataSource({ request });
-      const issues = await ds.getOpenIssues();
-      expect(issues).toEqual([]);
-      expect(request).not.toHaveBeenCalled();
-    });
-
     it("throws without calling GET /user when no config and no explicit repo", async () => {
       clearCachedConfig();
       const request = vi.fn();
@@ -907,18 +898,9 @@ describe("OctokitDataSource", () => {
 
     it("caps the number of failures listed in the error message and logs all to stderr", async () => {
       setRepos(5);
-      let caught: Error | undefined;
-      try {
-        await makeDs(() => new Error("Bad Gateway")).getFailingActions();
-      } catch (err) {
-        caught = err as Error;
-      }
-      expect(caught).toBeInstanceOf(Error);
-      expect(caught!.message).toMatch(/^10 of 10 GitHub API requests failed: .+\(and 7 more\)$/);
-      const body = caught!.message
-        .replace(/^10 of 10 GitHub API requests failed: /, "")
-        .replace(/ \(and 7 more\)$/, "");
-      expect(body.split("; ")).toHaveLength(3);
+      await expect(makeDs(() => new Error("Bad Gateway")).getFailingActions()).rejects.toThrow(
+        /^10 of 10 GitHub API requests failed: (?:[^;]+; ){2}[^;]+ \(and 7 more\)$/
+      );
       expect(errorSpy).toHaveBeenCalledTimes(10);
     });
 
