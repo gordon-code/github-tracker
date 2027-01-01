@@ -1664,6 +1664,283 @@ describe("DashboardPage — tracked tab", () => {
     });
   });
 
+  describe("reselecting a repo", () => {
+    const kept = { owner: "org", name: "kept", fullName: "org/kept" };
+    const reselected = { owner: "org", name: "reselected", fullName: "org/reselected" };
+    const trackedIds = () => viewStore.viewState.trackedItems.map((t) => t.id);
+
+    // Mounts with only org/kept selected while an item from org/reselected is still tracked.
+    async function mountWithRepoDeselected(): Promise<void> {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [kept] });
+      viewStore.updateViewState({
+        trackedItems: [{
+          id: 889,
+          number: 89,
+          type: "issue" as const,
+          source: "github" as const,
+          repoFullName: "org/reselected",
+          title: "Open in a deselected repo",
+          addedAt: Date.now(),
+        }],
+      });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([889]);
+    }
+
+    it("does not prune its tracked items before a refresh has fetched it, and prunes again afterwards", async () => {
+      await mountWithRepoDeselected();
+
+      configStore.updateConfig({ selectedRepos: [kept, reselected] });
+      expect(trackedIds()).toEqual([889]);
+
+      // The next refresh includes the repo and no longer finds the item: it was closed.
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([]);
+    });
+
+    it("does not prune its tracked items when a refresh started before the reselection lands", async () => {
+      await mountWithRepoDeselected();
+
+      let resolveFetch!: (data: DashboardData) => void;
+      vi.mocked(pollService.fetchAllData).mockReturnValueOnce(
+        new Promise((resolve) => { resolveFetch = resolve; }),
+      );
+      const inFlight = capturedFetchAll!();
+      configStore.updateConfig({ selectedRepos: [kept, reselected] });
+      resolveFetch({ issues: [], pullRequests: [], workflowRuns: [], errors: [] });
+      await inFlight;
+
+      expect(trackedIds()).toEqual([889]);
+    });
+  });
+
+  it("keeps a restored partial snapshot marked partial when it is persisted again", async () => {
+    vi.mocked(pollService.fetchAllData).mockReturnValue(new Promise(() => {}));
+    vi.mocked(snapshotLib.loadSnapshot).mockResolvedValue({
+      _v: 1,
+      login: "testuser",
+      savedAt: Date.now(),
+      issues: [makeIssue({ id: 1, repoFullName: "org/repo" })],
+      pullRequests: [],
+      workflowRuns: [],
+      lastRefreshedAt: new Date(),
+      fetchHadErrors: true,
+    });
+    render(() => <DashboardPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Issues/ }).textContent).toContain("1");
+    });
+
+    capturedOnTargetedData!({ issues: [], pullRequests: [], workflowRuns: [], errors: [] }, ["org/repo"], 0);
+
+    const lastCall = vi.mocked(snapshotLib.writeSnapshot).mock.calls.at(-1);
+    expect(lastCall?.[0]).toEqual(expect.objectContaining({ fetchHadErrors: true }));
+    expect(lastCall?.[0]).not.toHaveProperty("cleanRefreshScope");
+    expect(lastCall?.[1]).toBe("testuser");
+    expect(lastCall?.[2]).toBe("debounced");
+  });
+
+  describe("unified clean-refresh pruning guards", () => {
+    const REPO_A = { owner: "org", name: "repo-a", fullName: "org/repo-a" };
+    const REPO_B = { owner: "org", name: "repo-b", fullName: "org/repo-b" };
+    const TRACKED_USER = {
+      login: "octocat",
+      avatarUrl: "https://avatars.githubusercontent.com/u/583231",
+      name: null,
+      type: "user" as const,
+    };
+    const empty: DashboardData = { issues: [], pullRequests: [], workflowRuns: [], errors: [] };
+    const trackedIds = () => viewStore.viewState.trackedItems.map((t) => t.id);
+
+    it.each([
+      { label: "selects a new repo", imported: { selectedRepos: [REPO_B] }, pinRepo: REPO_B },
+      { label: "adds an upstream repo", imported: { upstreamRepos: [REPO_B] }, pinRepo: REPO_B },
+      { label: "tracks a new user", imported: { trackedUsers: [TRACKED_USER] }, pinRepo: REPO_A },
+      { label: "monitors an already selected repo", imported: { monitoredRepos: [REPO_A] }, pinRepo: REPO_A },
+      {
+        label: "changes a tracked user to a bot",
+        initial: { trackedUsers: [TRACKED_USER] },
+        imported: { trackedUsers: [{ ...TRACKED_USER, type: "bot" as const }] },
+        pinRepo: REPO_A,
+      },
+    ])("keeps an imported pin until the new scope is fetched when import $label", async ({ initial, imported, pinRepo }) => {
+      const pin = {
+        id: 555,
+        number: 55,
+        type: "issue" as const,
+        source: "github" as const,
+        repoFullName: pinRepo.fullName,
+        title: "Imported pin",
+        addedAt: Date.now() - 10_000,
+      };
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A], ...initial });
+      const { unmount } = render(() => <DashboardPage />);
+      await capturedFetchAll?.();
+      unmount();
+
+      configStore.setConfig({ ...configStore.config, ...imported });
+      viewStore.applyImportedViewState({ trackedItems: [pin] });
+      expect(trackedIds()).toEqual([555]);
+
+      let resolveFetch!: (data: DashboardData) => void;
+      vi.mocked(pollService.fetchAllData).mockReturnValue(
+        new Promise<DashboardData>((resolve) => { resolveFetch = resolve; }),
+      );
+      render(() => <DashboardPage />);
+      expect(trackedIds()).toEqual([555]);
+
+      resolveFetch({ ...empty, issues: [makeIssue({ id: 555, repoFullName: pinRepo.fullName, title: "Imported pin" })] });
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: /^Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+      });
+      expect(trackedIds()).toEqual([555]);
+
+      // Once the new scope is cleanly fetched without the item, it is pruned.
+      vi.mocked(pollService.fetchAllData).mockResolvedValue(empty);
+      await capturedFetchAll?.();
+      expect(trackedIds()).toEqual([]);
+    });
+
+    it("does not prune an item newly tracked after a clean refresh (e.g. synced from another tab or mid-refresh)", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll?.();
+
+      // Newly tracked item appears after the clean refresh completed — must not be pruned.
+      const futureAddedAt = Date.now() + 60_000;
+      viewStore.updateViewState({
+        trackedItems: [{
+          id: 557,
+          number: 57,
+          type: "issue" as const,
+          source: "github" as const,
+          repoFullName: REPO_A.fullName,
+          title: "Tracked in another tab",
+          addedAt: futureAddedAt,
+        }],
+      });
+      expect(trackedIds()).toEqual([557]);
+
+      // A refresh that started BEFORE item.addedAt also must not prune it.
+      vi.mocked(pollService.fetchAllData).mockResolvedValue(empty);
+      await capturedFetchAll?.();
+      expect(trackedIds()).toEqual([557]);
+    });
+
+    it("does not prune open pins when delayed cold-start snapshot hydration lands after an all-empty rate-limited fetch", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      viewStore.updateViewState({
+        trackedItems: [{
+          id: 558,
+          number: 58,
+          type: "issue" as const,
+          source: "github" as const,
+          repoFullName: REPO_A.fullName,
+          title: "Open pin during rate limit",
+          addedAt: Date.now() - 10_000,
+        }],
+      });
+      let resolveSnapshot!: (snap: Awaited<ReturnType<typeof snapshotLib.loadSnapshot>>) => void;
+      vi.mocked(snapshotLib.loadSnapshot).mockReturnValue(
+        new Promise((resolve) => { resolveSnapshot = resolve; }),
+      );
+      vi.mocked(pollService.fetchAllData).mockResolvedValue({
+        ...empty,
+        rateLimitInterrupted: { graphql: true, rest: false },
+      });
+
+      render(() => <DashboardPage />);
+      await capturedFetchAll?.();
+      expect(trackedIds()).toEqual([558]);
+
+      // Delayed clean cached snapshot arrives with another issue (558 absent) —
+      // hydrates for display without pruning 558.
+      resolveSnapshot({
+        _v: 1,
+        login: "testuser",
+        savedAt: Date.now() - 5_000,
+        issues: [makeIssue({ id: 599, repoFullName: REPO_A.fullName, title: "Cached issue" })],
+        pullRequests: [],
+        workflowRuns: [],
+        lastRefreshedAt: new Date(Date.now() - 5_000),
+        cleanRefreshScope: {
+          repos: [REPO_A.fullName],
+          searchKey: JSON.stringify(["testuser", [], []]),
+          startedAt: Date.now() - 5_000,
+        },
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: /^Issues/ }).textContent?.replace(/\D+/g, "")).toBe("1");
+      });
+      expect(trackedIds()).toEqual([558]);
+    });
+
+    it("clears cleanRefreshScope during progressive light render so partial data cannot persist as clean", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      // First clean empty refresh populates cleanRefreshScope while issues/PRs stay empty.
+      await capturedFetchAll?.();
+
+      let resolveFullFetch!: (data: DashboardData) => void;
+      vi.mocked(pollService.fetchAllData).mockImplementationOnce((onLightData) => {
+        onLightData?.({
+          issues: [makeIssue({ id: 559, repoFullName: REPO_A.fullName })],
+          pullRequests: [],
+          workflowRuns: [],
+          errors: [],
+        });
+        return new Promise<DashboardData>((resolve) => { resolveFullFetch = resolve; });
+      });
+
+      const inFlight = capturedFetchAll?.();
+      // Targeted data triggers a snapshot write between light render and full fetch completion.
+      capturedOnTargetedData!({ ...empty }, [REPO_A.fullName], 0);
+      const midCall = vi.mocked(snapshotLib.writeSnapshot).mock.calls.at(-1);
+      expect(midCall?.[0]).not.toHaveProperty("cleanRefreshScope");
+
+      resolveFullFetch(empty);
+      await inFlight;
+    });
+
+    it("invalidates an in-flight pollFetch across Dashboard -> Settings -> Dashboard navigation", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      viewStore.updateViewState({
+        trackedItems: [{
+          id: 560,
+          number: 60,
+          type: "issue" as const,
+          source: "github" as const,
+          repoFullName: REPO_A.fullName,
+          title: "Open after remount",
+          addedAt: Date.now() - 10_000,
+        }],
+      });
+
+      let resolveStaleFetch!: (data: DashboardData) => void;
+      vi.mocked(pollService.fetchAllData).mockReturnValue(
+        new Promise<DashboardData>((resolve) => { resolveStaleFetch = resolve; }),
+      );
+      const { unmount } = render(() => <DashboardPage />);
+      const stalePoll = capturedFetchAll!().catch(() => {});
+
+      // User navigates to Settings (unmounts Dashboard) and returns to Dashboard.
+      unmount();
+      vi.mocked(pollService.fetchAllData).mockResolvedValue({
+        ...empty,
+        issues: [makeIssue({ id: 560, repoFullName: REPO_A.fullName, title: "Open after remount" })],
+      });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([560]);
+
+      // The pre-navigation fetch now resolves with empty issues — must be ignored.
+      resolveStaleFetch(empty);
+      await stalePoll;
+      expect(trackedIds()).toEqual([560]);
+    });
+  });
+
   it("does not prune tracked items when hasFetchedFresh is false (cold start)", async () => {
     render(() => <DashboardPage />);
     configStore.updateConfig({
