@@ -106,8 +106,8 @@ async function main() {
 
 function createUnavailableDataSource(): DataSource {
   const err = () => Promise.reject(new Error(
-    "No GITHUB_TOKEN set and SPA relay is not connected. " +
-      "Set GITHUB_TOKEN or open the dashboard to enable data access."
+    "No GITHUB_TOKEN set, and the SPA relay could not provide this data. " +
+      "Set GITHUB_TOKEN, or check that the dashboard is open and has finished loading."
   ));
   return {
     getDashboardSummary: (): Promise<DashboardSummary> => err(),

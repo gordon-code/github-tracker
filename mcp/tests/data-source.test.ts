@@ -729,6 +729,16 @@ describe("OctokitDataSource", () => {
       });
     });
 
+    it.each([
+      ["getOpenPRs", (ds: OctokitDataSource) => ds.getOpenPRs(undefined, "all", vi.fn())],
+      ["getOpenIssues", (ds: OctokitDataSource) => ds.getOpenIssues(undefined, vi.fn())],
+      ["getDashboardSummary", (ds: OctokitDataSource) => ds.getDashboardSummary("involves_me", vi.fn())],
+    ])("%s rejects a token GitHub does not accept", async (_name, call) => {
+      const request = vi.fn().mockRejectedValue(Object.assign(new Error("Bad credentials"), { status: 401 }));
+      await expect(call(new OctokitDataSource({ request }))).rejects.toThrow("Bad credentials");
+      expect(request).toHaveBeenCalledExactlyOnceWith("GET /user");
+    });
+
     it.each(["getOpenPRs", "getOpenIssues"] as const)("%s rejects when only one batch fails", async (method) => {
       setRepos(21);
       const ds = makeDs((_route, params) => String(params.q).includes("repo:owner/repo20") && new Error("Bad Gateway"));
@@ -847,14 +857,37 @@ describe("OctokitDataSource", () => {
           .getDashboardSummary("involves_me", onUnreadable);
         expect(summary).toMatchObject({ openPRCount: 1, openIssueCount: 1, failingRunCount: null });
         expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo0", "owner/repo1"]);
+        expect(errorSpy).toHaveBeenCalledWith("[mcp] getDashboardSummary error for owner/repo0: Resource not accessible");
       });
 
       it.each(["getOpenPRs", "getOpenIssues"] as const)("%s answers without a batch GitHub cannot search", async (method) => {
         setRepos(21);
         const onUnreadable = vi.fn();
-        const ds = makeDs((_route, params) => String(params.q).includes("repo:owner/repo20") && SEARCH_422);
-        await (method === "getOpenPRs" ? ds.getOpenPRs(undefined, "all", onUnreadable) : ds.getOpenIssues(undefined, onUnreadable));
+        const item = {
+          id: 1, number: 7, title: "Readable", state: "open", html_url: "https://github.com/owner/repo0/issues/7",
+          created_at: "2024-01-10T08:00:00Z", updated_at: "2024-01-10T08:00:00Z", user: null,
+          repository_url: "https://api.github.com/repos/owner/repo0", labels: [], assignees: [],
+          ...(method === "getOpenPRs" ? { pull_request: { merged_at: null } } : {}),
+        };
+        const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+          if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
+          if (String(params.q).includes("repo:owner/repo20")) throw SEARCH_422;
+          return { data: makeSearchResponse([item]), headers: {} };
+        });
+        const ds = new OctokitDataSource({ request });
+        const results = await (method === "getOpenPRs"
+          ? ds.getOpenPRs(undefined, "all", onUnreadable)
+          : ds.getOpenIssues(undefined, onUnreadable));
+        expect(results.map((r) => [r.repoFullName, r.number])).toEqual([["owner/repo0", 7]]);
         expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo20"]);
+      });
+
+      it("getDashboardSummary rejects when search cannot read any repo, even with onUnreadable", async () => {
+        const onUnreadable = vi.fn();
+        const ds = makeDs((route) => route === "GET /search/issues" && SEARCH_422);
+        await expect(ds.getDashboardSummary("involves_me", onUnreadable))
+          .rejects.toThrow("3 of 3 GitHub API requests failed");
+        expect(onUnreadable).not.toHaveBeenCalled();
       });
 
       it("getOpenPRs rejects on any other 422", async () => {

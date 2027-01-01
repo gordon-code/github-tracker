@@ -360,7 +360,7 @@ describe("Integration: Edge cases (no server)", () => {
   it("no GITHUB_TOKEN + no relay → tools return clear error", async () => {
     const unavailable: DataSource = {
       getDashboardSummary: () => Promise.reject(new Error(
-        "No GITHUB_TOKEN set and SPA relay is not connected."
+        "No GITHUB_TOKEN set, and the SPA relay could not provide this data."
       )),
       getOpenPRs: () => Promise.reject(new Error("No GITHUB_TOKEN")),
       getOpenIssues: () => Promise.reject(new Error("No GITHUB_TOKEN")),

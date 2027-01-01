@@ -26,8 +26,7 @@ function shouldRetryRateLimit(retryAfter: number, retryCount: number): boolean {
  * the token contains a line break, and a gateway error carries a whole HTML page.
  */
 function sanitizeErrorMessage(message: string, token: string): string {
-  const secret = token.trim();
-  const redacted = secret ? message.replaceAll(secret, "[redacted]") : message;
+  const redacted = token ? message.replaceAll(token, "[redacted]") : message;
   return redacted.length > MAX_ERROR_MESSAGE_LENGTH
     ? `${redacted.slice(0, MAX_ERROR_MESSAGE_LENGTH)}…`
     : redacted;
@@ -35,7 +34,10 @@ function sanitizeErrorMessage(message: string, token: string): string {
 
 // ── Client factory ───────────────────────────────────────────────────────────
 
-export function createOctokitClient(token: string): GitHubOctokitInstance {
+export function createOctokitClient(rawToken: string): GitHubOctokitInstance {
+  // Redaction must search for exactly what is sent. @octokit/auth-token strips one such prefix,
+  // so none may remain.
+  const token = rawToken.trim().replace(/^(?:(?:token|bearer)\s+)+/i, "");
   const client = new GitHubOctokit({
     auth: token,
     userAgent: "github-tracker-mcp",
@@ -98,7 +100,7 @@ let _instance: GitHubOctokitInstance | null = null;
  */
 export function getOptionalOctokitClient(): GitHubOctokitInstance | null {
   if (_instance) return _instance;
-  const token = process.env.GITHUB_TOKEN;
+  const token = process.env.GITHUB_TOKEN?.trim();
   if (!token) return null;
   _instance = createOctokitClient(token);
   return _instance;

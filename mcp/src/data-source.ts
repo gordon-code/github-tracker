@@ -4,6 +4,7 @@
 //   WebSocketDataSource — forwards requests to the SPA via WebSocket relay
 //   CompositeDataSource — tries WebSocket first, falls back to Octokit
 
+import { z } from "zod";
 import { VALID_REPO_NAME } from "../../src/shared/validation.js";
 import { METHODS } from "../../src/shared/protocol.js";
 import type {
@@ -43,8 +44,8 @@ export function clearCachedConfig(): void {
 
 /**
  * Receives the full names of repositories GitHub reports as missing or forbidden
- * while others could be read. Passing it opts in to a partial answer, which the
- * caller must label as such; without it, any failed request rejects.
+ * when the rest of the answer is still valid. Passing it opts in to a partial
+ * answer, which the caller must label as such; without it, any failed request rejects.
  */
 export type OnUnreadableRepos = (repos: string[]) => void;
 
@@ -108,29 +109,29 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
 const MAX_LISTED_FAILURES = 3;
 const MAX_LISTED_REPOS_IN_BATCH = 3;
 
+/** Logs every rejection to stderr and returns their descriptions; `labels[i]` describes `settled[i]`. */
+function logFailures(context: string, settled: PromiseSettledResult<unknown>[], labels: string[]): string[] {
+  return settled.flatMap((result, i) => {
+    if (result.status === "fulfilled") return [];
+    const failure = `${labels[i]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`;
+    console.error(`[mcp] ${context} error for ${failure}`);
+    return [failure];
+  });
+}
+
 /**
  * Returns all fulfilled values, or throws if any request was rejected, so a
  * partial result is never mistaken for a complete one.
  * `labels[i]` describes `settled[i]`; every failure is also logged to stderr.
  */
 function unwrapSettled<T>(context: string, settled: PromiseSettledResult<T>[], labels: string[]): T[] {
-  const values: T[] = [];
-  const failures: string[] = [];
-  settled.forEach((result, i) => {
-    if (result.status === "fulfilled") {
-      values.push(result.value);
-      return;
-    }
-    const failure = `${labels[i]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`;
-    console.error(`[mcp] ${context} error for ${failure}`);
-    failures.push(failure);
-  });
+  const failures = logFailures(context, settled, labels);
   if (failures.length > 0) {
     const listed = failures.slice(0, MAX_LISTED_FAILURES).join("; ");
     const more = failures.length > MAX_LISTED_FAILURES ? ` (and ${failures.length - MAX_LISTED_FAILURES} more)` : "";
     throw new Error(`${failures.length} of ${settled.length} GitHub API requests failed: ${listed}${more}`);
   }
-  return values;
+  return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 }
 
 /**
@@ -149,7 +150,8 @@ function isRepoUnreadable(reason: unknown): boolean {
     const headers = response?.headers ?? {};
     return !/rate limit/i.test(message) && headers["x-ratelimit-remaining"] !== "0" && !headers["retry-after"];
   }
-  // Search answers 422 only when it can read none of the listed repositories.
+  // Search's "cannot be searched" 422 means it can read none of the listed repositories.
+  // Other 422s, such as an invalid query, are not about access.
   return status === 422 && /cannot be searched/i.test(message);
 }
 
@@ -176,7 +178,7 @@ function unwrapPerRepo<T>(
     return unwrapSettled(context, settled, requests.map((r) => r.label));
   }
   if (unreadable.size > 0) {
-    console.error(`[mcp] ${context}: skipped unreadable repos: ${[...unreadable].join(", ")}`);
+    logFailures(context, settled, requests.map((r) => r.label));
     onUnreadable([...unreadable]);
   }
   return values;
@@ -562,6 +564,7 @@ export class OctokitDataSource implements DataSource {
       );
       if (onUnreadable && failingRunResults.every((r) => r.status === "rejected" && isRepoUnreadable(r.reason))) {
         // The search counts are still valid, e.g. when the token lacks only the Actions permission.
+        logFailures("getDashboardSummary", failingRunResults, repos.map((r) => r.fullName));
         onUnreadable(repos.map((r) => r.fullName));
       } else {
         finalFailingRunCount = unwrapPerRepo(
@@ -587,6 +590,12 @@ export class OctokitDataSource implements DataSource {
 
 // ── WebSocketDataSource ───────────────────────────────────────────────────────
 // Forwards all calls to the SPA via JSON-RPC over WebSocket relay.
+
+const RelayRateLimitSchema = z.object({
+  limit: z.number(),
+  remaining: z.number(),
+  resetAt: z.string(),
+});
 
 export class WebSocketDataSource implements DataSource {
   async getDashboardSummary(scope: string): Promise<DashboardSummary> {
@@ -615,32 +624,19 @@ export class WebSocketDataSource implements DataSource {
 
   async getRateLimit(): Promise<RateLimitInfo> {
     // SPA relay returns { core: {...}, graphql: {...} } — unwrap the core property.
-    const raw = await sendRelayRequest(METHODS.GET_RATE_LIMIT, {}) as {
-      core?: { limit: number; remaining: number; resetAt: string } | null;
-      limit?: number;
-      remaining?: number;
-      resetAt?: string;
-    } | null;
-    const candidate = raw && typeof raw === "object" && Object.hasOwn(raw, "core") ? raw.core : raw;
-    if (
-      !candidate ||
-      typeof candidate.limit !== "number" ||
-      !Number.isFinite(candidate.limit) ||
-      typeof candidate.remaining !== "number" ||
-      !Number.isFinite(candidate.remaining) ||
-      typeof candidate.resetAt !== "string"
-    ) {
+    const raw = await sendRelayRequest(METHODS.GET_RATE_LIMIT, {});
+    const parsed = RelayRateLimitSchema.safeParse(
+      raw && typeof raw === "object" && Object.hasOwn(raw, "core") ? (raw as { core: unknown }).core : raw
+    );
+    if (!parsed.success) {
       throw new Error("Core rate limit data not available from relay");
     }
-    const resetAt = new Date(candidate.resetAt);
+    const { limit, remaining } = parsed.data;
+    const resetAt = new Date(parsed.data.resetAt);
     if (Number.isNaN(resetAt.getTime())) {
       throw new Error("Invalid rate limit resetAt timestamp from relay");
     }
-    return {
-      limit: candidate.limit,
-      remaining: candidate.remaining,
-      resetAt,
-    };
+    return { limit, remaining, resetAt };
   }
 
   async getConfig(): Promise<CachedConfig | null> {

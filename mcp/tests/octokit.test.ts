@@ -142,6 +142,41 @@ describe("createOctokitClient — errors", () => {
     expect(error.message).not.toContain("ghp_");
   });
 
+  it.each(["Bearer ", "token ", "  bearer Bearer  ", "Bearer \nBearer "])("redacts a token given with the prefix %j", async (prefix) => {
+    const error = await requestError(`${prefix}ghp_FAKEaaa\nFAKEbbb`);
+    expect(error.message).toContain("[redacted]");
+    expect(error.message).not.toContain("FAKE");
+  });
+
+  // The throttling plugin waits on timers, so these are faked.
+  it.each([
+    ["primary", 10, 2], ["primary", 11, 1],
+    ["secondary", 10, 2], ["secondary", 11, 1],
+  ])("a %s rate limit with a %is wait makes %i request(s)", async (kind, wait, calls) => {
+    // Load the module first: an import still pending would outlast the clock advance below.
+    await import("../src/octokit.js");
+    vi.useFakeTimers({ now: 1_000_000_000_000 });
+    try {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchMock = kind === "primary"
+        // The plugin waits one second past the reset time. A getter, because the limiter shared
+        // between tests can delay the request on the fake clock.
+        ? stubFetch(403, JSON.stringify({ message: "API rate limit exceeded" }), {
+            "x-ratelimit-remaining": "0",
+            get "x-ratelimit-reset"() { return String(Math.floor(Date.now() / 1000) + wait - 1); },
+          })
+        : stubFetch(403, JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+            "retry-after": String(wait),
+          });
+      const pending = requestError("fake-token");
+      await vi.advanceTimersByTimeAsync(30_000);
+      await pending;
+      expect(fetchMock).toHaveBeenCalledTimes(calls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shortens an HTML error page and keeps the status", async () => {
     stubFetch(502, `<html>${"x".repeat(50_000)}</html>`, { "content-type": "text/html" });
     const error = await requestError("fake-token");

@@ -551,25 +551,31 @@ describe("GitHub API and config failures through OctokitDataSource", () => {
 describe("partial answers", () => {
   const NOTE = "INCOMPLETE: 1 tracked repository could not be read (not found, or the token has no access): owner/gone";
 
+  const report = <T>(repos: string[], value: T) => vi.fn(async (...args: unknown[]) => {
+    (args.at(-1) as (names: string[]) => void)(repos);
+    return value;
+  });
+
   // Registers the tools on a data source that reports `repos` as unreadable.
   function serverWithUnreadable(repos: string[], summary: Partial<DashboardSummary> = {}): McpServer {
-    const report = <T>(value: T) => vi.fn(async (...args: unknown[]) => {
-      (args.at(-1) as (names: string[]) => void)(repos);
-      return value;
-    });
     const server = new McpServer({ name: "test", version: "0.0.0" });
     registerTools(server, makeMockDataSource({
-      getDashboardSummary: report({
+      getDashboardSummary: report(repos, {
         openPRCount: 3, openIssueCount: 5, failingRunCount: 2, needsReviewCount: 0, approvedUnmergedCount: 0, ...summary,
       }),
-      getOpenPRs: report([makePullRequest()]),
-      getOpenIssues: report([makeIssue()]),
-      getFailingActions: report([makeWorkflowRun()]),
+      getOpenPRs: report(repos, [makePullRequest()]),
+      getOpenIssues: report(repos, [makeIssue()]),
+      getFailingActions: report(repos, [makeWorkflowRun()]),
     }));
     return server;
   }
 
-  it.each(["get_dashboard_summary", "get_open_prs", "get_open_issues", "get_failing_actions"])(
+  it("says only workflow runs were unreadable in the summary", async () => {
+    const text = (await callTool(serverWithUnreadable(["owner/gone"]), "get_dashboard_summary")).content[0].text;
+    expect(text.startsWith("INCOMPLETE: workflow runs of 1 tracked repository could not be read")).toBe(true);
+  });
+
+  it.each(["get_open_prs", "get_open_issues", "get_failing_actions"])(
     "%s starts with the unreadable repositories",
     async (tool) => {
       const result = await callTool(serverWithUnreadable(["owner/gone"]), tool);
@@ -581,10 +587,7 @@ describe("partial answers", () => {
   it.each(["get_open_prs", "get_open_issues", "get_failing_actions"])(
     "%s does not report a plain 'none found' when repositories were unreadable",
     async (tool) => {
-      const empty = vi.fn(async (...args: unknown[]) => {
-        (args.at(-1) as (names: string[]) => void)(["owner/gone"]);
-        return [];
-      });
+      const empty = report(["owner/gone"], []);
       const server = new McpServer({ name: "test", version: "0.0.0" });
       registerTools(server, makeMockDataSource({ getOpenPRs: empty, getOpenIssues: empty, getFailingActions: empty }));
       const result = await callTool(server, tool);
