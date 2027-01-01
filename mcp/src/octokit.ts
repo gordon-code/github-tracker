@@ -33,10 +33,12 @@ function sanitizeErrorMessage(message: string, token: string): string {
 }
 
 /**
- * Node gives no message when every address of a host refuses the connection;
- * the reason is then only in the code of the nested cause.
+ * An error response with an empty body has no message. Neither does a connection that every
+ * address of a host refuses; the reason is then only in the code of the nested cause.
  */
-function describeNetworkError(error: Error): string {
+function describeEmptyError(error: Error): string {
+  const response = (error as { response?: { status: number } }).response;
+  if (response) return `HTTP ${response.status} without an error message`;
   const code = (error.cause as { cause?: { code?: string } } | undefined)?.cause?.code;
   return code ? `Network error (${code})` : "Network error";
 }
@@ -93,7 +95,7 @@ export function createOctokitClient(rawToken: string): GitHubOctokitInstance {
 
   // Registered last, so it runs after the throttling and retry plugins have read the original error.
   client.hook.error("request", (error) => {
-    error.message = sanitizeErrorMessage(error.message || describeNetworkError(error), token);
+    error.message = sanitizeErrorMessage(error.message || describeEmptyError(error), token);
     throw error;
   });
 

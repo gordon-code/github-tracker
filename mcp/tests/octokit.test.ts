@@ -190,8 +190,28 @@ describe("createOctokitClient — errors", () => {
     expect((await requestError("fake-token")).message).toBe("Network error (ECONNREFUSED)");
   });
 
+  it("says only 'Network error' when there is no code either", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("")));
+    expect((await requestError("fake-token")).message).toBe("Network error");
+  });
+
+  it.each([401, 503])("names the status of a %i with an empty body", async (status) => {
+    stubFetch(status, "");
+    const error = await requestError("fake-token");
+    expect(error.message).toBe(`HTTP ${status} without an error message`);
+    expect(error.status).toBe(status);
+  });
+
+  it("leaves a 429 to the rate-limit policy instead of retrying it as a failure", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = stubFetch(429, JSON.stringify({ message: "Too many requests" }), { "retry-after": "60" });
+    const { createOctokitClient } = await import("../src/octokit.js");
+    await expect(createOctokitClient("fake-token").request("GET /user")).rejects.toThrow("Too many requests");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   describe("read by the data source", () => {
-    // Answers with an error where `fail` returns one, and with one result elsewhere.
+    // Answers with an error where `fail` returns one, and with an empty result elsewhere.
     async function makeDs(repoCount: number, fail: (url: string) => { status: number; message: string; headers?: Record<string, string> } | false) {
       vi.spyOn(console, "error").mockImplementation(() => {});
       vi.stubGlobal("fetch", vi.fn(async (url: string) => {
