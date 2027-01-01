@@ -31,10 +31,10 @@
     "directory": "mcp"
   },
   "engines": {
-    "node": "26.15.0"
+    "node": "26.15.1"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "ws": "8.23.4",
     "zod": "4.6.7"
   },
@@ -45,8 +45,8 @@
     "@octokit/plugin-throttling": "11.0.5",
     "@types/ws": "8.18.2",
     "tsup": "9.0.0",
-    "tsx": "4.23.15",
-    "typescript": "7.0.2",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   }
 }
