@@ -196,10 +196,9 @@ function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
 }
 
 /**
- * Single authoritative pruning rule for tracked GitHub items.
- * An item may only be removed when a complete, error-free, non-truncated refresh
- * that started at or after the item was tracked and covers the current user,
- * tracked-user/monitored-repo scope, and repository no longer contains it.
+ * Only a complete, clean refresh for the current scope can establish that a
+ * missing item closed. It must include the item's repo and start no earlier
+ * than the time the item was pinned.
  */
 function pruneTrackedItemsForCleanRefresh(
   issues: readonly Issue[],
@@ -212,11 +211,8 @@ function pruneTrackedItemsForCleanRefresh(
   if (scope.searchKey !== currentScope.searchKey) return;
 
   const fetchedRepos = new Set(scope.repos);
-  const prunableRepos = new Set<string>();
-  for (const repo of currentScope.repos) {
-    if (fetchedRepos.has(repo)) prunableRepos.add(repo);
-  }
-  if (prunableRepos.size === 0) return;
+  // An import or another tab can change the repo set while retaining the pinned repo.
+  if (fetchedRepos.size === 0 || !setsEqual(fetchedRepos, new Set(currentScope.repos))) return;
 
   const liveIssueIds = new Set(issues.map((i) => i.id));
   const livePrIds = new Set(pullRequests.map((p) => p.id));
@@ -224,7 +220,7 @@ function pruneTrackedItemsForCleanRefresh(
   const pruneKeys = new Set<string>();
   for (const item of viewState.trackedItems) {
     if (item.source === "jira") continue; // explicit guard — Jira items handled separately
-    if (!prunableRepos.has(item.repoFullName)) continue; // repo deselected or not fetched — keep item
+    if (!fetchedRepos.has(item.repoFullName)) continue; // repo deselected or not fetched — keep item
     if (scope.startedAt < item.addedAt) continue; // item tracked after this refresh started — keep item
     const isLive = item.type === "issue" ? liveIssueIds.has(item.id) : livePrIds.has(item.id);
     if (!isLive) pruneKeys.add(`${item.type}:${item.id}`);

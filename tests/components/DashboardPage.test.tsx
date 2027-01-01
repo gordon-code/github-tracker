@@ -1802,6 +1802,53 @@ describe("DashboardPage — tracked tab", () => {
       expect(trackedIds()).toEqual([]);
     });
 
+    it.each([
+      { change: "adds the pinned repo", imported: { selectedRepos: [REPO_A, REPO_B] }, pinRepo: REPO_B },
+      { change: "adds another repo", imported: { selectedRepos: [REPO_A, REPO_B] }, pinRepo: REPO_A },
+      {
+        change: "replaces another repo just before the result is applied",
+        initial: { selectedRepos: [REPO_A, { owner: "org", name: "old", fullName: "org/old" }] },
+        imported: { selectedRepos: [REPO_A, REPO_B] },
+        pinRepo: REPO_A,
+        resolved: true,
+      },
+      { change: "monitors the pinned repo", imported: { monitoredRepos: [REPO_A] }, pinRepo: REPO_A },
+      {
+        change: "changes a user to a bot",
+        imported: { trackedUsers: [{ ...TRACKED_USER, type: "bot" as const }] },
+        pinRepo: REPO_A,
+      },
+    ])("keeps a pin when an import $change during a refresh", async ({ initial, imported, pinRepo, resolved }) => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A], trackedUsers: [TRACKED_USER], ...initial });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+
+      const pending = Promise.withResolvers<DashboardData>();
+      vi.mocked(pollService.fetchAllData).mockReturnValueOnce(pending.promise);
+      const inFlight = capturedFetchAll!();
+      if (resolved) pending.resolve(empty);
+      configStore.setConfig({ ...configStore.config, ...imported });
+      viewStore.applyImportedViewState({
+        trackedItems: [{
+          id: 556,
+          number: 56,
+          type: "issue",
+          source: "github",
+          repoFullName: pinRepo.fullName,
+          title: "Imported pin",
+          // An import preserves the original pin time, before the pending refresh.
+          addedAt: Date.now() - 10_000,
+        }],
+      });
+      expect(trackedIds()).toEqual([556]);
+      if (!resolved) pending.resolve(empty);
+      await inFlight;
+      expect(trackedIds()).toEqual([556]);
+
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([]);
+    });
+
     it("does not prune an item newly tracked after a clean refresh (e.g. synced from another tab or mid-refresh)", async () => {
       configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
       render(() => <DashboardPage />);
