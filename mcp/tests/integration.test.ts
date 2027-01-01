@@ -37,7 +37,10 @@ function waitForEvent(
 function waitForListening(wss: WebSocketServer): Promise<number> {
   return new Promise((resolve, reject) => {
     const addr = wss.address();
-    if (addr && typeof addr === "object") return resolve(addr.port);
+    if (addr && typeof addr === "object") {
+      resolve(addr.port);
+      return;
+    }
     const t = setTimeout(() => reject(new Error("Timeout waiting for listening")), 3000);
     wss.on("listening", () => {
       clearTimeout(t);
@@ -51,7 +54,10 @@ function waitForListening(wss: WebSocketServer): Promise<number> {
 
 function waitForOpen(ws: WebSocket): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (ws.readyState === WebSocket.OPEN) return resolve();
+    if (ws.readyState === WebSocket.OPEN) {
+      resolve();
+      return;
+    }
     const t = setTimeout(() => reject(new Error("Timeout waiting for open")), 3000);
     ws.on("open", () => { clearTimeout(t); resolve(); });
     ws.on("error", (e) => { clearTimeout(t); reject(e); });
@@ -60,7 +66,10 @@ function waitForOpen(ws: WebSocket): Promise<void> {
 
 function waitForClose(ws: WebSocket, timeout = 3000): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (ws.readyState === WebSocket.CLOSED) return resolve();
+    if (ws.readyState === WebSocket.CLOSED) {
+      resolve();
+      return;
+    }
     const t = setTimeout(() => reject(new Error("Timeout waiting for close")), timeout);
     ws.once("close", () => { clearTimeout(t); resolve(); });
   });
