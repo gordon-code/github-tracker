@@ -109,6 +109,72 @@ describe("createOctokitClient — write guard hook", () => {
   });
 });
 
+// ── Error and rate-limit policy tests ─────────────────────────────────────────
+
+describe("createOctokitClient — errors", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function requestError(token: string): Promise<Error & { status?: number }> {
+    const { createOctokitClient } = await import("../src/octokit.js");
+    try {
+      await createOctokitClient(token).request("GET /user", { request: { retries: 0 } });
+    } catch (err) {
+      return err as Error;
+    }
+    throw new Error("expected the request to fail");
+  }
+
+  function stubFetch(status: number, body: string, headers: Record<string, string> = {}) {
+    const fetchMock = vi.fn(async () =>
+      new Response(body, { status, headers: { "content-type": "application/json", ...headers } }));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("redacts a malformed token that fetch quotes in its error", async () => {
+    // Node's own fetch rejects the header before opening a connection.
+    const error = await requestError("ghp_first\nghp_second\n");
+    expect(error.message).toContain("invalid header value");
+    expect(error.message).toContain("[redacted]");
+    expect(error.message).not.toContain("ghp_");
+  });
+
+  it("shortens an HTML error page and keeps the status", async () => {
+    stubFetch(502, `<html>${"x".repeat(50_000)}</html>`, { "content-type": "text/html" });
+    const error = await requestError("fake-token");
+    expect(error.status).toBe(502);
+    expect(error.message.length).toBeLessThanOrEqual(501);
+    expect(error.message).toMatch(/^<html>x+…$/);
+  });
+
+  it.each([
+    ["primary", "API rate limit exceeded", () => ({
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
+    })],
+    ["secondary", "You have exceeded a secondary rate limit", () => ({ "retry-after": "60" })],
+  ])("reports a %s rate limit at once when the wait is long", async (_kind, message, headers) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = stubFetch(403, JSON.stringify({ message }), headers());
+    const error = await requestError("fake-token");
+    expect(error.message).toContain(message);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("retries once when the rate limit has already reset", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = stubFetch(403, JSON.stringify({ message: "API rate limit exceeded" }), {
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-reset": "1",
+    });
+    await requestError("fake-token");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
 // ── Singleton tests ───────────────────────────────────────────────────────────
 
 describe("getOptionalOctokitClient", () => {

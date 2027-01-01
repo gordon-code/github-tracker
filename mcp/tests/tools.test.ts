@@ -102,12 +102,12 @@ describe("get_dashboard_summary", () => {
 
   it("passes scope to data source", async () => {
     await callTool(server, "get_dashboard_summary", { scope: "all" });
-    expect(ds.getDashboardSummary).toHaveBeenCalledWith("all");
+    expect(ds.getDashboardSummary).toHaveBeenCalledWith("all", expect.any(Function));
   });
 
   it("defaults scope to involves_me", async () => {
     await callTool(server, "get_dashboard_summary", {});
-    expect(ds.getDashboardSummary).toHaveBeenCalledWith("involves_me");
+    expect(ds.getDashboardSummary).toHaveBeenCalledWith("involves_me", expect.any(Function));
   });
 
   it("returns error content on data source failure", async () => {
@@ -174,17 +174,17 @@ describe("get_open_prs", () => {
 
   it("passes repo filter to data source", async () => {
     await callTool(server, "get_open_prs", { repo: "owner/repo" });
-    expect(ds.getOpenPRs).toHaveBeenCalledWith("owner/repo", undefined);
+    expect(ds.getOpenPRs).toHaveBeenCalledWith("owner/repo", undefined, expect.any(Function));
   });
 
   it("passes status filter to data source", async () => {
     await callTool(server, "get_open_prs", { status: "needs_review" });
-    expect(ds.getOpenPRs).toHaveBeenCalledWith(undefined, "needs_review");
+    expect(ds.getOpenPRs).toHaveBeenCalledWith(undefined, "needs_review", expect.any(Function));
   });
 
   it("passes both repo and status filters", async () => {
     await callTool(server, "get_open_prs", { repo: "owner/repo", status: "failing" });
-    expect(ds.getOpenPRs).toHaveBeenCalledWith("owner/repo", "failing");
+    expect(ds.getOpenPRs).toHaveBeenCalledWith("owner/repo", "failing", expect.any(Function));
   });
 
   it("shows draft badge on draft PRs", async () => {
@@ -249,7 +249,7 @@ describe("get_open_issues", () => {
 
   it("passes repo filter to data source", async () => {
     await callTool(server, "get_open_issues", { repo: "myorg/myrepo" });
-    expect(ds.getOpenIssues).toHaveBeenCalledWith("myorg/myrepo");
+    expect(ds.getOpenIssues).toHaveBeenCalledWith("myorg/myrepo", expect.any(Function));
   });
 
   it("shows issue labels in output", async () => {
@@ -320,7 +320,7 @@ describe("get_failing_actions", () => {
 
   it("passes repo filter to data source", async () => {
     await callTool(server, "get_failing_actions", { repo: "owner/repo" });
-    expect(ds.getFailingActions).toHaveBeenCalledWith("owner/repo");
+    expect(ds.getFailingActions).toHaveBeenCalledWith("owner/repo", expect.any(Function));
   });
 
   it("returns error content on data source failure", async () => {
@@ -545,5 +545,70 @@ describe("GitHub API and config failures through OctokitDataSource", () => {
     const result = await callTool(server, "get_dashboard_summary");
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("No repository configuration available");
+  });
+});
+
+describe("partial answers", () => {
+  const NOTE = "INCOMPLETE: 1 tracked repository could not be read (not found, or the token has no access): owner/gone";
+
+  // Registers the tools on a data source that reports `repos` as unreadable.
+  function serverWithUnreadable(repos: string[], summary: Partial<DashboardSummary> = {}): McpServer {
+    const report = <T>(value: T) => vi.fn(async (...args: unknown[]) => {
+      (args.at(-1) as (names: string[]) => void)(repos);
+      return value;
+    });
+    const server = new McpServer({ name: "test", version: "0.0.0" });
+    registerTools(server, makeMockDataSource({
+      getDashboardSummary: report({
+        openPRCount: 3, openIssueCount: 5, failingRunCount: 2, needsReviewCount: 0, approvedUnmergedCount: 0, ...summary,
+      }),
+      getOpenPRs: report([makePullRequest()]),
+      getOpenIssues: report([makeIssue()]),
+      getFailingActions: report([makeWorkflowRun()]),
+    }));
+    return server;
+  }
+
+  it.each(["get_dashboard_summary", "get_open_prs", "get_open_issues", "get_failing_actions"])(
+    "%s starts with the unreadable repositories",
+    async (tool) => {
+      const result = await callTool(serverWithUnreadable(["owner/gone"]), tool);
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text.startsWith(`${NOTE}\n\n`)).toBe(true);
+    }
+  );
+
+  it.each(["get_open_prs", "get_open_issues", "get_failing_actions"])(
+    "%s does not report a plain 'none found' when repositories were unreadable",
+    async (tool) => {
+      const empty = vi.fn(async (...args: unknown[]) => {
+        (args.at(-1) as (names: string[]) => void)(["owner/gone"]);
+        return [];
+      });
+      const server = new McpServer({ name: "test", version: "0.0.0" });
+      registerTools(server, makeMockDataSource({ getOpenPRs: empty, getOpenIssues: empty, getFailingActions: empty }));
+      const result = await callTool(server, tool);
+      expect(result.content[0].text.startsWith(`${NOTE}\n\nNo `)).toBe(true);
+    }
+  );
+
+  it("marks the failing-run count as incomplete", async () => {
+    const result = await callTool(serverWithUnreadable(["owner/gone"]), "get_dashboard_summary");
+    expect(result.content[0].text).toMatch(/Failing CI Runs: +2 \(incomplete\)/);
+  });
+
+  it("does not claim Actions monitoring is disabled when no runs could be read", async () => {
+    const server = serverWithUnreadable(["owner/gone"], { failingRunCount: null });
+    const text = (await callTool(server, "get_dashboard_summary")).content[0].text;
+    expect(text).toContain("workflow runs could not be read");
+    expect(text).not.toContain("monitoring disabled");
+  });
+
+  it("caps the number of repositories listed", async () => {
+    const repos = Array.from({ length: 25 }, (_, i) => `owner/repo${i}`);
+    const text = (await callTool(serverWithUnreadable(repos), "get_open_prs")).content[0].text;
+    expect(text).toContain("25 tracked repositories");
+    expect(text).toContain("owner/repo19 (+5 more)");
+    expect(text).not.toContain("owner/repo20");
   });
 });

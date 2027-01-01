@@ -62,6 +62,12 @@ Without the relay, the MCP server uses REST search which lacks some GraphQL-sour
 - `get_dashboard_summary` — `approvedUnmergedCount` is always 0; `scope` parameter works as expected
 - `get_dashboard_summary` — when the relay IS connected, `scope` is ignored (the relay always reflects the dashboard's current data set)
 
+Failed requests are reported like this:
+
+- A rate limit, an outage, a network error or a rejected token makes the whole tool call fail with an error, never with empty lists or zero counts.
+- If only some tracked repositories can't be read (deleted, or the token has no access), the tool answers for the rest and starts with an `INCOMPLETE` note that names them. If none can be read, the tool returns an error; only `get_dashboard_summary` still answers, without a failing-run count, when workflow runs are all it can't read.
+- GitHub search silently leaves out unreadable repositories when it can read at least one other in the same query (up to 20 repositories for `get_open_prs` and `get_open_issues`, all of them for `get_dashboard_summary`). The tools can't detect that case.
+
 For full filter accuracy for `failing` and `approved` statuses, use the WebSocket relay.
 
 ## Full documentation

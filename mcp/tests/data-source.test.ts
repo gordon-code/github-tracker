@@ -775,6 +775,103 @@ describe("OctokitDataSource", () => {
       expect(request).not.toHaveBeenCalled();
     });
 
+    describe("unreadable repositories", () => {
+      const httpError = (status: number, message: string, headers: Record<string, string> = {}) =>
+        Object.assign(new Error(message), { status, response: { headers } });
+      const SEARCH_422 = httpError(422,
+        'Validation Failed: {"message":"The listed users and repositories cannot be searched either because..."}');
+      const UNREADABLE: [string, Error][] = [
+        ["404", httpError(404, "Not Found")],
+        ["403 without access", httpError(403, "Resource not accessible by personal access token", { "x-ratelimit-remaining": "4999" })],
+        ["451", httpError(451, "Repository access blocked")],
+      ];
+      const FATAL: [string, Error][] = [
+        ["401", httpError(401, "Bad credentials")],
+        ["429", httpError(429, "Too Many Requests")],
+        ["502", httpError(502, "Bad Gateway")],
+        ["403 primary rate limit", httpError(403, "Forbidden", { "x-ratelimit-remaining": "0" })],
+        ["403 secondary rate limit", httpError(403, "You have exceeded a secondary rate limit")],
+        ["403 with retry-after", httpError(403, "Forbidden", { "retry-after": "60" })],
+        ["network error", new TypeError("fetch failed")],
+      ];
+
+      it.each(UNREADABLE)("getFailingActions answers for 39 of 40 repos and names the one with %s", async (_name, error) => {
+        setRepos(40);
+        const onUnreadable = vi.fn();
+        const runs = await makeDs((_route, params) => params.repo === "repo7" && error)
+          .getFailingActions(undefined, onUnreadable);
+        expect(new Set(runs.map((r) => r.repoFullName)).size).toBe(39);
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo7"]);
+      });
+
+      it.each(UNREADABLE)("getDashboardSummary counts 39 of 40 repos and names the one with %s", async (_name, error) => {
+        setRepos(40);
+        const onUnreadable = vi.fn();
+        const summary = await makeDs((_route, params) => params.repo === "repo7" && error)
+          .getDashboardSummary("involves_me", onUnreadable);
+        expect(summary.failingRunCount).toBe(39);
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo7"]);
+      });
+
+      it.each(FATAL)("still rejects when one repo fails with %s", async (_name, error) => {
+        setRepos(2);
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) => params.repo === "repo1" && error);
+        await expect(ds.getFailingActions(undefined, onUnreadable)).rejects.toThrow(error.message);
+        await expect(ds.getDashboardSummary("involves_me", onUnreadable)).rejects.toThrow(error.message);
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("rejects when an unreadable repo is mixed with an outage", async () => {
+        setRepos(3);
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) =>
+          (params.repo === "repo0" && httpError(404, "Not Found")) ||
+          (params.repo === "repo1" && httpError(502, "Bad Gateway")));
+        await expect(ds.getFailingActions(undefined, onUnreadable)).rejects.toThrow("4 of 6 GitHub API requests failed");
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("getFailingActions rejects when no repo could be read", async () => {
+        setRepos(2);
+        const onUnreadable = vi.fn();
+        await expect(makeDs(() => httpError(404, "Not Found")).getFailingActions(undefined, onUnreadable))
+          .rejects.toThrow("4 of 4 GitHub API requests failed");
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("getDashboardSummary keeps the search counts when no repo's runs could be read", async () => {
+        setRepos(2);
+        const onUnreadable = vi.fn();
+        const summary = await makeDs((route) => route === RUNS_ROUTE && httpError(403, "Resource not accessible"))
+          .getDashboardSummary("involves_me", onUnreadable);
+        expect(summary).toMatchObject({ openPRCount: 1, openIssueCount: 1, failingRunCount: null });
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo0", "owner/repo1"]);
+      });
+
+      it.each(["getOpenPRs", "getOpenIssues"] as const)("%s answers without a batch GitHub cannot search", async (method) => {
+        setRepos(21);
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) => String(params.q).includes("repo:owner/repo20") && SEARCH_422);
+        await (method === "getOpenPRs" ? ds.getOpenPRs(undefined, "all", onUnreadable) : ds.getOpenIssues(undefined, onUnreadable));
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo20"]);
+      });
+
+      it("getOpenPRs rejects on any other 422", async () => {
+        setRepos(21);
+        const ds = makeDs((_route, params) =>
+          String(params.q).includes("repo:owner/repo20") && httpError(422, "Validation Failed: query is too long"));
+        await expect(ds.getOpenPRs(undefined, "all", vi.fn())).rejects.toThrow("query is too long");
+      });
+
+      it("rejects when the caller did not opt in to a partial answer", async () => {
+        setRepos(2);
+        const ds = makeDs((_route, params) => params.repo === "repo1" && httpError(404, "Not Found"));
+        await expect(ds.getFailingActions()).rejects.toThrow("2 of 4 GitHub API requests failed");
+        await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow("1 of 2 GitHub API requests failed");
+      });
+    });
+
     it("caps the number of failures listed in the error message and logs all to stderr", async () => {
       setRepos(5);
       let caught: Error | undefined;
@@ -1028,6 +1125,22 @@ describe("CompositeDataSource", () => {
     const result = await composite.getRateLimit();
     expect(result).toEqual(expected);
     expect(octokitDs.getRateLimit).toHaveBeenCalled();
+  });
+
+  it("passes onUnreadable to the Octokit fallback", async () => {
+    const octokitDs = makeOctokitDs();
+    const composite = new CompositeDataSource(new WebSocketDataSource(), octokitDs);
+    const onUnreadable = vi.fn();
+
+    await composite.getDashboardSummary("all", onUnreadable);
+    await composite.getOpenPRs("o/r", "draft", onUnreadable);
+    await composite.getOpenIssues("o/r", onUnreadable);
+    await composite.getFailingActions("o/r", onUnreadable);
+
+    expect(octokitDs.getDashboardSummary).toHaveBeenCalledWith("all", onUnreadable);
+    expect(octokitDs.getOpenPRs).toHaveBeenCalledWith("o/r", "draft", onUnreadable);
+    expect(octokitDs.getOpenIssues).toHaveBeenCalledWith("o/r", onUnreadable);
+    expect(octokitDs.getFailingActions).toHaveBeenCalledWith("o/r", onUnreadable);
   });
 
   it("throws when both relay fails and Octokit throws", async () => {

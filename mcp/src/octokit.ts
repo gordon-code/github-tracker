@@ -10,6 +10,29 @@ const GitHubOctokit = Octokit.plugin(throttling, retry, paginateRest);
 
 type GitHubOctokitInstance = InstanceType<typeof GitHubOctokit>;
 
+// ── Error and rate-limit policy ──────────────────────────────────────────────
+
+const MAX_ERROR_MESSAGE_LENGTH = 500;
+
+// Longer waits outlast an AI client's tool timeout, so the limit is reported instead.
+const MAX_RATE_LIMIT_WAIT_S = 10;
+
+function shouldRetryRateLimit(retryAfter: number, retryCount: number): boolean {
+  return retryCount < 1 && retryAfter <= MAX_RATE_LIMIT_WAIT_S;
+}
+
+/**
+ * Makes an error message safe to show: fetch quotes the Authorization header when
+ * the token contains a line break, and a gateway error carries a whole HTML page.
+ */
+function sanitizeErrorMessage(message: string, token: string): string {
+  const secret = token.trim();
+  const redacted = secret ? message.replaceAll(secret, "[redacted]") : message;
+  return redacted.length > MAX_ERROR_MESSAGE_LENGTH
+    ? `${redacted.slice(0, MAX_ERROR_MESSAGE_LENGTH)}…`
+    : redacted;
+}
+
 // ── Client factory ───────────────────────────────────────────────────────────
 
 export function createOctokitClient(token: string): GitHubOctokitInstance {
@@ -24,9 +47,9 @@ export function createOctokitClient(token: string): GitHubOctokitInstance {
         retryCount: number
       ) => {
         console.error(
-          `[mcp] Rate limit hit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
+          `[mcp] Rate limit hit for ${options.method} ${options.url}. Resets in ${retryAfter}s.`
         );
-        return retryCount < 1;
+        return shouldRetryRateLimit(retryAfter, retryCount);
       },
       onSecondaryRateLimit: (
         retryAfter: number,
@@ -35,9 +58,9 @@ export function createOctokitClient(token: string): GitHubOctokitInstance {
         retryCount: number
       ) => {
         console.error(
-          `[mcp] Secondary rate limit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
+          `[mcp] Secondary rate limit for ${options.method} ${options.url}. Resets in ${retryAfter}s.`
         );
-        return retryCount < 1;
+        return shouldRetryRateLimit(retryAfter, retryCount);
       },
     },
     retry: {
@@ -55,6 +78,12 @@ export function createOctokitClient(token: string): GitHubOctokitInstance {
     throw new Error(
       `[mcp] Write operation blocked: ${method} ${options.url}. This server is read-only.`
     );
+  });
+
+  // Registered last, so it runs after the throttling and retry plugins have read the original error.
+  client.hook.error("request", (error) => {
+    error.message = sanitizeErrorMessage(error.message, token);
+    throw error;
   });
 
   return client;

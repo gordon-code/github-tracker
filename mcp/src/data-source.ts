@@ -41,11 +41,19 @@ export function clearCachedConfig(): void {
 
 // ── DataSource interface ──────────────────────────────────────────────────────
 
+/**
+ * Receives the full names of repositories GitHub reports as missing or forbidden
+ * while others could be read. Passing it opts in to a partial answer, which the
+ * caller must label as such; without it, any failed request rejects.
+ */
+export type OnUnreadableRepos = (repos: string[]) => void;
+
 export interface DataSource {
-  getDashboardSummary(scope: string): Promise<DashboardSummary>;
-  getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]>;
-  getOpenIssues(repo?: string): Promise<Issue[]>;
-  getFailingActions(repo?: string): Promise<WorkflowRun[]>;
+  /** `failingRunCount` is also null when no repository's workflow runs could be read. */
+  getDashboardSummary(scope: string, onUnreadable?: OnUnreadableRepos): Promise<DashboardSummary>;
+  getOpenPRs(repo?: string, status?: string, onUnreadable?: OnUnreadableRepos): Promise<PullRequest[]>;
+  getOpenIssues(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<Issue[]>;
+  getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]>;
   getPRDetails(repo: string, number: number): Promise<PullRequest | null>;
   getRateLimit(): Promise<RateLimitInfo>;
   getConfig(): Promise<CachedConfig | null>;
@@ -125,12 +133,61 @@ function unwrapSettled<T>(context: string, settled: PromiseSettledResult<T>[], l
   return values;
 }
 
-function batchLabel(batch: RepoRef[]): string {
+/**
+ * True when an error concerns only the requested repositories (deleted, or no
+ * access), so other repositories can still be answered. Rate limits, outages and
+ * bad credentials affect every request and return false.
+ */
+function isRepoUnreadable(reason: unknown): boolean {
+  if (!(reason instanceof Error)) return false;
+  const { status, message, response } = reason as Error & {
+    status?: number;
+    response?: { headers?: Record<string, string | undefined> };
+  };
+  if (status === 404 || status === 451) return true;
+  if (status === 403) {
+    const headers = response?.headers ?? {};
+    return !/rate limit/i.test(message) && headers["x-ratelimit-remaining"] !== "0" && !headers["retry-after"];
+  }
+  // Search answers 422 only when it can read none of the listed repositories.
+  return status === 422 && /cannot be searched/i.test(message);
+}
+
+/**
+ * Like `unwrapSettled`, but if the only failures are unreadable repositories and
+ * something else succeeded, reports those repositories and returns the rest.
+ * `requests[i]` describes `settled[i]`.
+ */
+function unwrapPerRepo<T>(
+  context: string,
+  settled: PromiseSettledResult<T>[],
+  requests: { label: string; repos: RepoRef[] }[],
+  onUnreadable?: OnUnreadableRepos
+): T[] {
+  const values: T[] = [];
+  const unreadable = new Set<string>();
+  let fatal = false;
+  settled.forEach((result, i) => {
+    if (result.status === "fulfilled") values.push(result.value);
+    else if (isRepoUnreadable(result.reason)) requests[i].repos.forEach((r) => unreadable.add(r.fullName));
+    else fatal = true;
+  });
+  if (!onUnreadable || fatal || values.length === 0) {
+    return unwrapSettled(context, settled, requests.map((r) => r.label));
+  }
+  if (unreadable.size > 0) {
+    console.error(`[mcp] ${context}: skipped unreadable repos: ${[...unreadable].join(", ")}`);
+    onUnreadable([...unreadable]);
+  }
+  return values;
+}
+
+function batchRequest(batch: RepoRef[]): { label: string; repos: RepoRef[] } {
   const listed = batch.slice(0, MAX_LISTED_REPOS_IN_BATCH).map((r) => r.fullName).join(", ");
   const more = batch.length > MAX_LISTED_REPOS_IN_BATCH
     ? ` (+${batch.length - MAX_LISTED_REPOS_IN_BATCH} more)`
     : "";
-  return `${listed}${more}`;
+  return { label: `${listed}${more}`, repos: batch };
 }
 
 function repoFullNameFromUrl(repositoryUrl: string): string {
@@ -282,7 +339,7 @@ export class OctokitDataSource implements DataSource {
     return this._login;
   }
 
-  async getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]> {
+  async getOpenPRs(repo?: string, status?: string, onUnreadable?: OnUnreadableRepos): Promise<PullRequest[]> {
     const repos = resolveRepos(repo);
     if (repos.length === 0) return [];
     const login = await this.getLogin();
@@ -314,7 +371,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    const results = unwrapSettled("getOpenPRs", batchResults, batches.map(batchLabel)).flat();
+    const results = unwrapPerRepo("getOpenPRs", batchResults, batches.map(batchRequest), onUnreadable).flat();
 
     if (status && status !== "all") {
       // needs_review is handled by the search qualifier above — no post-filter needed.
@@ -333,7 +390,7 @@ export class OctokitDataSource implements DataSource {
     return results;
   }
 
-  async getOpenIssues(repo?: string): Promise<Issue[]> {
+  async getOpenIssues(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<Issue[]> {
     const repos = resolveRepos(repo);
     if (repos.length === 0) return [];
     const login = await this.getLogin();
@@ -360,10 +417,10 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    return unwrapSettled("getOpenIssues", batchResults, batches.map(batchLabel)).flat();
+    return unwrapPerRepo("getOpenIssues", batchResults, batches.map(batchRequest), onUnreadable).flat();
   }
 
-  async getFailingActions(repo?: string): Promise<WorkflowRun[]> {
+  async getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]> {
     if (_cachedConfig?.enableActions === false) return [];
     const repos = resolveRepos(repo);
 
@@ -383,7 +440,12 @@ export class OctokitDataSource implements DataSource {
       )
     );
 
-    return unwrapSettled("getFailingActions", settled, pairs.map(({ r, status }) => `${r.fullName} (${status})`)).flat();
+    return unwrapPerRepo(
+      "getFailingActions",
+      settled,
+      pairs.map(({ r, status }) => ({ label: `${r.fullName} (${status})`, repos: [r] })),
+      onUnreadable
+    ).flat();
   }
 
   async getPRDetails(repo: string, number: number): Promise<PullRequest | null> {
@@ -460,7 +522,7 @@ export class OctokitDataSource implements DataSource {
     };
   }
 
-  async getDashboardSummary(scope: string): Promise<DashboardSummary> {
+  async getDashboardSummary(scope: string, onUnreadable?: OnUnreadableRepos): Promise<DashboardSummary> {
     if (!_cachedConfig) {
       throw new Error("No repository configuration available. Connect the SPA to send a config_update.");
     }
@@ -498,8 +560,17 @@ export class OctokitDataSource implements DataSource {
           )
         )
       );
-      finalFailingRunCount = unwrapSettled("getDashboardSummary", failingRunResults, repos.map((r) => r.fullName))
-        .reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
+      if (onUnreadable && failingRunResults.every((r) => r.status === "rejected" && isRepoUnreadable(r.reason))) {
+        // The search counts are still valid, e.g. when the token lacks only the Actions permission.
+        onUnreadable(repos.map((r) => r.fullName));
+      } else {
+        finalFailingRunCount = unwrapPerRepo(
+          "getDashboardSummary",
+          failingRunResults,
+          repos.map((r) => ({ label: r.fullName, repos: [r] })),
+          onUnreadable
+        ).reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
+      }
     }
 
     return { openPRCount, openIssueCount, failingRunCount: finalFailingRunCount, needsReviewCount, approvedUnmergedCount };
@@ -618,31 +689,31 @@ export class CompositeDataSource implements DataSource {
     return result;
   }
 
-  async getDashboardSummary(scope: string): Promise<DashboardSummary> {
+  async getDashboardSummary(scope: string, onUnreadable?: OnUnreadableRepos): Promise<DashboardSummary> {
     return this.tryBoth(
       () => this.ws.getDashboardSummary(scope),
-      () => this.octokit.getDashboardSummary(scope)
+      () => this.octokit.getDashboardSummary(scope, onUnreadable)
     );
   }
 
-  async getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]> {
+  async getOpenPRs(repo?: string, status?: string, onUnreadable?: OnUnreadableRepos): Promise<PullRequest[]> {
     return this.tryBoth(
       () => this.ws.getOpenPRs(repo, status),
-      () => this.octokit.getOpenPRs(repo, status)
+      () => this.octokit.getOpenPRs(repo, status, onUnreadable)
     );
   }
 
-  async getOpenIssues(repo?: string): Promise<Issue[]> {
+  async getOpenIssues(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<Issue[]> {
     return this.tryBoth(
       () => this.ws.getOpenIssues(repo),
-      () => this.octokit.getOpenIssues(repo)
+      () => this.octokit.getOpenIssues(repo, onUnreadable)
     );
   }
 
-  async getFailingActions(repo?: string): Promise<WorkflowRun[]> {
+  async getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]> {
     return this.tryBoth(
       () => this.ws.getFailingActions(repo),
-      () => this.octokit.getFailingActions(repo)
+      () => this.octokit.getFailingActions(repo, onUnreadable)
     );
   }
 
