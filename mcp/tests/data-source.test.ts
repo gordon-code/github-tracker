@@ -754,7 +754,7 @@ describe("OctokitDataSource", () => {
     ])("getDashboardSummary rejects when only the %s count fails", async (label, qualifier) => {
       const ds = makeDs((_route, params) => String(params.q).includes(qualifier) && new Error("Bad Gateway"));
       await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
-        `1 of 3 GitHub API requests failed: ${label}: Bad Gateway`
+        `1 of 1 GitHub API requests failed: ${label}: Bad Gateway`
       );
     });
 
@@ -880,7 +880,54 @@ describe("OctokitDataSource", () => {
         const onUnreadable = vi.fn();
         const ds = makeDs((route) => route === "GET /search/issues" && SEARCH_422);
         await expect(ds.getDashboardSummary("involves_me", onUnreadable))
-          .rejects.toThrow("3 of 3 GitHub API requests failed");
+          .rejects.toThrow("1 of 1 GitHub API requests failed: open PRs");
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      // 200 repositories with long names need two search URLs per count.
+      const setManyRepos = () => setCachedConfig({
+        selectedRepos: Array.from({ length: 200 }, (_, i) => {
+          const name = `a-rather-long-repository-name-${i}`;
+          return { owner: "owner", name, fullName: `owner/${name}` };
+        }),
+        trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true,
+      });
+
+      it("getDashboardSummary splits searches that are too long for one URL and adds up the counts", async () => {
+        setManyRepos();
+        const queries: string[] = [];
+        const ds = makeDs((route, params) => {
+          if (route === "GET /search/issues") queries.push(String(params.q));
+          return undefined;
+        });
+        await expect(ds.getDashboardSummary("involves_me")).resolves.toMatchObject({
+          openPRCount: 2, openIssueCount: 2, needsReviewCount: 2, failingRunCount: 200,
+        });
+        expect(queries).toHaveLength(6);
+        for (const q of queries) expect(encodeURIComponent(q).length).toBeLessThan(6500);
+        const issueRepos = queries.filter((q) => q.startsWith("is:issue")).flatMap((q) => q.match(/repo:\S+?(?=\+|$)/g));
+        expect(issueRepos).toHaveLength(200);
+        expect(new Set(issueRepos).size).toBe(200);
+      });
+
+      it("getDashboardSummary names a repo once when both its search and its runs are unreadable", async () => {
+        setManyRepos();
+        const onUnreadable = vi.fn();
+        const last = "a-rather-long-repository-name-199";
+        const summary = await makeDs((_route, params) =>
+          (String(params.q).includes(last) && SEARCH_422) || (params.repo === last && httpError(404, "Not Found")))
+          .getDashboardSummary("involves_me", onUnreadable);
+        expect(summary).toMatchObject({ openPRCount: 1, openIssueCount: 1, needsReviewCount: 1, failingRunCount: 199 });
+        expect(onUnreadable).toHaveBeenCalledOnce();
+        const names = onUnreadable.mock.calls[0][0] as string[];
+        expect(names.filter((name) => name === `owner/${last}`)).toHaveLength(1);
+        expect(new Set(names).size).toBe(names.length);
+      });
+
+      it("getDashboardSummary rejects when GitHub refuses every search for one of the counts", async () => {
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) => String(params.q).startsWith("is:issue") && SEARCH_422);
+        await expect(ds.getDashboardSummary("involves_me", onUnreadable)).rejects.toThrow("open issues: Validation Failed");
         expect(onUnreadable).not.toHaveBeenCalled();
       });
 

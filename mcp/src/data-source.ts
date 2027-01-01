@@ -106,6 +106,25 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
   return chunks;
 }
 
+// GitHub rejects search URLs of about 8,000 characters; the rest of the URL needs a few hundred.
+const MAX_REPO_FILTER_LENGTH = 6000;
+
+/** Splits repositories into as few groups as fit into one search URL each. */
+function chunkBySearchLength(repos: RepoRef[]): RepoRef[][] {
+  const chunks: RepoRef[][] = [];
+  let length = Infinity;
+  for (const repo of repos) {
+    const added = encodeURIComponent(`+repo:${repo.fullName}`).length;
+    if (length + added > MAX_REPO_FILTER_LENGTH) {
+      chunks.push([]);
+      length = 0;
+    }
+    chunks[chunks.length - 1].push(repo);
+    length += added;
+  }
+  return chunks;
+}
+
 const MAX_LISTED_FAILURES = 3;
 const MAX_LISTED_REPOS_IN_BATCH = 3;
 
@@ -538,21 +557,35 @@ export class OctokitDataSource implements DataSource {
 
     const login = await this.getLogin();
 
-    const repoFilter = repos.map((r) => `repo:${r.owner}/${r.name}`).join("+");
     const involvesPart = scope === "involves_me" ? `+involves:${login}` : "";
 
     // REST search lacks reviewDecision data — approved count requires GraphQL (relay path only)
     const approvedUnmergedCount = 0;
 
-    const searchResults = await Promise.allSettled([
-      this.octokit.request("GET /search/issues", { q: `is:pr+is:open+archived:false${involvesPart}+${repoFilter}`, per_page: 1 }),
-      this.octokit.request("GET /search/issues", { q: `is:issue+is:open+archived:false${involvesPart}+${repoFilter}`, per_page: 1 }),
-      this.octokit.request("GET /search/issues", { q: `is:pr+is:open+archived:false+review-requested:${login}+${repoFilter}`, per_page: 1 }),
-    ]);
+    // The searches and the workflow runs can name the same repositories, so report them once.
+    const unreadable = new Set<string>();
+    const collectUnreadable = onUnreadable && ((names: string[]) => names.forEach((name) => unreadable.add(name)));
 
-    const [openPRCount, openIssueCount, needsReviewCount] = unwrapSettled(
-      "getDashboardSummary", searchResults, ["open PRs", "open issues", "needs review"]
-    ).map(({ data }) => (data as { total_count: number }).total_count);
+    const sumTotals = (responses: { data: unknown }[]) =>
+      responses.reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
+
+    const chunks = chunkBySearchLength(repos);
+    const countMatches = async (label: string, qualifiers: string) => {
+      const settled = await Promise.allSettled(
+        chunks.map((chunk) => this.octokit.request("GET /search/issues", {
+          q: `${qualifiers}+${chunk.map((r) => `repo:${r.fullName}`).join("+")}`,
+          per_page: 1,
+        }))
+      );
+      return sumTotals(unwrapPerRepo(
+        "getDashboardSummary", settled, chunks.map((chunk) => ({ label, repos: chunk })), collectUnreadable
+      ));
+    };
+    const [openPRCount, openIssueCount, needsReviewCount] = await Promise.all([
+      countMatches("open PRs", `is:pr+is:open+archived:false${involvesPart}`),
+      countMatches("open issues", `is:issue+is:open+archived:false${involvesPart}`),
+      countMatches("needs review", `is:pr+is:open+archived:false+review-requested:${login}`),
+    ]);
 
     let finalFailingRunCount: number | null = null;
     if (actionsEnabled) {
@@ -570,14 +603,15 @@ export class OctokitDataSource implements DataSource {
         "getDashboardSummary",
         failingRunResults,
         repos.map((r) => ({ label: r.fullName, repos: [r] })),
-        onUnreadable,
+        collectUnreadable,
         { allowNone: true }
       );
       if (readable.length > 0) {
-        finalFailingRunCount = readable.reduce((sum, { data }) => sum + (data as { total_count: number }).total_count, 0);
+        finalFailingRunCount = sumTotals(readable);
       }
     }
 
+    if (unreadable.size > 0) onUnreadable?.([...unreadable]);
     return { openPRCount, openIssueCount, failingRunCount: finalFailingRunCount, needsReviewCount, approvedUnmergedCount };
   }
 

@@ -70,18 +70,18 @@ function formatRun(run: WorkflowRun, index: number): string {
 const MAX_LISTED_UNREADABLE = 20;
 
 /** Leading note for a partial answer; empty when every repository was read. */
-function unreadableNote(repos: string[], subject = ""): string {
+function unreadableNote(repos: string[], effect = ""): string {
   if (repos.length === 0) return "";
   const listed = repos.slice(0, MAX_LISTED_UNREADABLE).join(", ");
   const more = repos.length > MAX_LISTED_UNREADABLE ? ` (+${repos.length - MAX_LISTED_UNREADABLE} more)` : "";
-  return `INCOMPLETE: ${subject}${repos.length} tracked ${repos.length === 1 ? "repository" : "repositories"} ` +
-    `could not be read (not found, or the token has no access): ${listed}${more}\n\n`;
+  return `INCOMPLETE: ${repos.length} tracked ${repos.length === 1 ? "repository" : "repositories"} ` +
+    `could not be read (not found, or the token has no access): ${listed}${more}${effect}\n\n`;
 }
 
 function formatSummary(summary: DashboardSummary, scope: string, unreadable: string[]): string {
   let failing: string;
   if (summary.failingRunCount === null) {
-    failing = unreadable.length > 0 ? "— (workflow runs could not be read)" : "— (Actions monitoring disabled)";
+    failing = unreadable.length > 0 ? "— (workflow runs not available)" : "— (Actions monitoring disabled)";
   } else {
     failing = `${summary.failingRunCount}${unreadable.length > 0 ? " (incomplete)" : ""}`;
   }
@@ -126,7 +126,7 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
       try {
         const unreadable: string[] = [];
         const summary = await dataSource.getDashboardSummary(scope, (repos) => unreadable.push(...repos));
-        const text = unreadableNote(unreadable, "workflow runs of ") + formatSummary(summary, scope, unreadable) + stalenessLine();
+        const text = unreadableNote(unreadable, "\nAny of the counts below may leave them out.") + formatSummary(summary, scope, unreadable) + stalenessLine();
         return { content: [{ type: "text" as const, text }] };
       } catch (err) {
         const text = `Error fetching dashboard summary: ${err instanceof Error ? err.message : String(err)}`;
@@ -243,7 +243,7 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
       try {
         const pr = await dataSource.getPRDetails(repo, number);
         if (!pr) {
-          const text = `Pull request #${number} not found in ${repo}.`;
+          const text = `Pull request #${number} not found in ${repo}. It may not exist, or the repository may not be accessible.`;
           return { content: [{ type: "text" as const, text }] };
         }
         const header = `PR #${pr.number}: ${pr.title}`;

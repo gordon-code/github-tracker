@@ -572,7 +572,7 @@ describe("partial answers", () => {
 
   it("says only workflow runs were unreadable in the summary", async () => {
     const text = (await callTool(serverWithUnreadable(["owner/gone"]), "get_dashboard_summary")).content[0].text;
-    expect(text.startsWith("INCOMPLETE: workflow runs of 1 tracked repository could not be read")).toBe(true);
+    expect(text.startsWith(`${NOTE}\nAny of the counts below may leave them out.\n\n`)).toBe(true);
   });
 
   it.each(["get_open_prs", "get_open_issues", "get_failing_actions"])(
@@ -603,7 +603,7 @@ describe("partial answers", () => {
   it("does not claim Actions monitoring is disabled when no runs could be read", async () => {
     const server = serverWithUnreadable(["owner/gone"], { failingRunCount: null });
     const text = (await callTool(server, "get_dashboard_summary")).content[0].text;
-    expect(text).toContain("workflow runs could not be read");
+    expect(text).toContain("workflow runs not available");
     expect(text).not.toContain("monitoring disabled");
   });
 

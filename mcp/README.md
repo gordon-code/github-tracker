@@ -68,7 +68,8 @@ For full filter accuracy for `failing` and `approved` statuses, use the WebSocke
 
 - A rate limit, an outage, a network error or a rejected token makes the whole tool call fail with an error, never with empty lists or zero counts.
 - If only some tracked repositories can't be read (deleted, or the token has no access), the tool answers for the rest and starts with an `INCOMPLETE` note that names them (at most 20). If none can be read, the tool returns an error; only `get_dashboard_summary` still answers, without a failing-run count, when workflow runs are all it can't read.
-- GitHub search silently leaves out unreadable repositories when it can read at least one other in the same query (up to 20 repositories for `get_open_prs` and `get_open_issues`, all of them for `get_dashboard_summary`). The tools can't detect that case.
+- `get_pr_details` can't tell a missing pull request from a repository it can't read; GitHub answers both the same way.
+- GitHub search silently leaves out unreadable repositories when it can read at least one other in the same query (up to 20 repositories for `get_open_prs` and `get_open_issues`, usually all of them for `get_dashboard_summary`). `get_open_prs` and `get_open_issues` can't detect that case; `get_dashboard_summary` detects it only through the workflow runs, when Actions monitoring is enabled.
 
 ## Full documentation
 
