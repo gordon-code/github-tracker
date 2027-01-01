@@ -67,16 +67,30 @@ function formatRun(run: WorkflowRun, index: number): string {
   return lines.join("\n");
 }
 
-function formatSummary(summary: DashboardSummary, scope: string): string {
-  const failingLine = summary.failingRunCount === null
-    ? "Failing CI Runs:  — (Actions monitoring disabled)"
-    : `Failing CI Runs:  ${summary.failingRunCount}`;
+const MAX_LISTED_UNREADABLE = 20;
+
+/** Leading note for a partial answer; empty when every repository was read. */
+function unreadableNote(repos: string[], effect = ""): string {
+  if (repos.length === 0) return "";
+  const listed = repos.slice(0, MAX_LISTED_UNREADABLE).join(", ");
+  const more = repos.length > MAX_LISTED_UNREADABLE ? ` (+${repos.length - MAX_LISTED_UNREADABLE} more)` : "";
+  return `INCOMPLETE: ${repos.length} tracked ${repos.length === 1 ? "repository" : "repositories"} ` +
+    `could not be read (not found, renamed, or the token has no access): ${listed}${more}${effect}\n\n`;
+}
+
+function formatSummary(summary: DashboardSummary, scope: string, unreadable: string[]): string {
+  let failing: string;
+  if (summary.failingRunCount === null) {
+    failing = unreadable.length > 0 ? "— (Actions monitoring is disabled, or no runs could be read)" : "— (Actions monitoring disabled)";
+  } else {
+    failing = `${summary.failingRunCount}${unreadable.length > 0 ? " (incomplete)" : ""}`;
+  }
   const lines: string[] = [
     `GitHub Tracker Dashboard Summary (scope: ${scope})`,
     "─".repeat(50),
     `Open PRs:         ${summary.openPRCount}`,
     `Open Issues:      ${summary.openIssueCount}`,
-    failingLine,
+    `Failing CI Runs:  ${failing}`,
     `Needs Review:     ${summary.needsReviewCount}`,
     `Approved/Unmerged: ${summary.approvedUnmergedCount}`,
   ];
@@ -110,8 +124,9 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
     async (args) => {
       const scope = (args as { scope?: string }).scope ?? "involves_me";
       try {
-        const summary = await dataSource.getDashboardSummary(scope);
-        const text = formatSummary(summary, scope) + stalenessLine();
+        const unreadable: string[] = [];
+        const summary = await dataSource.getDashboardSummary(scope, (repos) => unreadable.push(...repos));
+        const text = unreadableNote(unreadable, "\nAny of the counts below may leave them out.") + formatSummary(summary, scope, unreadable) + stalenessLine();
         return { content: [{ type: "text" as const, text }] };
       } catch (err) {
         const text = `Error fetching dashboard summary: ${err instanceof Error ? err.message : String(err)}`;
@@ -133,14 +148,15 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
     async (args) => {
       const { repo, status } = args as { repo?: string; status?: string };
       try {
-        const prs = await dataSource.getOpenPRs(repo, status);
+        const unreadable: string[] = [];
+        const prs = await dataSource.getOpenPRs(repo, status, (repos) => unreadable.push(...repos));
         if (prs.length === 0) {
-          const text = `No open pull requests found${repo ? ` in ${repo}` : ""}${status && status !== "all" ? ` with status: ${status}` : ""}.` + stalenessLine();
+          const text = unreadableNote(unreadable) + `No open pull requests found${repo ? ` in ${repo}` : ""}${status && status !== "all" ? ` with status: ${status}` : ""}.` + stalenessLine();
           return { content: [{ type: "text" as const, text }] };
         }
         const header = `Open Pull Requests (${prs.length})${repo ? ` — ${repo}` : ""}`;
         const body = prs.map((pr, i) => formatPR(pr, i)).join("\n\n");
-        const text = `${header}\n${"─".repeat(header.length)}\n\n${body}${stalenessLine()}`;
+        const text = `${unreadableNote(unreadable)}${header}\n${"─".repeat(header.length)}\n\n${body}${stalenessLine()}`;
         return { content: [{ type: "text" as const, text }] };
       } catch (err) {
         const text = `Error fetching open PRs: ${err instanceof Error ? err.message : String(err)}`;
@@ -161,14 +177,15 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
     async (args) => {
       const { repo } = args as { repo?: string };
       try {
-        const issues = await dataSource.getOpenIssues(repo);
+        const unreadable: string[] = [];
+        const issues = await dataSource.getOpenIssues(repo, (repos) => unreadable.push(...repos));
         if (issues.length === 0) {
-          const text = `No open issues found${repo ? ` in ${repo}` : ""}.` + stalenessLine();
+          const text = unreadableNote(unreadable) + `No open issues found${repo ? ` in ${repo}` : ""}.` + stalenessLine();
           return { content: [{ type: "text" as const, text }] };
         }
         const header = `Open Issues (${issues.length})${repo ? ` — ${repo}` : ""}`;
         const body = issues.map((issue, i) => formatIssue(issue, i)).join("\n\n");
-        const text = `${header}\n${"─".repeat(header.length)}\n\n${body}${stalenessLine()}`;
+        const text = `${unreadableNote(unreadable)}${header}\n${"─".repeat(header.length)}\n\n${body}${stalenessLine()}`;
         return { content: [{ type: "text" as const, text }] };
       } catch (err) {
         const text = `Error fetching open issues: ${err instanceof Error ? err.message : String(err)}`;
@@ -194,14 +211,15 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
           const text = "GitHub Actions monitoring is disabled in the dashboard. Enable it in Settings to track workflow runs." + stalenessLine();
           return { content: [{ type: "text" as const, text }] };
         }
-        const runs = await dataSource.getFailingActions(repo);
+        const unreadable: string[] = [];
+        const runs = await dataSource.getFailingActions(repo, (repos) => unreadable.push(...repos));
         if (runs.length === 0) {
-          const text = `No failing or in-progress workflow runs found${repo ? ` in ${repo}` : ""}.` + stalenessLine();
+          const text = unreadableNote(unreadable) + `No failing or in-progress workflow runs found${repo ? ` in ${repo}` : ""}.` + stalenessLine();
           return { content: [{ type: "text" as const, text }] };
         }
         const header = `Failing/In-Progress Actions (${runs.length})${repo ? ` — ${repo}` : ""}`;
         const body = runs.map((run, i) => formatRun(run, i)).join("\n\n");
-        const text = `${header}\n${"─".repeat(header.length)}\n\n${body}${stalenessLine()}`;
+        const text = `${unreadableNote(unreadable)}${header}\n${"─".repeat(header.length)}\n\n${body}${stalenessLine()}`;
         return { content: [{ type: "text" as const, text }] };
       } catch (err) {
         const text = `Error fetching workflow runs: ${err instanceof Error ? err.message : String(err)}`;
@@ -225,7 +243,7 @@ export function registerTools(server: McpServer, dataSource: DataSource): void {
       try {
         const pr = await dataSource.getPRDetails(repo, number);
         if (!pr) {
-          const text = `Pull request #${number} not found in ${repo}.`;
+          const text = `Pull request #${number} not found in ${repo}. It may not exist, the repository may not be accessible, or the connected dashboard may not have it loaded.`;
           return { content: [{ type: "text" as const, text }] };
         }
         const header = `PR #${pr.number}: ${pr.title}`;

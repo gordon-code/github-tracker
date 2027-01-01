@@ -1,9 +1,11 @@
 // ── Data source abstractions ──────────────────────────────────────────────────
-// Defines the DataSource interface plus two concrete implementations:
+// Defines the DataSource interface plus its implementations:
 //   OctokitDataSource — fetches directly from GitHub REST API
 //   WebSocketDataSource — forwards requests to the SPA via WebSocket relay
 //   CompositeDataSource — tries WebSocket first, falls back to Octokit
+//   createUnavailableDataSource — stands in for Octokit when GITHUB_TOKEN is not set
 
+import { z } from "zod";
 import { VALID_REPO_NAME } from "../../src/shared/validation.js";
 import { METHODS } from "../../src/shared/protocol.js";
 import type {
@@ -41,11 +43,19 @@ export function clearCachedConfig(): void {
 
 // ── DataSource interface ──────────────────────────────────────────────────────
 
+/**
+ * Receives the full names of repositories GitHub reports as missing or forbidden
+ * when the rest of the answer is still valid. Passing it opts in to a partial
+ * answer, which the caller must label as such; without it, any failed request rejects.
+ */
+export type OnUnreadableRepos = (repos: string[]) => void;
+
 export interface DataSource {
-  getDashboardSummary(scope: string): Promise<DashboardSummary>;
-  getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]>;
-  getOpenIssues(repo?: string): Promise<Issue[]>;
-  getFailingActions(repo?: string): Promise<WorkflowRun[]>;
+  /** `failingRunCount` is also null when no repository's workflow runs could be read. */
+  getDashboardSummary(scope: string, onUnreadable?: OnUnreadableRepos): Promise<DashboardSummary>;
+  getOpenPRs(repo?: string, status?: string, onUnreadable?: OnUnreadableRepos): Promise<PullRequest[]>;
+  getOpenIssues(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<Issue[]>;
+  getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]>;
   getPRDetails(repo: string, number: number): Promise<PullRequest | null>;
   getRateLimit(): Promise<RateLimitInfo>;
   getConfig(): Promise<CachedConfig | null>;
@@ -89,12 +99,143 @@ function resolveRepos(repo?: string): RepoRef[] {
   return _cachedConfig.selectedRepos;
 }
 
+const SearchResponseSchema = z.object({ items: z.array(z.custom<SearchItem>()) });
+const WorkflowRunsResponseSchema = z.object({ workflow_runs: z.array(z.custom<WorkflowRunRaw>()) });
+const TotalCountSchema = z.object({ total_count: z.number() });
+// An empty login would produce a broken "involves:" query.
+const UserResponseSchema = z.object({ login: z.string().min(1) });
+const PullRequestResponseSchema = z.object({
+  number: z.number(),
+  title: z.string(),
+  state: z.string(),
+  head: z.object({ sha: z.string(), ref: z.string() }),
+  base: z.object({ ref: z.string() }),
+});
+const RateLimitResponseSchema = z.object({
+  rate: z.object({ limit: z.number(), remaining: z.number(), reset: z.number() }),
+});
+
+/**
+ * Checks the fields a tool can't answer without. Octokit also hands through successful responses that
+ * were cut off or didn't come from GitHub, which would otherwise read as "no results".
+ */
+function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
+  const result = schema.safeParse(data);
+  if (!result.success) throw new Error("Unexpected response from GitHub: incomplete, or not from its API");
+  return result.data;
+}
+
+function sum(numbers: number[]): number {
+  return numbers.reduce((total, n) => total + n, 0);
+}
+
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let i = 0; i < arr.length; i += size) {
     chunks.push(arr.slice(i, i + size));
   }
   return chunks;
+}
+
+// GitHub rejects search URLs of about 8,000 characters; the rest of the URL needs a few hundred.
+const MAX_REPO_FILTER_LENGTH = 6000;
+
+function repoFilter(repos: RepoRef[]): string {
+  return repos.map((r) => `repo:${r.fullName}`).join("+");
+}
+
+/** Splits repositories into as few groups as fit into one search URL each. */
+function chunkBySearchLength(repos: RepoRef[]): RepoRef[][] {
+  const chunks: RepoRef[][] = [];
+  let length = Infinity;
+  for (const repo of repos) {
+    const added = encodeURIComponent(`+${repoFilter([repo])}`).length;
+    if (length + added > MAX_REPO_FILTER_LENGTH) {
+      chunks.push([]);
+      length = 0;
+    }
+    chunks[chunks.length - 1].push(repo);
+    length += added;
+  }
+  return chunks;
+}
+
+const MAX_LISTED_FAILURES = 3;
+const MAX_LISTED_REPOS_IN_BATCH = 3;
+
+/**
+ * True when an error concerns only the requested repositories (deleted, or no
+ * access), so other repositories can still be answered. Rate limits, outages and
+ * bad credentials affect every request and return false.
+ */
+function isRepoUnreadable(reason: unknown): boolean {
+  if (!(reason instanceof Error)) return false;
+  const { status, message, response } = reason as Error & {
+    status?: number;
+    response?: { headers?: Record<string, string | undefined> };
+  };
+  if (status === 404 || status === 451) return true;
+  if (status === 403) {
+    const headers = response?.headers ?? {};
+    return !/rate limit/i.test(message) && headers["x-ratelimit-remaining"] !== "0" && !headers["retry-after"];
+  }
+  // Search's "cannot be searched" 422 means it can read none of the listed repositories.
+  // Other 422s, such as an invalid query, are not about access.
+  return status === 422 && /cannot be searched/i.test(message);
+}
+
+/**
+ * Returns all fulfilled values, or throws if any request was rejected, so a partial
+ * result is never mistaken for a complete one. With `onUnreadable`, if the only
+ * failures are unreadable repositories and something else succeeded, reports those
+ * repositories and returns the rest. With `allowNone`, nothing else has to succeed:
+ * the result may then be empty.
+ * `requests[i]` describes `settled[i]`; every failure is also logged to stderr.
+ */
+function unwrapPerRepo<T>(
+  context: string,
+  settled: PromiseSettledResult<T>[],
+  requests: { label: string; repos: RepoRef[] }[],
+  onUnreadable?: OnUnreadableRepos,
+  { allowNone = false } = {}
+): T[] {
+  const values: T[] = [];
+  const fatal: string[] = [];
+  const unreadable: string[] = [];
+  const unreadableRepos = new Set<string>();
+  settled.forEach((result, i) => {
+    if (result.status === "fulfilled") {
+      values.push(result.value);
+      return;
+    }
+    const { label, repos } = requests[i];
+    const failure = `${label}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`;
+    console.error(`[mcp] ${context} error for ${failure}`);
+    if (isRepoUnreadable(result.reason)) {
+      unreadable.push(failure);
+      repos.forEach((r) => unreadableRepos.add(r.fullName));
+    } else {
+      fatal.push(failure);
+    }
+  });
+  // Fatal failures come first, so that unreadable repositories can't crowd out the real cause.
+  const failures = [...fatal, ...unreadable];
+  if (failures.length === 0) return values;
+  if (!onUnreadable || fatal.length > 0 || (values.length === 0 && !allowNone)) {
+    const listed = failures.slice(0, MAX_LISTED_FAILURES).join("; ");
+    const more = failures.length > MAX_LISTED_FAILURES ? ` (and ${failures.length - MAX_LISTED_FAILURES} more)` : "";
+    throw new Error(`${failures.length} of ${settled.length} GitHub API requests failed: ${listed}${more}`);
+  }
+  onUnreadable([...unreadableRepos]);
+  return values;
+}
+
+function describeBatch(batch: RepoRef[]): { label: string; repos: RepoRef[] } {
+  const listed = batch.slice(0, MAX_LISTED_REPOS_IN_BATCH).map((r) => r.fullName).join(", ");
+  const more = batch.length > MAX_LISTED_REPOS_IN_BATCH
+    ? ` (+${batch.length - MAX_LISTED_REPOS_IN_BATCH} more)`
+    : "";
+  return { label: `${listed}${more}`, repos: batch };
 }
 
 function repoFullNameFromUrl(repositoryUrl: string): string {
@@ -239,17 +380,15 @@ export class OctokitDataSource implements DataSource {
   private async getLogin(): Promise<string> {
     if (this._login) return this._login;
     const { data } = await this.octokit.request("GET /user");
-    const login = (data as { login: string }).login;
-    // Must throw — an empty login produces a broken "involves:" query string
-    if (!login) throw new Error("Could not determine authenticated user login from GET /user");
+    const { login } = parseResponse(UserResponseSchema, data);
     this._login = login;
     return this._login;
   }
 
-  async getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]> {
-    const login = await this.getLogin();
+  async getOpenPRs(repo?: string, status?: string, onUnreadable?: OnUnreadableRepos): Promise<PullRequest[]> {
     const repos = resolveRepos(repo);
-    const results: PullRequest[] = [];
+    if (repos.length === 0) return [];
+    const login = await this.getLogin();
 
     // For needs_review, use review-requested: qualifier — REST search lacks reviewDecision data,
     // so post-filtering on reviewDecision would always return empty.
@@ -262,10 +401,9 @@ export class OctokitDataSource implements DataSource {
 
     const batchResults = await Promise.allSettled(
       batches.map((batch) => {
-        const repoFilter = batch.map((r) => `repo:${r.owner}/${r.name}`).join("+");
-        const q = `is:pr+is:open+archived:false+${userQualifier}+${repoFilter}`;
+        const q = `is:pr+is:open+archived:false+${userQualifier}+${repoFilter(batch)}`;
         return this.octokit.request("GET /search/issues", { q, per_page: 100 }).then(({ data }) => {
-          const items = (data as { items: SearchItem[] }).items ?? [];
+          const { items } = parseResponse(SearchResponseSchema, data);
           const prs: PullRequest[] = [];
           for (const item of items) {
             if (item.pull_request !== undefined) {
@@ -278,13 +416,7 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    for (const settled of batchResults) {
-      if (settled.status === "fulfilled") {
-        results.push(...settled.value);
-      } else {
-        console.error("[mcp] getOpenPRs batch error:", settled.reason instanceof Error ? settled.reason.message : String(settled.reason));
-      }
-    }
+    const results = unwrapPerRepo("getOpenPRs", batchResults, batches.map(describeBatch), onUnreadable).flat();
 
     if (status && status !== "all") {
       // needs_review is handled by the search qualifier above — no post-filter needed.
@@ -303,20 +435,19 @@ export class OctokitDataSource implements DataSource {
     return results;
   }
 
-  async getOpenIssues(repo?: string): Promise<Issue[]> {
-    const login = await this.getLogin();
+  async getOpenIssues(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<Issue[]> {
     const repos = resolveRepos(repo);
-    const results: Issue[] = [];
+    if (repos.length === 0) return [];
+    const login = await this.getLogin();
 
     // Batch repos to avoid N+1 REST calls.
     const batches = chunkArray(repos, 20);
 
     const batchResults = await Promise.allSettled(
       batches.map((batch) => {
-        const repoFilter = batch.map((r) => `repo:${r.owner}/${r.name}`).join("+");
-        const q = `is:issue+is:open+archived:false+involves:${login}+${repoFilter}`;
+        const q = `is:issue+is:open+archived:false+involves:${login}+${repoFilter(batch)}`;
         return this.octokit.request("GET /search/issues", { q, per_page: 100 }).then(({ data }) => {
-          const items = (data as { items: SearchItem[] }).items ?? [];
+          const { items } = parseResponse(SearchResponseSchema, data);
           const issues: Issue[] = [];
           for (const item of items) {
             // Filter out PRs from issue search
@@ -330,18 +461,10 @@ export class OctokitDataSource implements DataSource {
       })
     );
 
-    for (const settled of batchResults) {
-      if (settled.status === "fulfilled") {
-        results.push(...settled.value);
-      } else {
-        console.error("[mcp] getOpenIssues batch error:", settled.reason instanceof Error ? settled.reason.message : String(settled.reason));
-      }
-    }
-
-    return results;
+    return unwrapPerRepo("getOpenIssues", batchResults, batches.map(describeBatch), onUnreadable).flat();
   }
 
-  async getFailingActions(repo?: string): Promise<WorkflowRun[]> {
+  async getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]> {
     if (_cachedConfig?.enableActions === false) return [];
     const repos = resolveRepos(repo);
 
@@ -355,24 +478,18 @@ export class OctokitDataSource implements DataSource {
           "GET /repos/{owner}/{repo}/actions/runs",
           { owner: r.owner, repo: r.name, status, per_page: 20 }
         ).then(({ data }) => {
-          const runs = (data as { workflow_runs: WorkflowRunRaw[] }).workflow_runs ?? [];
+          const { workflow_runs: runs } = parseResponse(WorkflowRunsResponseSchema, data);
           return runs.map((run) => mapWorkflowRun(run, r.fullName));
         })
       )
     );
 
-    const results: WorkflowRun[] = [];
-    for (let i = 0; i < settled.length; i++) {
-      const result = settled[i];
-      if (result.status === "fulfilled") {
-        results.push(...result.value);
-      } else {
-        const { r, status } = pairs[i];
-        console.error(`[mcp] getFailingActions error for ${r.fullName} (${status}):`, result.reason instanceof Error ? result.reason.message : String(result.reason));
-      }
-    }
-
-    return results;
+    return unwrapPerRepo(
+      "getFailingActions",
+      settled,
+      pairs.map(({ r, status }) => ({ label: `${r.fullName} (${status})`, repos: [r] })),
+      onUnreadable
+    ).flat();
   }
 
   async getPRDetails(repo: string, number: number): Promise<PullRequest | null> {
@@ -383,6 +500,7 @@ export class OctokitDataSource implements DataSource {
         "GET /repos/{owner}/{repo}/pulls/{pull_number}",
         { owner, repo: name, pull_number: number }
       );
+      parseResponse(PullRequestResponseSchema, data);
       const raw = data as {
         id: number;
         number: number;
@@ -441,7 +559,7 @@ export class OctokitDataSource implements DataSource {
 
   async getRateLimit(): Promise<RateLimitInfo> {
     const { data } = await this.octokit.request("GET /rate_limit");
-    const core = (data as { rate: { limit: number; remaining: number; reset: number } }).rate;
+    const { rate: core } = parseResponse(RateLimitResponseSchema, data);
     return {
       limit: core.limit,
       remaining: core.remaining,
@@ -449,45 +567,49 @@ export class OctokitDataSource implements DataSource {
     };
   }
 
-  async getDashboardSummary(scope: string): Promise<DashboardSummary> {
-    const login = await this.getLogin();
-    const repos = _cachedConfig?.selectedRepos ?? [];
+  async getDashboardSummary(scope: string, onUnreadable?: OnUnreadableRepos): Promise<DashboardSummary> {
+    if (!_cachedConfig) {
+      throw new Error("No repository configuration available. Connect the SPA to send a config_update.");
+    }
+    const { selectedRepos: repos, enableActions: actionsEnabled } = _cachedConfig;
 
-    const actionsEnabled = _cachedConfig?.enableActions !== false;
     if (repos.length === 0) {
       return { openPRCount: 0, openIssueCount: 0, failingRunCount: actionsEnabled ? 0 : null, needsReviewCount: 0, approvedUnmergedCount: 0 };
     }
 
-    const repoFilter = repos.map((r) => `repo:${r.owner}/${r.name}`).join("+");
+    const login = await this.getLogin();
+
     const involvesPart = scope === "involves_me" ? `+involves:${login}` : "";
 
-    let openPRCount = 0;
-    let openIssueCount = 0;
-    let needsReviewCount = 0;
     // REST search lacks reviewDecision data — approved count requires GraphQL (relay path only)
     const approvedUnmergedCount = 0;
 
-    const [prResult, issueResult, reviewResult] = await Promise.allSettled([
-      this.octokit.request("GET /search/issues", { q: `is:pr+is:open+archived:false${involvesPart}+${repoFilter}`, per_page: 1 }),
-      this.octokit.request("GET /search/issues", { q: `is:issue+is:open+archived:false${involvesPart}+${repoFilter}`, per_page: 1 }),
-      this.octokit.request("GET /search/issues", { q: `is:pr+is:open+archived:false+review-requested:${login}+${repoFilter}`, per_page: 1 }),
-    ]);
+    // The searches and the workflow runs can name the same repositories, so report them once.
+    const unreadable = new Set<string>();
+    const collectUnreadable = onUnreadable && ((names: string[]) => names.forEach((name) => unreadable.add(name)));
 
-    if (prResult.status === "fulfilled") {
-      openPRCount = (prResult.value.data as { total_count: number }).total_count;
-    } else {
-      console.error("[mcp] getDashboardSummary PR count error:", prResult.reason instanceof Error ? prResult.reason.message : String(prResult.reason));
-    }
-    if (issueResult.status === "fulfilled") {
-      openIssueCount = (issueResult.value.data as { total_count: number }).total_count;
-    } else {
-      console.error("[mcp] getDashboardSummary issue count error:", issueResult.reason instanceof Error ? issueResult.reason.message : String(issueResult.reason));
-    }
-    if (reviewResult.status === "fulfilled") {
-      needsReviewCount = (reviewResult.value.data as { total_count: number }).total_count;
-    } else {
-      console.error("[mcp] getDashboardSummary review count error:", reviewResult.reason instanceof Error ? reviewResult.reason.message : String(reviewResult.reason));
-    }
+    const chunks = chunkBySearchLength(repos);
+    const counts = [
+      { label: "open PRs", qualifiers: `is:pr+is:open+archived:false${involvesPart}` },
+      { label: "open issues", qualifiers: `is:issue+is:open+archived:false${involvesPart}` },
+      { label: "needs review", qualifiers: `is:pr+is:open+archived:false+review-requested:${login}` },
+    ] as const;
+    const searches = counts.flatMap(({ label, qualifiers }) => chunks.map((chunk) => ({ label, qualifiers, repos: chunk })));
+    const searchResults = await Promise.allSettled(
+      searches.map(async ({ label, qualifiers, repos: chunk }) => {
+        const { data } = await this.octokit.request("GET /search/issues", { q: `${qualifiers}+${repoFilter(chunk)}`, per_page: 1 });
+        return { label, total: parseResponse(TotalCountSchema, data).total_count };
+      })
+    );
+    const readableSearches = unwrapPerRepo("getDashboardSummary", searchResults, searches, collectUnreadable);
+    const sumSearches = (label: (typeof counts)[number]["label"]): number => {
+      const totals = readableSearches.filter((search) => search.label === label).map(({ total }) => total);
+      if (totals.length === 0) throw new Error(`GitHub could not search any tracked repository for ${label}`);
+      return sum(totals);
+    };
+    const openPRCount = sumSearches("open PRs");
+    const openIssueCount = sumSearches("open issues");
+    const needsReviewCount = sumSearches("needs review");
 
     let finalFailingRunCount: number | null = null;
     if (actionsEnabled) {
@@ -495,18 +617,25 @@ export class OctokitDataSource implements DataSource {
         repos.map((r) =>
           this.octokit.request(
             "GET /repos/{owner}/{repo}/actions/runs",
-            { owner: r.owner, repo: r.name, status: "failure", per_page: 5 }
-          )
+            { owner: r.owner, repo: r.name, status: "failure", per_page: 1 }
+          ).then(({ data }) => parseResponse(TotalCountSchema, data).total_count)
         )
       );
-      finalFailingRunCount = 0;
-      for (const settled of failingRunResults) {
-        if (settled.status === "fulfilled") {
-          finalFailingRunCount += (settled.value.data as { total_count: number }).total_count;
-        }
+      // If no runs are readable, e.g. because the token lacks only the Actions permission,
+      // the search counts are still valid.
+      const readable = unwrapPerRepo(
+        "getDashboardSummary",
+        failingRunResults,
+        repos.map((r) => ({ label: r.fullName, repos: [r] })),
+        collectUnreadable,
+        { allowNone: true }
+      );
+      if (readable.length > 0) {
+        finalFailingRunCount = sum(readable);
       }
     }
 
+    if (unreadable.size > 0) onUnreadable?.([...unreadable]);
     return { openPRCount, openIssueCount, failingRunCount: finalFailingRunCount, needsReviewCount, approvedUnmergedCount };
   }
 
@@ -521,6 +650,12 @@ export class OctokitDataSource implements DataSource {
 
 // ── WebSocketDataSource ───────────────────────────────────────────────────────
 // Forwards all calls to the SPA via JSON-RPC over WebSocket relay.
+
+const RelayRateLimitSchema = z.object({
+  limit: z.number(),
+  remaining: z.number(),
+  resetAt: z.string(),
+});
 
 export class WebSocketDataSource implements DataSource {
   async getDashboardSummary(scope: string): Promise<DashboardSummary> {
@@ -549,18 +684,19 @@ export class WebSocketDataSource implements DataSource {
 
   async getRateLimit(): Promise<RateLimitInfo> {
     // SPA relay returns { core: {...}, graphql: {...} } — unwrap the core property.
-    const raw = await sendRelayRequest(METHODS.GET_RATE_LIMIT, {}) as {
-      core?: { limit: number; remaining: number; resetAt: string };
-      limit?: number;
-      remaining?: number;
-      resetAt?: string;
-    };
-    const core = raw.core ?? (raw as { limit: number; remaining: number; resetAt: string });
-    return {
-      limit: core.limit,
-      remaining: core.remaining,
-      resetAt: new Date(core.resetAt),
-    };
+    const raw = await sendRelayRequest(METHODS.GET_RATE_LIMIT, {});
+    const parsed = RelayRateLimitSchema.safeParse(
+      raw && typeof raw === "object" && "core" in raw ? raw.core : raw
+    );
+    if (!parsed.success) {
+      throw new Error("Core rate limit data not available from relay");
+    }
+    const { limit, remaining } = parsed.data;
+    const resetAt = new Date(parsed.data.resetAt);
+    if (Number.isNaN(resetAt.getTime())) {
+      throw new Error("Invalid rate limit resetAt timestamp from relay");
+    }
+    return { limit, remaining, resetAt };
   }
 
   async getConfig(): Promise<CachedConfig | null> {
@@ -609,31 +745,31 @@ export class CompositeDataSource implements DataSource {
     return result;
   }
 
-  async getDashboardSummary(scope: string): Promise<DashboardSummary> {
+  async getDashboardSummary(scope: string, onUnreadable?: OnUnreadableRepos): Promise<DashboardSummary> {
     return this.tryBoth(
       () => this.ws.getDashboardSummary(scope),
-      () => this.octokit.getDashboardSummary(scope)
+      () => this.octokit.getDashboardSummary(scope, onUnreadable)
     );
   }
 
-  async getOpenPRs(repo?: string, status?: string): Promise<PullRequest[]> {
+  async getOpenPRs(repo?: string, status?: string, onUnreadable?: OnUnreadableRepos): Promise<PullRequest[]> {
     return this.tryBoth(
       () => this.ws.getOpenPRs(repo, status),
-      () => this.octokit.getOpenPRs(repo, status)
+      () => this.octokit.getOpenPRs(repo, status, onUnreadable)
     );
   }
 
-  async getOpenIssues(repo?: string): Promise<Issue[]> {
+  async getOpenIssues(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<Issue[]> {
     return this.tryBoth(
       () => this.ws.getOpenIssues(repo),
-      () => this.octokit.getOpenIssues(repo)
+      () => this.octokit.getOpenIssues(repo, onUnreadable)
     );
   }
 
-  async getFailingActions(repo?: string): Promise<WorkflowRun[]> {
+  async getFailingActions(repo?: string, onUnreadable?: OnUnreadableRepos): Promise<WorkflowRun[]> {
     return this.tryBoth(
       () => this.ws.getFailingActions(repo),
-      () => this.octokit.getFailingActions(repo)
+      () => this.octokit.getFailingActions(repo, onUnreadable)
     );
   }
 
@@ -664,4 +800,24 @@ export class CompositeDataSource implements DataSource {
       () => this.octokit.getRepos()
     );
   }
+}
+
+// ── Unavailable data source stub ──────────────────────────────────────────────
+// Used when no GITHUB_TOKEN is set — every data request fails with a clear error.
+
+export function createUnavailableDataSource(): DataSource {
+  const err = () => Promise.reject(new Error(
+    "No GITHUB_TOKEN set, and the SPA relay could not provide this data. " +
+      "Set GITHUB_TOKEN, or check that the dashboard is open and has finished loading."
+  ));
+  return {
+    getDashboardSummary: (): Promise<DashboardSummary> => err(),
+    getOpenPRs: (): Promise<PullRequest[]> => err(),
+    getOpenIssues: (): Promise<Issue[]> => err(),
+    getFailingActions: (): Promise<WorkflowRun[]> => err(),
+    getPRDetails: (): Promise<PullRequest | null> => err(),
+    getRateLimit: (): Promise<RateLimitInfo> => err(),
+    getConfig: () => Promise.resolve(null),
+    getRepos: (): Promise<RepoRef[]> => Promise.resolve([]),
+  };
 }

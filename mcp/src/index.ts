@@ -6,10 +6,9 @@ import {
   OctokitDataSource,
   WebSocketDataSource,
   CompositeDataSource,
+  createUnavailableDataSource,
   setCachedConfig,
 } from "./data-source.js";
-import type { DataSource } from "./data-source.js";
-import type { DashboardSummary, Issue, PullRequest, RateLimitInfo, RepoRef, WorkflowRun } from "../../src/shared/types.js";
 import { registerTools } from "./tools.js";
 import { registerResources } from "./resources.js";
 import { startWebSocketServer, closeWebSocketServer, onNotification } from "./ws-relay.js";
@@ -99,26 +98,6 @@ async function main() {
     const port = process.env.MCP_WS_PORT ?? "9876";
     console.error(`[mcp] WebSocket relay available at ws://127.0.0.1:${port}`);
   }
-}
-
-// ── Unavailable data source stub ──────────────────────────────────────────────
-// Used when no GITHUB_TOKEN is set — all methods throw a clear error.
-
-function createUnavailableDataSource(): DataSource {
-  const err = () => Promise.reject(new Error(
-    "No GITHUB_TOKEN set and SPA relay is not connected. " +
-      "Set GITHUB_TOKEN or open the dashboard to enable data access."
-  ));
-  return {
-    getDashboardSummary: (): Promise<DashboardSummary> => err(),
-    getOpenPRs: (): Promise<PullRequest[]> => err(),
-    getOpenIssues: (): Promise<Issue[]> => err(),
-    getFailingActions: (): Promise<WorkflowRun[]> => err(),
-    getPRDetails: (): Promise<PullRequest | null> => err(),
-    getRateLimit: (): Promise<RateLimitInfo> => err(),
-    getConfig: () => Promise.resolve(null),
-    getRepos: (): Promise<RepoRef[]> => Promise.resolve([]),
-  };
 }
 
 main().catch((error) => {

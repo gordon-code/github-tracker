@@ -14,6 +14,7 @@ import {
 import {
   WebSocketDataSource,
   CompositeDataSource,
+  createUnavailableDataSource,
   setCachedConfig,
 } from "../src/data-source.js";
 import type { DataSource } from "../src/data-source.js";
@@ -358,23 +359,15 @@ describe("Integration: CompositeDataSource fallback", () => {
 
 describe("Integration: Edge cases (no server)", () => {
   it("no GITHUB_TOKEN + no relay → tools return clear error", async () => {
-    const unavailable: DataSource = {
-      getDashboardSummary: () => Promise.reject(new Error(
-        "No GITHUB_TOKEN set and SPA relay is not connected."
-      )),
-      getOpenPRs: () => Promise.reject(new Error("No GITHUB_TOKEN")),
-      getOpenIssues: () => Promise.reject(new Error("No GITHUB_TOKEN")),
-      getFailingActions: () => Promise.reject(new Error("No GITHUB_TOKEN")),
-      getPRDetails: () => Promise.reject(new Error("No GITHUB_TOKEN")),
-      getRateLimit: () => Promise.reject(new Error("No GITHUB_TOKEN")),
-      getConfig: () => Promise.resolve(null),
-      getRepos: () => Promise.resolve([]),
-    };
-
     const wsDs = new WebSocketDataSource();
-    const composite = new CompositeDataSource(wsDs, unavailable);
+    const composite = new CompositeDataSource(wsDs, createUnavailableDataSource());
 
-    await expect(composite.getDashboardSummary("involves_me")).rejects.toThrow(/GITHUB_TOKEN/);
+    await expect(composite.getDashboardSummary("involves_me")).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getOpenPRs()).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getOpenIssues()).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getFailingActions()).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getPRDetails("owner/repo", 1)).rejects.toThrow("No GITHUB_TOKEN");
+    await expect(composite.getRateLimit()).rejects.toThrow("No GITHUB_TOKEN");
     const config = await composite.getConfig();
     expect(config).toBeNull();
     const repos = await composite.getRepos();

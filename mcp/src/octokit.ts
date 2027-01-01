@@ -10,9 +10,45 @@ const GitHubOctokit = Octokit.plugin(throttling, retry, paginateRest);
 
 type GitHubOctokitInstance = InstanceType<typeof GitHubOctokit>;
 
+// ── Error and rate-limit policy ──────────────────────────────────────────────
+
+const MAX_ERROR_MESSAGE_LENGTH = 500;
+
+// Longer waits can outlast an AI client's tool timeout, so the limit is reported instead.
+const MAX_RATE_LIMIT_WAIT_S = 10;
+
+function shouldRetryRateLimit(retryAfter: number, retryCount: number): boolean {
+  return retryCount < 1 && retryAfter <= MAX_RATE_LIMIT_WAIT_S;
+}
+
+/**
+ * Makes an error message safe to show: fetch quotes the Authorization header when
+ * the token contains a line break, and a gateway error carries a whole HTML page.
+ */
+function sanitizeErrorMessage(message: string, token: string): string {
+  const redacted = token ? message.replaceAll(token, "[redacted]") : message;
+  return redacted.length > MAX_ERROR_MESSAGE_LENGTH
+    ? `${redacted.slice(0, MAX_ERROR_MESSAGE_LENGTH)}…`
+    : redacted;
+}
+
+/**
+ * An error response with an empty body has no message. Neither does a connection that every
+ * address of a host refuses; the reason is then only in the code of the nested cause.
+ */
+function describeEmptyError(error: Error): string {
+  const response = (error as { response?: { status: number } }).response;
+  if (response) return `HTTP ${response.status} without an error message`;
+  const code = (error.cause as { cause?: { code?: string } } | undefined)?.cause?.code;
+  return code ? `Network error (${code})` : "Network error";
+}
+
 // ── Client factory ───────────────────────────────────────────────────────────
 
-export function createOctokitClient(token: string): GitHubOctokitInstance {
+export function createOctokitClient(rawToken: string): GitHubOctokitInstance {
+  // Redaction must search for exactly what is sent. @octokit/auth-token strips one such prefix,
+  // so none may remain.
+  const token = rawToken.trim().replace(/^(?:(?:token|bearer)\s+)+/i, "");
   const client = new GitHubOctokit({
     auth: token,
     userAgent: "github-tracker-mcp",
@@ -24,9 +60,9 @@ export function createOctokitClient(token: string): GitHubOctokitInstance {
         retryCount: number
       ) => {
         console.error(
-          `[mcp] Rate limit hit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
+          `[mcp] Rate limit hit for ${options.method} ${options.url}. Resets in ${retryAfter}s.`
         );
-        return retryCount < 1;
+        return shouldRetryRateLimit(retryAfter, retryCount);
       },
       onSecondaryRateLimit: (
         retryAfter: number,
@@ -35,9 +71,9 @@ export function createOctokitClient(token: string): GitHubOctokitInstance {
         retryCount: number
       ) => {
         console.error(
-          `[mcp] Secondary rate limit for ${options.method} ${options.url}. Retry after ${retryAfter}s.`
+          `[mcp] Secondary rate limit for ${options.method} ${options.url}. Resets in ${retryAfter}s.`
         );
-        return retryCount < 1;
+        return shouldRetryRateLimit(retryAfter, retryCount);
       },
     },
     retry: {
@@ -57,6 +93,12 @@ export function createOctokitClient(token: string): GitHubOctokitInstance {
     );
   });
 
+  // Registered last, so it runs after the throttling and retry plugins have read the original error.
+  client.hook.error("request", (error) => {
+    error.message = sanitizeErrorMessage(error.message || describeEmptyError(error), token);
+    throw error;
+  });
+
   return client;
 }
 
@@ -69,7 +111,7 @@ let _instance: GitHubOctokitInstance | null = null;
  */
 export function getOptionalOctokitClient(): GitHubOctokitInstance | null {
   if (_instance) return _instance;
-  const token = process.env.GITHUB_TOKEN;
+  const token = process.env.GITHUB_TOKEN?.trim();
   if (!token) return null;
   _instance = createOctokitClient(token);
   return _instance;

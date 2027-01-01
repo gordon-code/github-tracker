@@ -59,10 +59,21 @@ The relay listens on `ws://127.0.0.1:9876` by default. Override with `MCP_WS_POR
 Without the relay, the MCP server uses REST search which lacks some GraphQL-sourced fields. This affects:
 
 - `get_open_prs` — `status=failing` and `status=approved` filters return empty results (REST search lacks check status and review decision data). `status=needs_review` works correctly via the `review-requested:` search qualifier.
+- `get_open_prs` and `get_open_issues` read at most 100 results per 20 repositories, and `get_failing_actions` at most 20 runs per repository and status. Longer lists are cut without a note.
+- Unless you pass `repo`, only the repositories selected in the dashboard are read, not its upstream repositories.
 - `get_dashboard_summary` — `approvedUnmergedCount` is always 0; `scope` parameter works as expected
 - `get_dashboard_summary` — when the relay IS connected, `scope` is ignored (the relay always reflects the dashboard's current data set)
 
 For full filter accuracy for `failing` and `approved` statuses, use the WebSocket relay.
+
+### Failed requests in direct API mode
+
+- The list of tracked repositories comes from the dashboard. Until a dashboard has connected since the server started, `get_dashboard_summary` returns an error, and so do `get_open_prs`, `get_open_issues` and `get_failing_actions` without `repo`.
+- A rate limit, an outage, a network error, a broken response or a rejected token makes the whole tool call fail with an error, never with empty lists or zero counts.
+- If only some tracked repositories can't be read (deleted, or the token has no access), the tool answers for the rest and starts with an `INCOMPLETE` note that names them (at most 20). If none can be read, the tool returns an error; only `get_dashboard_summary` still answers, without a failing-run count, when workflow runs are all it can't read.
+- `get_pr_details` usually can't tell a missing pull request from a repository it can't read, because GitHub answers 404 to both.
+- GitHub search silently leaves out unreadable repositories when it can read at least one other in the same query (up to 20 repositories for `get_open_prs` and `get_open_issues`, usually all of them for `get_dashboard_summary`). `get_open_prs` and `get_open_issues` can't detect that case; `get_dashboard_summary` detects it only through the workflow runs, when Actions monitoring is enabled. A renamed or transferred repository still tracked under its old name goes unnoticed there too, because GitHub redirects the workflow-run request.
+- If a search takes too long, GitHub can return only the matches found so far. The tools don't detect that either.
 
 ## Full documentation
 

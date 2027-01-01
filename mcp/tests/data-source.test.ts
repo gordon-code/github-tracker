@@ -236,16 +236,6 @@ describe("OctokitDataSource", () => {
       }
     });
 
-    it("returns empty array when config has no repos and no explicit repo", async () => {
-      // setCachedConfig with empty selectedRepos → resolveRepos returns []
-      setCachedConfig({ selectedRepos: [], trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true });
-      const responses = new Map([["GET /user", makeUserResponse()]]);
-      const octokit = makeMockOctokit(responses);
-      const ds = new OctokitDataSource(octokit);
-      const prs = await ds.getOpenPRs();
-      expect(prs).toEqual([]);
-    });
-
     it("throws descriptive error when _cachedConfig is null and no explicit repo", async () => {
       clearCachedConfig();
       const octokit = makeMockOctokit(new Map([["GET /user", makeUserResponse()]]));
@@ -253,6 +243,7 @@ describe("OctokitDataSource", () => {
       await expect(ds.getOpenPRs()).rejects.toThrow(
         "No repository configuration available"
       );
+      expect(octokit.request).not.toHaveBeenCalled();
     });
 
     it("rejects invalid repo format", async () => {
@@ -433,6 +424,14 @@ describe("OctokitDataSource", () => {
         q: expect.stringContaining("repo:testorg/testrepo"),
       }));
     });
+
+    it("throws without calling GET /user when no config and no explicit repo", async () => {
+      clearCachedConfig();
+      const request = vi.fn();
+      const ds = new OctokitDataSource({ request });
+      await expect(ds.getOpenIssues()).rejects.toThrow("No repository configuration available");
+      expect(request).not.toHaveBeenCalled();
+    });
   });
 
   describe("getFailingActions", () => {
@@ -481,6 +480,14 @@ describe("OctokitDataSource", () => {
       const ds = new OctokitDataSource({ request: requestMock });
       const runs = await ds.getFailingActions();
       expect(runs).toEqual([]);
+      expect(requestMock).not.toHaveBeenCalled();
+    });
+
+    it("throws when no config and no explicit repo", async () => {
+      clearCachedConfig();
+      const requestMock = vi.fn();
+      const ds = new OctokitDataSource({ request: requestMock });
+      await expect(ds.getFailingActions()).rejects.toThrow("No repository configuration available");
       expect(requestMock).not.toHaveBeenCalled();
     });
   });
@@ -543,22 +550,17 @@ describe("OctokitDataSource", () => {
       expect(rl.resetAt).toBeInstanceOf(Date);
       expect(rl.resetAt.getTime()).toBe(resetEpoch * 1000);
     });
+
+    it("propagates API errors", async () => {
+      const octokit = {
+        request: vi.fn().mockRejectedValue(Object.assign(new Error("API rate limit exceeded"), { status: 429 })),
+      };
+      const ds = new OctokitDataSource(octokit);
+      await expect(ds.getRateLimit()).rejects.toThrow("API rate limit exceeded");
+    });
   });
 
   describe("getDashboardSummary", () => {
-    it("returns zero counts when no repos are configured", async () => {
-      setCachedConfig({ selectedRepos: [], trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true });
-      const octokit = makeMockOctokit(new Map([["GET /user", makeUserResponse()]]));
-      const ds = new OctokitDataSource(octokit);
-      const summary = await ds.getDashboardSummary("involves_me");
-
-      expect(summary.openPRCount).toBe(0);
-      expect(summary.openIssueCount).toBe(0);
-      expect(summary.failingRunCount).toBe(0);
-      expect(summary.needsReviewCount).toBe(0);
-      expect(summary.approvedUnmergedCount).toBe(0);
-    });
-
     it("returns failingRunCount=null in early return when no repos and enableActions is false", async () => {
       setCachedConfig({ selectedRepos: [], trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: false });
       const octokit = makeMockOctokit(new Map([["GET /user", makeUserResponse()]]));
@@ -583,11 +585,11 @@ describe("OctokitDataSource", () => {
       const searchCalls = requestMock.mock.calls.filter(
         ([route]) => route === "GET /search/issues"
       );
-      const prCall = searchCalls.find(([, params]) =>
-        typeof params?.q === "string" && (params.q).includes("is:pr")
-      );
-      expect(prCall).toBeDefined();
-      expect(prCall![1]?.q).toContain("involves:testuser");
+      const [prs, issues, review] = searchCalls.map(([, params]) => params?.q);
+      expect(prs).toMatch(/^is:pr\+.*\+involves:testuser\+/);
+      expect(issues).toMatch(/^is:issue\+.*\+involves:testuser\+/);
+      expect(review).toMatch(/^is:pr\+.*\+review-requested:testuser\+/);
+      expect(review).not.toContain("involves:");
     });
 
     it("constructs all-scope query without involves filter", async () => {
@@ -604,12 +606,8 @@ describe("OctokitDataSource", () => {
       const searchCalls = requestMock.mock.calls.filter(
         ([route]) => route === "GET /search/issues"
       );
-      const prCall = searchCalls.find(([, params]) =>
-        typeof params?.q === "string" && (params.q).includes("is:pr") &&
-        !(params.q).includes("review-requested")
-      );
-      expect(prCall).toBeDefined();
-      expect(prCall![1]?.q).not.toContain("involves:");
+      expect(searchCalls).toHaveLength(3);
+      for (const [, params] of searchCalls) expect(params?.q).not.toContain("involves:");
     });
 
     it("returns failingRunCount=null and skips actions API when enableActions is false", async () => {
@@ -634,6 +632,355 @@ describe("OctokitDataSource", () => {
         ([route]) => route === "GET /repos/{owner}/{repo}/actions/runs"
       );
       expect(actionsCalls).toHaveLength(0);
+    });
+  });
+
+  describe("API and config failures", () => {
+    const RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs";
+    function setRepos(count: number) {
+      setCachedConfig({
+        selectedRepos: Array.from({ length: count }, (_, i) => ({
+          owner: "owner", name: `repo${i}`, fullName: `owner/repo${i}`,
+        })),
+        trackedUsers: [],
+        upstreamRepos: [],
+        monitoredRepos: [],
+        enableActions: true,
+      });
+    }
+
+    // Succeeds with one result per request, except where `fail` returns an error.
+    function makeDs(fail: (route: string, params: Record<string, unknown>) => unknown) {
+      const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+        if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
+        const error = fail(route, params);
+        if (error) throw error;
+        const data = route === RUNS_ROUTE
+          ? makeWorkflowRunsResponse([makeRawRun()])
+          : makeSearchResponse([], 1);
+        return { data, headers: {} };
+      });
+      return new OctokitDataSource({ request });
+    }
+
+    let errorSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    it.each([
+      ["getOpenPRs", (ds: OctokitDataSource) => ds.getOpenPRs(undefined, "all", vi.fn())],
+      ["getOpenIssues", (ds: OctokitDataSource) => ds.getOpenIssues(undefined, vi.fn())],
+      ["getDashboardSummary", (ds: OctokitDataSource) => ds.getDashboardSummary("involves_me", vi.fn())],
+    ])("%s rejects a token GitHub does not accept", async (_name, call) => {
+      const request = vi.fn().mockRejectedValue(Object.assign(new Error("Bad credentials"), { status: 401 }));
+      await expect(call(new OctokitDataSource({ request }))).rejects.toThrow("Bad credentials");
+      expect(request).toHaveBeenCalledExactlyOnceWith("GET /user");
+    });
+
+    it.each(["getOpenPRs", "getOpenIssues"] as const)("%s rejects when only one batch fails", async (method) => {
+      setRepos(21);
+      const ds = makeDs((_route, params) => String(params.q).includes("repo:owner/repo20") && new Error("Bad Gateway"));
+      await expect(ds[method]()).rejects.toThrow(
+        "1 of 2 GitHub API requests failed: owner/repo20: Bad Gateway"
+      );
+    });
+
+    it("getFailingActions rejects when only one request fails", async () => {
+      setRepos(2);
+      const ds = makeDs((_route, params) =>
+        params.repo === "repo1" && params.status === "failure" && new Error("Bad Gateway"));
+      await expect(ds.getFailingActions()).rejects.toThrow(
+        "1 of 4 GitHub API requests failed: owner/repo1 (failure): Bad Gateway"
+      );
+    });
+
+    it.each([
+      ["open PRs", "is:pr+is:open+archived:false+involves:"],
+      ["open issues", "is:issue"],
+      ["needs review", "review-requested:"],
+    ])("getDashboardSummary rejects when only the %s count fails", async (label, qualifier) => {
+      const ds = makeDs((_route, params) => String(params.q).includes(qualifier) && new Error("Bad Gateway"));
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
+        `1 of 3 GitHub API requests failed: ${label}: Bad Gateway`
+      );
+    });
+
+    it("getDashboardSummary rejects when only one repo's failing-run count fails", async () => {
+      setRepos(2);
+      const ds = makeDs((_route, params) => params.repo === "repo1" && new Error("Bad Gateway"));
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
+        "1 of 2 GitHub API requests failed: owner/repo1: Bad Gateway"
+      );
+    });
+
+    it("getDashboardSummary rejects without calling GET /user when configuration is missing", async () => {
+      clearCachedConfig();
+      const request = vi.fn();
+      const ds = new OctokitDataSource({ request });
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(
+        "No repository configuration available"
+      );
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    // 200 repositories with long names need two search URLs per count.
+    const setManyRepos = () => setCachedConfig({
+      selectedRepos: Array.from({ length: 200 }, (_, i) => {
+        const name = `a-rather-long-repository-name-${i}`;
+        return { owner: "owner", name, fullName: `owner/${name}` };
+      }),
+      trackedUsers: [], upstreamRepos: [], monitoredRepos: [], enableActions: true,
+    });
+
+    it("getDashboardSummary splits searches that are too long for one URL and adds up the counts", async () => {
+      setManyRepos();
+      const queries: string[] = [];
+      const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+        if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
+        if (route === RUNS_ROUTE) return { data: { total_count: params.status === "failure" ? 1 : 0 }, headers: {} };
+        const q = String(params.q);
+        queries.push(q);
+        // A different total for each kind of search, so that no count can stand in for another.
+        const total = q.startsWith("is:issue") ? 5 : q.includes("review-requested:") ? 7 : 3;
+        return { data: makeSearchResponse([], total), headers: {} };
+      });
+      await expect(new OctokitDataSource({ request }).getDashboardSummary("involves_me")).resolves.toMatchObject({
+        openPRCount: 6, openIssueCount: 10, needsReviewCount: 14, failingRunCount: 200,
+      });
+      expect(queries).toHaveLength(6);
+      for (const q of queries) expect(encodeURIComponent(q).length).toBeLessThan(6500);
+      const issueRepos = queries.filter((q) => q.startsWith("is:issue")).flatMap((q) => q.match(/repo:\S+?(?=\+|$)/g));
+      expect(issueRepos).toHaveLength(200);
+      expect(new Set(issueRepos).size).toBe(200);
+    });
+
+    it.each([
+      ["cut off", '{"total_count": 3, "items": ['],
+      ["empty", ""],
+      ["binary", new ArrayBuffer(8)],
+      ["JSON without the expected fields", { message: "blocked" }],
+    ])("rejects a successful response that is %s", async (_name, data) => {
+      const request = vi.fn(async (route: string) => ({ data: route === "GET /user" ? makeUserResponse() : data, headers: {} }));
+      const ds = new OctokitDataSource({ request });
+      const unexpected = "Unexpected response from GitHub";
+      await expect(ds.getOpenPRs()).rejects.toThrow(unexpected);
+      await expect(ds.getOpenIssues()).rejects.toThrow(unexpected);
+      await expect(ds.getFailingActions()).rejects.toThrow(unexpected);
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(unexpected);
+      await expect(ds.getPRDetails("owner/repo", 1)).rejects.toThrow(unexpected);
+      await expect(ds.getRateLimit()).rejects.toThrow(unexpected);
+    });
+
+    it.each([["empty", ""], ["JSON without a login", {}], ["an empty login", { login: "" }]])("rejects and searches nothing when GET /user is %s", async (_name, user) => {
+      const request = vi.fn(async (_route: string) => ({ data: user, headers: {} }));
+      const ds = new OctokitDataSource({ request });
+      const unexpected = "Unexpected response from GitHub";
+      await expect(ds.getOpenPRs()).rejects.toThrow(unexpected);
+      await expect(ds.getOpenIssues()).rejects.toThrow(unexpected);
+      await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow(unexpected);
+      expect(new Set(request.mock.calls.map(([route]) => route))).toEqual(new Set(["GET /user"]));
+    });
+
+    it.each(["GET /search/issues", RUNS_ROUTE])("getDashboardSummary rejects when only the response of %s is broken", async (broken) => {
+      const request = vi.fn(async (route: string) => ({
+        data: route === "GET /user" ? makeUserResponse() : route === broken ? "" : makeSearchResponse([], 1), headers: {},
+      }));
+      await expect(new OctokitDataSource({ request }).getDashboardSummary("involves_me", vi.fn()))
+        .rejects.toThrow("Unexpected response from GitHub");
+    });
+
+    describe("unreadable repositories", () => {
+      const httpError = (status: number, message: string, headers: Record<string, string> = {}) =>
+        Object.assign(new Error(message), { status, response: { headers } });
+      const SEARCH_422 = httpError(422,
+        'Validation Failed: {"message":"The listed users and repositories cannot be searched either because..."}');
+      const UNREADABLE: [string, Error][] = [
+        ["404", httpError(404, "Not Found")],
+        ["403 without access", httpError(403, "Resource not accessible by personal access token", { "x-ratelimit-remaining": "4999" })],
+        ["451", httpError(451, "Repository access blocked")],
+      ];
+      const FATAL: [string, Error][] = [
+        ["401", httpError(401, "Bad credentials")],
+        ["429", httpError(429, "Too Many Requests")],
+        ["502", httpError(502, "Bad Gateway")],
+        ["403 primary rate limit", httpError(403, "Forbidden", { "x-ratelimit-remaining": "0" })],
+        ["403 secondary rate limit", httpError(403, "You have exceeded a secondary rate limit")],
+        ["403 with retry-after", httpError(403, "Forbidden", { "retry-after": "60" })],
+        ["network error", new TypeError("fetch failed")],
+      ];
+
+      it.each(UNREADABLE)("getFailingActions answers for 39 of 40 repos and names the one with %s", async (_name, error) => {
+        setRepos(40);
+        const onUnreadable = vi.fn();
+        const runs = await makeDs((_route, params) => params.repo === "repo7" && error)
+          .getFailingActions(undefined, onUnreadable);
+        expect(new Set(runs.map((r) => r.repoFullName)).size).toBe(39);
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo7"]);
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(
+          new RegExp(`^\\[mcp\\] getFailingActions error for owner/repo7.*: ${error.message}$`)
+        ));
+      });
+
+      it.each(UNREADABLE)("getDashboardSummary counts 39 of 40 repos and names the one with %s", async (_name, error) => {
+        setRepos(40);
+        const onUnreadable = vi.fn();
+        const summary = await makeDs((_route, params) => params.repo === "repo7" && error)
+          .getDashboardSummary("involves_me", onUnreadable);
+        expect(summary.failingRunCount).toBe(39);
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo7"]);
+      });
+
+      it.each(FATAL)("still rejects when one repo fails with %s", async (_name, error) => {
+        setRepos(2);
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) => params.repo === "repo1" && error);
+        await expect(ds.getFailingActions(undefined, onUnreadable)).rejects.toThrow(error.message);
+        await expect(ds.getDashboardSummary("involves_me", onUnreadable)).rejects.toThrow(error.message);
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("rejects when an unreadable repo is mixed with an outage", async () => {
+        setRepos(3);
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) =>
+          (params.repo === "repo0" && httpError(404, "Not Found")) ||
+          (params.repo === "repo1" && httpError(502, "Bad Gateway")));
+        await expect(ds.getFailingActions(undefined, onUnreadable)).rejects.toThrow("4 of 6 GitHub API requests failed");
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("names a fatal failure before unreadable repos in the error", async () => {
+        setRepos(3);
+        const ds = makeDs((_route, params) => params.repo === "repo2"
+          ? httpError(403, "You have exceeded a secondary rate limit")
+          : httpError(404, "Not Found"));
+        await expect(ds.getFailingActions(undefined, vi.fn())).rejects.toThrow(
+          /^6 of 6 GitHub API requests failed: owner\/repo2 \(in_progress\): You have exceeded a secondary rate limit; /
+        );
+      });
+
+      it("getFailingActions rejects when no repo could be read", async () => {
+        setRepos(2);
+        const onUnreadable = vi.fn();
+        await expect(makeDs(() => httpError(404, "Not Found")).getFailingActions(undefined, onUnreadable))
+          .rejects.toThrow("4 of 4 GitHub API requests failed");
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("getDashboardSummary keeps the search counts when no repo's runs could be read", async () => {
+        setRepos(2);
+        const onUnreadable = vi.fn();
+        const summary = await makeDs((route) => route === RUNS_ROUTE && httpError(403, "Resource not accessible"))
+          .getDashboardSummary("involves_me", onUnreadable);
+        expect(summary).toMatchObject({ openPRCount: 1, openIssueCount: 1, failingRunCount: null });
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo0", "owner/repo1"]);
+        expect(errorSpy).toHaveBeenCalledWith("[mcp] getDashboardSummary error for owner/repo0: Resource not accessible");
+      });
+
+      it.each(["getOpenPRs", "getOpenIssues"] as const)("%s answers without a batch GitHub cannot search", async (method) => {
+        setRepos(21);
+        const onUnreadable = vi.fn();
+        const item = {
+          id: 1, number: 7, title: "Readable", state: "open", html_url: "https://github.com/owner/repo0/issues/7",
+          created_at: "2024-01-10T08:00:00Z", updated_at: "2024-01-10T08:00:00Z", user: null,
+          repository_url: "https://api.github.com/repos/owner/repo0", labels: [], assignees: [],
+          ...(method === "getOpenPRs" ? { pull_request: { merged_at: null } } : {}),
+        };
+        const request = vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+          if (route === "GET /user") return { data: makeUserResponse(), headers: {} };
+          if (String(params.q).includes("repo:owner/repo20")) throw SEARCH_422;
+          return { data: makeSearchResponse([item]), headers: {} };
+        });
+        const ds = new OctokitDataSource({ request });
+        const results = await (method === "getOpenPRs"
+          ? ds.getOpenPRs(undefined, "all", onUnreadable)
+          : ds.getOpenIssues(undefined, onUnreadable));
+        expect(results.map((r) => [r.repoFullName, r.number])).toEqual([["owner/repo0", 7]]);
+        expect(onUnreadable).toHaveBeenCalledExactlyOnceWith(["owner/repo20"]);
+      });
+
+      it("getDashboardSummary names a repo once when both its search and its runs are unreadable", async () => {
+        setManyRepos();
+        const onUnreadable = vi.fn();
+        const last = "a-rather-long-repository-name-199";
+        const summary = await makeDs((_route, params) =>
+          (String(params.q).includes(last) && SEARCH_422) || (params.repo === last && httpError(404, "Not Found")))
+          .getDashboardSummary("involves_me", onUnreadable);
+        expect(summary).toMatchObject({ openPRCount: 1, openIssueCount: 1, needsReviewCount: 1, failingRunCount: 199 });
+        expect(onUnreadable).toHaveBeenCalledOnce();
+        const names = onUnreadable.mock.calls[0][0] as string[];
+        expect(names.filter((name) => name === `owner/${last}`)).toHaveLength(1);
+        // Shares the refused search with the last repo, and its runs are readable.
+        expect(names).toContain("owner/a-rather-long-repository-name-198");
+        expect(new Set(names).size).toBe(names.length);
+      });
+
+      it("getDashboardSummary rejects when GitHub refuses every search for one of the counts", async () => {
+        const onUnreadable = vi.fn();
+        const ds = makeDs((_route, params) => String(params.q).startsWith("is:issue") && SEARCH_422);
+        await expect(ds.getDashboardSummary("involves_me", onUnreadable)).rejects.toThrow("could not search any tracked repository for open issues");
+        expect(onUnreadable).not.toHaveBeenCalled();
+      });
+
+      it("getDashboardSummary names a rate limit even when another search is refused", async () => {
+        const ds = makeDs((_route, params) => String(params.q).startsWith("is:issue")
+          ? httpError(429, "API rate limit exceeded")
+          : SEARCH_422);
+        await expect(ds.getDashboardSummary("involves_me", vi.fn()))
+          .rejects.toThrow("3 of 3 GitHub API requests failed: open issues: API rate limit exceeded; ");
+      });
+
+      it("getOpenPRs rejects on any other 422", async () => {
+        setRepos(21);
+        const ds = makeDs((_route, params) =>
+          String(params.q).includes("repo:owner/repo20") && httpError(422, "Validation Failed: query is too long"));
+        await expect(ds.getOpenPRs(undefined, "all", vi.fn())).rejects.toThrow("query is too long");
+      });
+
+      it("rejects when the caller did not opt in to a partial answer", async () => {
+        setRepos(2);
+        const ds = makeDs((_route, params) => params.repo === "repo1" && httpError(404, "Not Found"));
+        await expect(ds.getFailingActions()).rejects.toThrow("2 of 4 GitHub API requests failed");
+        await expect(ds.getDashboardSummary("involves_me")).rejects.toThrow("1 of 2 GitHub API requests failed");
+
+        const noRuns = makeDs((route) => route === RUNS_ROUTE && httpError(403, "Resource not accessible"));
+        await expect(noRuns.getDashboardSummary("involves_me")).rejects.toThrow("2 of 2 GitHub API requests failed");
+      });
+    });
+
+    it("caps the number of failures listed in the error message and logs all to stderr", async () => {
+      setRepos(5);
+      await expect(makeDs(() => new Error("Bad Gateway")).getFailingActions()).rejects.toThrow(
+        /^10 of 10 GitHub API requests failed: (?:[^;]+; ){2}[^;]+ \(and 7 more\)$/
+      );
+      expect(errorSpy).toHaveBeenCalledTimes(10);
+    });
+
+    it("formats non-Error rejection reasons via String()", async () => {
+      const promise = makeDs(() => "raw failure string").getOpenPRs();
+      await expect(promise).rejects.toThrow("1 of 1 GitHub API requests failed: owner/repo: raw failure string");
+    });
+
+    it("truncates large batch labels in the error message", async () => {
+      setRepos(20);
+      const promise = makeDs(() => new Error("Bad Gateway")).getOpenPRs();
+      await expect(promise).rejects.toThrow(
+        "1 of 1 GitHub API requests failed: owner/repo0, owner/repo1, owner/repo2 (+17 more): Bad Gateway"
+      );
+    });
+
+    it("does not call GET /user when selectedRepos is empty", async () => {
+      setRepos(0);
+      const request = vi.fn().mockRejectedValue(new Error("should not be called"));
+      const ds = new OctokitDataSource({ request });
+      await expect(ds.getDashboardSummary("involves_me")).resolves.toEqual({
+        openPRCount: 0, openIssueCount: 0, failingRunCount: 0, needsReviewCount: 0, approvedUnmergedCount: 0,
+      });
+      await expect(ds.getOpenPRs()).resolves.toEqual([]);
+      await expect(ds.getOpenIssues()).resolves.toEqual([]);
+      expect(request).not.toHaveBeenCalled();
     });
   });
 
@@ -706,6 +1053,28 @@ describe("WebSocketDataSource", () => {
       expect(rl.remaining).toBe(4800);
       expect(rl.resetAt).toBeInstanceOf(Date);
       expect(rl.resetAt.toISOString()).toBe(resetAt);
+    });
+
+    it.each([
+      ["{ core: null, graphql: {...} }", { core: null, graphql: { limit: 5000, remaining: 4900, resetAt: "2024-01-12T16:00:00Z" } }],
+      ["null payload", null],
+      ["empty object", {}],
+      ["non-numeric limit", { core: { limit: "5000", remaining: 4900, resetAt: "2024-01-12T16:00:00Z" } }],
+      ["NaN remaining", { core: { limit: 5000, remaining: Number.NaN, resetAt: "2024-01-12T16:00:00Z" } }],
+      ["non-string resetAt", { core: { limit: 5000, remaining: 4900, resetAt: 1705075200 } }],
+    ])("rejects on malformed relay payload: %s", async (_label, payload) => {
+      _mockSendRequest = vi.fn().mockResolvedValue(payload);
+      const ds = new WebSocketDataSource();
+      await expect(ds.getRateLimit()).rejects.toThrow("Core rate limit data not available from relay");
+    });
+
+    it("rejects when relay returns an invalid resetAt timestamp", async () => {
+      _mockSendRequest = vi.fn().mockResolvedValue({
+        core: { limit: 5000, remaining: 4900, resetAt: "not-a-date" },
+      });
+
+      const ds = new WebSocketDataSource();
+      await expect(ds.getRateLimit()).rejects.toThrow("Invalid rate limit resetAt timestamp from relay");
     });
   });
 });
@@ -805,6 +1174,42 @@ describe("CompositeDataSource", () => {
     const result = await composite.getDashboardSummary("involves_me");
     expect(result).toEqual(expectedSummary);
     expect(octokitDs.getDashboardSummary).toHaveBeenCalled();
+  });
+
+  it("falls back to Octokit for getRateLimit when relay returns { core: null }", async () => {
+    _mockIsConnected = true;
+    const resetAt = new Date("2024-01-12T17:00:00Z");
+    _mockSendRequest = vi.fn().mockResolvedValue({
+      core: null,
+      graphql: { limit: 5000, remaining: 4900, resetAt: resetAt.toISOString() },
+    });
+
+    const expected = { limit: 5000, remaining: 4321, resetAt };
+    const octokitDs = makeOctokitDs({
+      getRateLimit: vi.fn().mockResolvedValue(expected),
+    });
+    const wsDs = new WebSocketDataSource();
+    const composite = new CompositeDataSource(wsDs, octokitDs);
+
+    const result = await composite.getRateLimit();
+    expect(result).toEqual(expected);
+    expect(octokitDs.getRateLimit).toHaveBeenCalled();
+  });
+
+  it("passes onUnreadable to the Octokit fallback", async () => {
+    const octokitDs = makeOctokitDs();
+    const composite = new CompositeDataSource(new WebSocketDataSource(), octokitDs);
+    const onUnreadable = vi.fn();
+
+    await composite.getDashboardSummary("all", onUnreadable);
+    await composite.getOpenPRs("o/r", "draft", onUnreadable);
+    await composite.getOpenIssues("o/r", onUnreadable);
+    await composite.getFailingActions("o/r", onUnreadable);
+
+    expect(octokitDs.getDashboardSummary).toHaveBeenCalledWith("all", onUnreadable);
+    expect(octokitDs.getOpenPRs).toHaveBeenCalledWith("o/r", "draft", onUnreadable);
+    expect(octokitDs.getOpenIssues).toHaveBeenCalledWith("o/r", onUnreadable);
+    expect(octokitDs.getFailingActions).toHaveBeenCalledWith("o/r", onUnreadable);
   });
 
   it("throws when both relay fails and Octokit throws", async () => {
