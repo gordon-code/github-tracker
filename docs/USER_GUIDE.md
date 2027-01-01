@@ -963,6 +963,7 @@ Go to **Settings > Repositories > Manage Repositories**, find the repo, and dese
 
 - If the dashboard is open with the relay enabled, the MCP server uses live dashboard data. Navigate to the Dashboard tab to trigger a data load.
 - If the dashboard is closed, the MCP server falls back to direct API calls using `GITHUB_TOKEN`. REST search lacks check status and review decision data, so PR filters like `failing` and `approved` may return empty results. Use the relay for full filter accuracy.
+- An answer that starts with `INCOMPLETE` names tracked repositories GitHub refused to show. Check whether they were deleted or renamed, and whether the token may read them.
 - The relay snapshot updates on each full refresh (every 5 minutes by default). Hot poll updates are not forwarded to the relay.
 
 **How do I sign out or reset everything?**
