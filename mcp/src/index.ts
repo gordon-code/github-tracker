@@ -19,7 +19,7 @@ import { RepoRefSchema, TrackedUserSchema } from "../../src/shared/schemas.js";
 
 const server = new McpServer({
   name: "github-tracker",
-  version: "0.1.3", // x-release-please-version
+  version: "0.1.4", // x-release-please-version
 });
 
 // ── Config update validation schemas ──────────────────────────────────────────
