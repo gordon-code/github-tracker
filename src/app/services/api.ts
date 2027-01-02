@@ -1,16 +1,17 @@
-import { getClient, cachedRequest, updateGraphqlRateLimit } from "./github";
+import { getClient, cachedRequest, getGraphqlRateLimit, updateGraphqlRateLimit } from "./github";
 import {
   isSecondaryRateLimitError,
   extractRetryAfterSeconds,
   recordSecondaryRateLimit,
   isSecondaryRateLimited,
 } from "../lib/secondary-rate-limit";
-import { isUnauthorizedError, rethrowIfUnauthorized } from "../lib/http-errors";
+import { isPrimaryRateLimitError, isUnauthorizedError, rethrowIfUnauthorized } from "../lib/http-errors";
 import { extractErroredNodeIndices, extractPartialGraphqlData } from "../lib/graphql-partial";
 import { captureException } from "../lib/sentry-facade";
 import { pushNotification, dismissNotificationBySource } from "../lib/errors";
 import { deleteCacheEntry } from "../stores/cache";
 import type { ApiCallSource } from "./api-usage";
+import { TRACKED_ITEMS_CAP, type TrackedItem } from "../../shared/view-schema";
 import type { TrackedUser } from "../stores/config";
 import { VALID_REPO_NAME, VALID_TRACKED_LOGIN, SEARCH_RESULT_CAP, APPROVE_PR_MUTATION, MARK_PR_READY_MUTATION, GITHUB_NODE_ID_RE, GIT_SHA_RE } from "../../shared/validation";
 import { REPO_CAP, PR_ENRICHMENT_NOTIFICATION_SOURCE, PR_ENRICHMENT_DEGRADED_MESSAGE } from "../../shared/types";
@@ -3138,6 +3139,67 @@ function mergeTrackedUserResults(
   }
 }
 
+// Even monitor-all excludes archived repos. Check only missing pins, in at most
+// four batches at the 200-item tracking cap. Never infer closure from a failed lookup.
+export async function fetchClosedPins(
+  pins: readonly TrackedItem[],
+  stillCurrent: () => boolean,
+): Promise<TrackedItem[]> {
+  const client = getClient();
+  if (!client) return [];
+  const candidates = pins.slice(0, TRACKED_ITEMS_CAP).filter((pin) =>
+    VALID_REPO_NAME.test(pin.repoFullName) && pin.number != null &&
+    Number.isInteger(pin.number) && pin.number > 0 && pin.number <= 2_147_483_647, // GraphQL Int
+  );
+  const closed: TrackedItem[] = [];
+  const batchSize = 50;
+  type Response = {
+    [alias: `r${number}`]: { item: { databaseId: number; state: string } | null } | null;
+    rateLimit?: GraphQLRateLimit;
+  };
+  for (let start = 0; start < candidates.length; start += batchSize) {
+    if (start > 0 && !stillCurrent()) break;
+    const quota = getGraphqlRateLimit();
+    if (quota?.remaining === 0 && quota.resetAt.getTime() > Date.now()) break;
+    if (isSecondaryRateLimited("graphql") || getClient() !== client) break;
+    const batch = candidates.slice(start, start + batchSize);
+    const fields = batch.map((pin, index) => {
+      const [owner, repo] = pin.repoFullName.split("/");
+      const field = pin.type === "issue" ? "issue" : "pullRequest";
+      return `r${index}: repository(owner: "${owner}", name: "${repo}") {
+        item: ${field}(number: ${pin.number}) { databaseId state }
+      }`;
+    });
+    const query = `query CheckTrackedItems {
+      ${fields.join("\n")}
+      rateLimit { cost limit remaining resetAt }
+    }`;
+    let data: Partial<Response> | null;
+    try {
+      data = await client.graphql<Response>(query, { request: { retries: 0 } });
+    } catch (err) {
+      if (isSecondaryRateLimitError(err)) {
+        recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
+        break;
+      }
+      if (isUnauthorizedError(err) || isPrimaryRateLimitError(err, extractGraphqlResponseErrors(err) ?? [])) break;
+      // Keep unavailable pins and check independent batches even after a network error.
+      data = extractPartialGraphqlData<Response>(err);
+    }
+    if (!data) continue;
+    if (data.rateLimit) updateGraphqlRateLimit(data.rateLimit);
+    for (const [index, pin] of batch.entries()) {
+      const item = data[`r${index}`]?.item;
+      if (item?.databaseId === pin.id &&
+          (item.state === "CLOSED" || (pin.type === "pullRequest" && item.state === "MERGED"))) {
+        closed.push(pin);
+      }
+    }
+    if (data.rateLimit?.remaining === 0) break;
+  }
+  return closed;
+}
+
 export interface FetchIssuesAndPRsOptions {
   onLightData?: (data: FetchIssuesAndPRsResult) => void;
   trackedUsers?: TrackedUser[];
@@ -3171,9 +3233,9 @@ export async function fetchIssuesAndPullRequests(
   const hasTrackedUsers = (trackedUsers?.length ?? 0) > 0;
 
   // Partition repos into normal (involves: search) and monitored (unfiltered search)
-  const monitoredSet = new Set((monitoredRepos ?? []).map((r) => r.fullName));
-  const normalRepos = repos.filter((r) => !monitoredSet.has(r.fullName));
-  const monitoredReposList = repos.filter((r) => monitoredSet.has(r.fullName));
+  const monitoredSet = new Set((monitoredRepos ?? []).map((r) => r.fullName.toLowerCase()));
+  const normalRepos = repos.filter((r) => !monitoredSet.has(r.fullName.toLowerCase()));
+  const monitoredReposList = repos.filter((r) => monitoredSet.has(r.fullName.toLowerCase()));
 
   // Early exit — if no repos at all, return empty
   if (repos.length === 0) {
@@ -4039,6 +4101,7 @@ export async function discoverUpstreamRepos(
   excludeRepos: Set<string>,
   trackedUsers?: TrackedUser[]
 ): Promise<RepoRef[]> {
+  const excluded = new Set([...excludeRepos].map((name) => name.toLowerCase()));
   const repoNames = new Set<string>();
   const errors: ApiError[] = [];
   const CAP = 100;
@@ -4046,7 +4109,7 @@ export async function discoverUpstreamRepos(
   function extractRepoName(node: { repository?: { nameWithOwner: string } | null }): boolean {
     const name = node.repository?.nameWithOwner;
     if (!name) return false;
-    if (excludeRepos.has(name)) return false;
+    if (excluded.has(name.toLowerCase())) return false;
     repoNames.add(name);
     return true;
   }

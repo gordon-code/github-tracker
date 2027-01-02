@@ -246,7 +246,7 @@ createRoot(() => {
   });
 
   createEffect(() => {
-    const key = (config.monitoredRepos ?? []).map((r) => r.fullName).toSorted().join(",");
+    const key = (config.monitoredRepos ?? []).map((r) => r.fullName.toLowerCase()).toSorted().join(",");
     if (!_monitoredReposMounted) {
       _monitoredReposMounted = true;
       _monitoredReposKey = key;
@@ -265,7 +265,7 @@ createRoot(() => {
   // otherwise notify for every item that already existed in them.
   createEffect(() => {
     const key = [...(config.selectedRepos ?? []), ...(config.upstreamRepos ?? [])]
-      .map((r) => r.fullName)
+      .map((r) => r.fullName.toLowerCase())
       .toSorted()
       .join(",");
     if (!_repoScopeMounted) {
@@ -326,10 +326,11 @@ export async function fetchAllData(
   // Upstream repos are excluded from workflow runs (Actions not supported there).
   const selectedRepos = config.selectedRepos;
   const upstreamRepos = config.upstreamRepos ?? [];
-  const seenFullNames = new Set<string>(selectedRepos.map((r) => r.fullName));
+  const seenFullNames = new Set<string>(selectedRepos.map((r) => r.fullName.toLowerCase()));
   const combinedRepos = [...selectedRepos];
   for (const repo of upstreamRepos) {
-    if (!seenFullNames.has(repo.fullName)) {
+    if (!seenFullNames.has(repo.fullName.toLowerCase())) {
+      seenFullNames.add(repo.fullName.toLowerCase());
       combinedRepos.push(repo);
     }
   }

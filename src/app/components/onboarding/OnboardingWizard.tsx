@@ -130,9 +130,9 @@ export default function OnboardingWizard() {
                   monitoredRepos={monitoredRepos()}
                   onMonitorToggle={(repo, monitored) => {
                     if (monitored) {
-                      setMonitoredRepos((prev) => prev.some((r) => r.fullName === repo.fullName) ? prev : [...prev, repo]);
+                      setMonitoredRepos((prev) => prev.some((r) => r.fullName.toLowerCase() === repo.fullName.toLowerCase()) ? prev : [...prev, repo]);
                     } else {
-                      setMonitoredRepos((prev) => prev.filter((r) => r.fullName !== repo.fullName));
+                      setMonitoredRepos((prev) => prev.filter((r) => r.fullName.toLowerCase() !== repo.fullName.toLowerCase()));
                     }
                   }}
                 />

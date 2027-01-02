@@ -30,6 +30,8 @@ export interface FieldPersistence {
   init: () => void;
   /** Synchronously commits this tab's pending changes (no-op when there are none). */
   flush: () => void;
+  /** Apply an automatic edit to the latest validated value, without queuing a whole-field replacement. */
+  updateStoredField: <T>(key: string, current: T, update: (latest: T) => T) => void;
   /** Makes the next write replace the whole stored blob, and ignores other tabs' writes until it lands. */
   requestFullOverwrite: () => void;
   /** Writes these keys on the next commit even if they match what this tab last saved. */
@@ -93,6 +95,7 @@ export function createFieldPersistence(options: FieldPersistenceOptions): FieldP
   let baseline: FieldBaseline = toFieldJson(options.snapshot());
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSnapshot: Record<string, unknown> | undefined;
+  let initialized = false;
   let fullOverwritePending = false;
   const forcedKeys = new Set<string>();
   // The first commit after init also repairs keys missing from disk; later commits with nothing
@@ -110,6 +113,35 @@ export function createFieldPersistence(options: FieldPersistenceOptions): FieldP
     }
   }
 
+  function writeToDisk(value: Record<string, unknown>): boolean {
+    try {
+      localStorage.setItem(options.storageKey, JSON.stringify(value));
+      return true;
+    } catch {
+      pushNotification(options.failureSource, options.failureMessage, "warning");
+      return false;
+    }
+  }
+
+  function updateStoredField<T>(key: string, current: T, update: (latest: T) => T): void {
+    if (readOnly()) return;
+    if (!initialized) {
+      options.apply({ [key]: update(current) });
+      return;
+    }
+    // Leave unsaved user edits to the normal writer. A later refresh can retry.
+    if (fullOverwritePending || forcedKeys.has(key) || JSON.stringify(current) !== baseline[key]) return;
+    const stored = readOnDisk();
+    if (!stored || !Object.hasOwn(stored, key)) return;
+    const previous = JSON.stringify(stored[key]);
+    // Preserve object identity when disk agrees with memory (including legacy pins).
+    const next = update(previous === baseline[key] ? current : stored[key] as T);
+    const json = JSON.stringify(next);
+    if (json !== previous && !writeToDisk({ ...stored, [key]: next })) return;
+    baseline[key] = json;
+    options.apply({ [key]: next });
+  }
+
   function commit(snapshot: Record<string, unknown>): void {
     if (readOnly()) return;
     if (!needsRepair && !fullOverwritePending && forcedKeys.size === 0 && !hasPendingFields(snapshot, baseline)) {
@@ -124,14 +156,7 @@ export function createFieldPersistence(options: FieldPersistenceOptions): FieldP
       baseline,
       forcedKeys,
     );
-    if (changed) {
-      try {
-        localStorage.setItem(options.storageKey, JSON.stringify(merged));
-      } catch {
-        pushNotification(options.failureSource, options.failureMessage, "warning");
-        return;
-      }
-    }
+    if (changed && !writeToDisk(merged)) return;
     Object.assign(baseline, writtenFields);
     fullOverwritePending = false;
     forcedKeys.clear();
@@ -157,6 +182,8 @@ export function createFieldPersistence(options: FieldPersistenceOptions): FieldP
   }
 
   function init(): void {
+    initialized = true;
+    onCleanup(() => { initialized = false; });
     fullOverwritePending = false;
     forcedKeys.clear();
     needsRepair = true;
@@ -227,6 +254,7 @@ export function createFieldPersistence(options: FieldPersistenceOptions): FieldP
   return {
     init,
     flush,
+    updateStoredField,
     requestFullOverwrite: () => {
       fullOverwritePending = true;
       forcedKeys.clear();

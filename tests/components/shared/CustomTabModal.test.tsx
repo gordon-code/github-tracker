@@ -225,6 +225,17 @@ describe("CustomTabModal — edit mode", () => {
     expect(toggle.checked).toBe(true);
   });
 
+  it("saves the current repository spelling after a case-only change", () => {
+    const tab = makeTab({ orgScope: [], repoScope: [{ owner: "MyOrg", name: "Repo1", fullName: "MyOrg/Repo1" }] });
+    renderModal(true, tab);
+    fireEvent.click(screen.getByRole("button", { name: /scope/i }));
+    expect(findCheckboxByLabelText("repo1").checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(mockUpdateCustomTab).toHaveBeenCalledWith(tab.id, expect.objectContaining({
+      repoScope: [{ owner: "myorg", name: "repo1", fullName: "myorg/repo1" }],
+    }));
+  });
+
   it("calls updateCustomTab with correct id and updates on save", () => {
     const tab = makeTab({ id: "tab001", name: "Old Name", baseType: "issues" });
     renderModal(true, tab);
@@ -431,6 +442,61 @@ describe("CustomTabModal — scope accordion", () => {
     const arg = mockAddCustomTab.mock.calls[0][0] as CustomTab;
     expect(arg.orgScope).toEqual([]);
     expect(arg.repoScope).toEqual([{ owner: "myorg", name: "repo1", fullName: "myorg/repo1" }]);
+  });
+
+  it.each([1, 2])("shows one checkbox for imported repository spellings and saves the state after click %i", (clicks) => {
+    const repos = [
+      { owner: "TestOrg", name: "TestRepo", fullName: "TestOrg/TestRepo" },
+      { owner: "testorg", name: "testrepo", fullName: "testorg/testrepo" },
+    ];
+    const tab = makeTab();
+    render(() => (
+      <CustomTabModal
+        open={true}
+        onClose={vi.fn()}
+        editingTab={tab}
+        availableOrgs={repos.map((repo) => repo.owner)}
+        availableRepos={repos}
+      />
+    ));
+    fireEvent.click(screen.getByRole("button", { name: /scope/i }));
+    const box = screen.getByRole<HTMLInputElement>("checkbox", { name: /^testrepo$/i });
+    const displayed = repos.find((repo) => repo.name === box.closest("label")?.textContent);
+    for (let i = 0; i < clicks; i++) fireEvent.click(box);
+    expect(box.checked).toBe(clicks === 1);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(mockUpdateCustomTab).toHaveBeenCalledWith(tab.id, expect.objectContaining({
+      repoScope: clicks === 1 ? [displayed] : [],
+    }));
+  });
+
+  it("toggles all repositories of a mixed-case owner as one organisation", () => {
+    render(() => (
+      <CustomTabModal
+        open={true}
+        onClose={vi.fn()}
+        availableOrgs={["Org", "org"]}
+        availableRepos={[
+          { owner: "Org", name: "first", fullName: "Org/first" },
+          { owner: "org", name: "second", fullName: "org/second" },
+        ]}
+      />
+    ));
+    fireEvent.input(screen.getByRole("textbox"), { target: { value: "Mixed case" } });
+    fireEvent.click(screen.getByRole("button", { name: /scope/i }));
+    const [owner] = screen.getAllByRole("checkbox", { name: /^org$/i });
+    const first = screen.getByRole("checkbox", { name: "first" });
+    const second = screen.getByRole("checkbox", { name: "second" });
+    fireEvent.click(second);
+    fireEvent.click(owner);
+    expect((first as HTMLInputElement).disabled).toBe(true);
+    expect((second as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getAllByRole("checkbox", { name: /^org$/i })).toHaveLength(1);
+    fireEvent.click(owner);
+    expect((first as HTMLInputElement).checked).toBe(false);
+    expect((second as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /create/i }));
+    expect(mockAddCustomTab.mock.calls[0][0]).toMatchObject({ orgScope: [], repoScope: [] });
   });
 
   it("deselecting org removes repos from that org cascade", () => {

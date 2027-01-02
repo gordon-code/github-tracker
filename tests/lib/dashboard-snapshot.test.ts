@@ -178,6 +178,7 @@ describe("dashboard-snapshot", () => {
 
   it.each([
     { label: "non-string repos", badScope: { repos: [123], searchKey: "bad", startedAt: 10 } },
+    { label: "missing startedAt", badScope: { repos: ["org/repo"], searchKey: "ok" } },
     { label: "negative startedAt", badScope: { repos: ["org/repo"], searchKey: "ok", startedAt: -1 } },
     { label: "non-finite startedAt", badScope: { repos: ["org/repo"], searchKey: "ok", startedAt: Number.POSITIVE_INFINITY } },
   ])("drops corrupt cleanRefreshScope ($label) and non-boolean fetchHadErrors without discarding the snapshot", async ({ badScope }) => {

@@ -29,6 +29,8 @@ export const JIRA_CUSTOM_ORDER_SCOPE = "assigned" as const;
 export const JIRA_CUSTOM_SORT_FIELD = "custom" as const;
 
 export const TrackedItemSchema = z.object({
+  // Older pins predate per-pin identity.
+  pinId: z.optional(z.string()),
   id: z.number(),
   number: z.optional(z.number()),
   type: z.enum(["issue", "pullRequest", "jiraIssue"]),

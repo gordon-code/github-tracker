@@ -67,6 +67,71 @@ async function gotoSettings(page: Page): Promise<void> {
   await expect(settingsHeading(page)).toBeVisible();
 }
 
+// Drive the real view stores in two Vite tabs, controlling the relative order of
+// the lookup, the debounced write, and the other tab's storage event.
+const viewModule = "/src/app/stores/view.ts";
+type ViewModule = typeof import("../src/app/stores/view");
+
+for (const delayed of ["save", "storage event"]) {
+  test(`pin cleanup preserves another tab's replacement and addition with a delayed ${delayed}`, async ({ context }) => {
+    const { tabA, tabB } = await openTwoTabs(context);
+    if (delayed === "storage event") {
+      await tabA.addInitScript((key) => {
+        window.addEventListener("storage", (event) => {
+          if (event.key === key) event.stopImmediatePropagation();
+        }, { capture: true });
+      }, VIEW_KEY);
+    }
+    await gotoSettings(tabA);
+    const initialPin = {
+      source: "github" as const, type: "issue" as const, repoFullName: TEST_REPO.fullName,
+      id: 41, number: 41, title: "Tracked", addedAt: 1,
+    };
+    await tabA.evaluate(async ({ path, pin }) => {
+      const view: ViewModule = await import(path);
+      view.trackItem(pin);
+      view.trackItem({ ...pin, id: 42, number: 42 });
+      view.flushViewPersistence();
+    }, { path: viewModule, pin: initialPin });
+    await gotoSettings(tabB);
+    await tabA.clock.install();
+    await tabA.clock.pauseAt(new Date(Date.now() + 1000));
+    await tabA.evaluate(async ({ path, delaySave }) => {
+      const view: ViewModule = await import(path);
+      const checked = [...view.viewState.trackedItems];
+      if (checked.length !== 2) throw new Error("Missing initial pins");
+      if (delaySave) view.pruneClosedTrackedItems(checked);
+      else {
+        window.addEventListener("lookup-complete", () => view.pruneClosedTrackedItems(checked), { once: true });
+      }
+    }, { path: viewModule, delaySave: delayed === "save" });
+    const expected = await tabB.evaluate(async ({ path, pin }) => {
+      const view: ViewModule = await import(path);
+      view.untrackItem(pin.id, pin.type);
+      view.trackItem(pin);
+      view.trackItem({ ...pin, id: 43, number: 43 });
+      view.flushViewPersistence();
+      return view.viewState.trackedItems.filter((item) => item.id !== 42).map((item) => item.pinId);
+    }, { path: viewModule, pin: initialPin });
+    expect(expected).toHaveLength(2);
+    await tabA.evaluate(async (path) => {
+      const view: ViewModule = await import(path);
+      window.dispatchEvent(new Event("lookup-complete"));
+      view.flushViewPersistence();
+    }, viewModule);
+    await tabA.clock.runFor(500);
+    await letWritesLand(tabB);
+    const stored = (await readStoredJson(tabB, VIEW_KEY))?.trackedItems as { pinId: string }[];
+    expect(stored.map((item) => item.pinId)).toEqual(expected);
+    for (const tab of [tabA, tabB]) {
+      expect(await tab.evaluate(async (path) => {
+        const view: ViewModule = await import(path);
+        return view.viewState.trackedItems.map((item) => item.pinId);
+      }, viewModule)).toEqual(expected);
+    }
+  });
+}
+
 const html = (page: Page) => page.locator("html");
 const roleFilter = (page: Page) => page.getByRole("button", { name: "Filter by Role" });
 const themeOption = (page: Page, theme: string) => page.getByRole("button", { name: `Theme: ${theme}` });

@@ -316,6 +316,28 @@ describe("initViewPersistence", () => {
     localStorageMock.setItem(VIEW_KEY, JSON.stringify({ ...currentOnDisk(), ...overrides }));
   }
 
+  it("keeps a pin for retry when saving its automatic removal fails", async () => {
+    await withViewPersistence(() => {
+      trackItem({ source: "github", type: "issue", id: 1, number: 1, repoFullName: "org/repo", title: "", addedAt: 1 });
+      flushViewPersistence();
+      const checked = [...viewState.trackedItems];
+      const write = vi.spyOn(localStorageMock, "setItem").mockImplementationOnce(() => {
+        throw new Error("QuotaExceededError");
+      });
+      try {
+        pruneClosedTrackedItems(checked);
+        vi.advanceTimersByTime(500);
+        expect(write).toHaveBeenCalledOnce();
+        expect(viewState.trackedItems).toEqual(checked);
+        expect(currentOnDisk().trackedItems).toEqual(checked);
+        pruneClosedTrackedItems(checked);
+        expect(currentOnDisk().trackedItems).toEqual([]);
+      } finally {
+        write.mockRestore();
+      }
+    });
+  });
+
   it("persists state changes to localStorage via createEffect", async () => {
     await withViewPersistence(async (dispose) => {
       setGlobalFilter("testorg", "testrepo");
@@ -1372,32 +1394,42 @@ describe("tracked items", () => {
   });
 
   describe("pruneClosedTrackedItems", () => {
-    it("removes items whose type:id key is in pruneKeys", () => {
+    it("removes only confirmed pin instances", () => {
       trackItem(item1); // issue:1001
       trackItem(item2); // pullRequest:2002
       trackItem(item3); // issue:3003
-      pruneClosedTrackedItems(new Set(["issue:1001", "issue:3003"]));
+      pruneClosedTrackedItems([viewState.trackedItems[0], viewState.trackedItems[2]]);
       expect(viewState.trackedItems).toHaveLength(1);
       expect(viewState.trackedItems[0].id).toBe(2002);
     });
 
-    it("is a no-op when pruneKeys is empty", () => {
+    it("is a no-op when nothing is confirmed", () => {
       trackItem(item1);
       trackItem(item2);
-      pruneClosedTrackedItems(new Set());
+      pruneClosedTrackedItems([]);
       expect(viewState.trackedItems).toHaveLength(2);
     });
 
-    it("is a no-op when no tracked items match pruneKeys", () => {
+    it("is a no-op when no confirmed pins match", () => {
       trackItem(item1);
-      pruneClosedTrackedItems(new Set(["pullRequest:9999"]));
+      pruneClosedTrackedItems([{ ...item2, id: 9999 }]);
       expect(viewState.trackedItems).toHaveLength(1);
     });
 
-    it("removes all items when all keys match", () => {
+    it("does not reuse the identity of a removed pin", () => {
+      trackItem(item1);
+      const original = viewState.trackedItems[0];
+      untrackItem(item1.id, "issue");
+      trackItem(item1);
+      expect(viewState.trackedItems[0].pinId).not.toBe(original.pinId);
+      pruneClosedTrackedItems([original]);
+      expect(viewState.trackedItems).toHaveLength(1);
+    });
+
+    it("removes all confirmed pins", () => {
       trackItem(item1);
       trackItem(item2);
-      pruneClosedTrackedItems(new Set(["issue:1001", "pullRequest:2002"]));
+      pruneClosedTrackedItems([...viewState.trackedItems]);
       expect(viewState.trackedItems).toHaveLength(0);
     });
   });
@@ -1953,6 +1985,17 @@ describe("applyImportedViewState", () => {
     });
     expect("htmlUrl" in viewState.trackedItems[0]).toBe(false);
     expect("jiraStatus" in viewState.trackedItems[0]).toBe(false);
+  });
+
+  it("assigns a fresh identity when the same pin is imported again", () => {
+    const prefs = { trackedItems: [{ id: 1, type: "issue", repoFullName: "org/repo", pinId: "old", addedAt: 1 }] };
+    applyImportedViewState(prefs);
+    const original = viewState.trackedItems[0];
+    expect(original.pinId).not.toBe("old");
+    applyImportedViewState(prefs);
+    pruneClosedTrackedItems([original]);
+    expect(viewState.trackedItems).toHaveLength(1);
+    expect(viewState.trackedItems[0].pinId).not.toBe(original.pinId);
   });
 
   it("strips htmlUrl and jiraStatus from an imported tracked item, keeping its other fields", () => {

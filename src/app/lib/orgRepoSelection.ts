@@ -1,4 +1,4 @@
-import { createSignal, createEffect, type Accessor } from "solid-js";
+import { createSignal, createEffect, createMemo, type Accessor } from "solid-js";
 import type { RepoRef } from "../services/api";
 
 export interface OrgRepoSelection {
@@ -16,12 +16,20 @@ export interface OrgRepoSelectionOptions {
   getInitialRepos: Accessor<string[]>;
 }
 
+function currentNames(selected: Set<string>, available: string[]): Set<string> {
+  const names = new Map(available.map((name) => [name.toLowerCase(), name]));
+  return new Set([...selected].map((name) => names.get(name.toLowerCase()) ?? name));
+}
+
 // Deselecting an org clears its member repos from the repo selection Set;
 // selecting an org never touches the repo set (OrgRepoCheckboxTree's
 // checked-attribute OR handles display without needing individual repo entries).
 export function createOrgRepoSelection(opts: OrgRepoSelectionOptions): OrgRepoSelection {
-  const [selectedOrgs, setSelectedOrgs] = createSignal<Set<string>>(new Set(opts.getInitialOrgs()));
-  const [selectedRepos, setSelectedRepos] = createSignal<Set<string>>(new Set(opts.getInitialRepos()));
+  const [orgs, setSelectedOrgs] = createSignal(new Set(opts.getInitialOrgs()));
+  const [repos, setSelectedRepos] = createSignal(new Set(opts.getInitialRepos()));
+  // Keep edits when the available list changes, but render and save its current spelling.
+  const selectedOrgs = createMemo(() => currentNames(orgs(), opts.getAvailableRepos().map((r) => r.owner)));
+  const selectedRepos = createMemo(() => currentNames(repos(), opts.getAvailableRepos().map((r) => r.fullName)));
 
   createEffect(() => {
     if (!opts.getOpen()) return;
@@ -30,34 +38,25 @@ export function createOrgRepoSelection(opts: OrgRepoSelectionOptions): OrgRepoSe
   });
 
   function toggleOrg(org: string) {
-    setSelectedOrgs((prev) => {
-      const next = new Set(prev);
-      if (next.has(org)) {
-        next.delete(org);
-        setSelectedRepos((prevRepos) => {
-          const nextRepos = new Set(prevRepos);
-          for (const r of opts.getAvailableRepos()) {
-            if (r.owner === org) nextRepos.delete(r.fullName);
-          }
-          return nextRepos;
-        });
-      } else {
-        next.add(org);
+    const next = new Set(selectedOrgs());
+    const selected = [...next].find((name) => name.toLowerCase() === org.toLowerCase());
+    if (selected !== undefined) {
+      next.delete(selected);
+      const remaining = new Set(selectedRepos());
+      for (const r of opts.getAvailableRepos()) {
+        if (r.owner.toLowerCase() === org.toLowerCase()) remaining.delete(r.fullName);
       }
-      return next;
-    });
+      setSelectedRepos(remaining);
+    } else {
+      next.add(org);
+    }
+    setSelectedOrgs(next);
   }
 
   function toggleRepo(repoFullName: string) {
-    setSelectedRepos((prev) => {
-      const next = new Set(prev);
-      if (next.has(repoFullName)) {
-        next.delete(repoFullName);
-      } else {
-        next.add(repoFullName);
-      }
-      return next;
-    });
+    const next = new Set(selectedRepos());
+    if (!next.delete(repoFullName)) next.add(repoFullName);
+    setSelectedRepos(next);
   }
 
   function buildRepoList(): RepoRef[] {

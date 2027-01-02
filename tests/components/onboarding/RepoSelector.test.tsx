@@ -765,7 +765,8 @@ describe("RepoSelector — upstream discovery", () => {
     });
   });
 
-  it("manual entry: typing owner/repo and clicking Add calls onUpstreamChange", async () => {
+  it("manual entry: stores GitHub's spelling of the repository", async () => {
+    mockRequest.mockResolvedValueOnce({ data: { owner: { login: "Some-Owner" }, name: "Some-Repo", full_name: "Some-Owner/Some-Repo" } });
     const user = userEvent.setup();
     const onUpstreamChange = vi.fn();
 
@@ -789,8 +790,23 @@ describe("RepoSelector — upstream discovery", () => {
     await user.click(screen.getByRole("button", { name: /^Add$/ }));
 
     expect(onUpstreamChange).toHaveBeenCalledWith([
-      { owner: "some-owner", name: "some-repo", fullName: "some-owner/some-repo" },
+      { owner: "Some-Owner", name: "Some-Repo", fullName: "Some-Owner/Some-Repo" },
     ]);
+  });
+
+  it("rejects the former name of an already selected repository", async () => {
+    const user = userEvent.setup();
+    const onUpstreamChange = vi.fn();
+    mockRequest.mockResolvedValueOnce({ data: { owner: { login: "Org" }, name: "Current", full_name: "Org/Current" } });
+    render(() => (
+      <RepoSelector selectedOrgs={["myorg"]} selected={[]} onChange={vi.fn()} showUpstreamDiscovery={true}
+        upstreamRepos={[{ owner: "org", name: "current", fullName: "org/current" }]}
+        onUpstreamChange={onUpstreamChange} />
+    ));
+    await user.type(await screen.findByRole("textbox", { name: /add upstream repo/i }), "org/old");
+    await user.click(screen.getByRole("button", { name: /^Add$/ }));
+    expect(onUpstreamChange).not.toHaveBeenCalled();
+    screen.getByText(/already in upstream/i);
   });
 
   it("manual entry: invalid format (no slash) shows validation error", async () => {

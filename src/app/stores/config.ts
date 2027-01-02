@@ -106,13 +106,13 @@ export const [config, setConfig] = createStore<Config>(loadConfig());
  * availableOrgs/availableRepos props).
  */
 function pruneToSelectedRepos(draft: Config): void {
-  const selectedSet = new Set(draft.selectedRepos.map((r) => r.fullName));
-  draft.monitoredRepos = draft.monitoredRepos.filter((r) => selectedSet.has(r.fullName));
+  const selectedSet = new Set(draft.selectedRepos.map((r) => r.fullName.toLowerCase()));
+  draft.monitoredRepos = draft.monitoredRepos.filter((r) => selectedSet.has(r.fullName.toLowerCase()));
 
   const ownerSet = new Set(draft.selectedRepos.map((r) => r.owner.toLowerCase()));
   draft.customTabs = draft.customTabs.map((tab) => {
     const filteredOrgScope = tab.orgScope.filter((o) => ownerSet.has(o.toLowerCase()));
-    const filteredRepoScope = tab.repoScope.filter((r) => selectedSet.has(r.fullName));
+    const filteredRepoScope = tab.repoScope.filter((r) => selectedSet.has(r.fullName.toLowerCase()));
     if (filteredOrgScope.length === tab.orgScope.length && filteredRepoScope.length === tab.repoScope.length) {
       return tab;
     }
@@ -138,18 +138,19 @@ export function updateConfig(partial: Partial<Config>): void {
 }
 
 export function setMonitoredRepo(repo: z.infer<typeof RepoRefSchema>, monitored: boolean): void {
+  const fullName = repo.fullName.toLowerCase();
   setConfig(
     produce((draft) => {
       if (monitored) {
-        const inSelected = draft.selectedRepos.some((r) => r.fullName === repo.fullName);
+        const inSelected = draft.selectedRepos.some((r) => r.fullName.toLowerCase() === fullName);
         if (!inSelected) return;
         if (draft.monitoredRepos.length >= 10) return;
-        const alreadyMonitored = draft.monitoredRepos.some((r) => r.fullName === repo.fullName);
+        const alreadyMonitored = draft.monitoredRepos.some((r) => r.fullName.toLowerCase() === fullName);
         if (!alreadyMonitored) {
           draft.monitoredRepos.push(repo);
         }
       } else {
-        draft.monitoredRepos = draft.monitoredRepos.filter((r) => r.fullName !== repo.fullName);
+        draft.monitoredRepos = draft.monitoredRepos.filter((r) => r.fullName.toLowerCase() !== fullName);
       }
     })
   );

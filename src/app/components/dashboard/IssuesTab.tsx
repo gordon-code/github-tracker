@@ -56,7 +56,7 @@ export default function IssuesTab(props: IssuesTabProps) {
   );
 
   const monitoredRepoNameSet = createMemo(() =>
-    new Set((props.monitoredRepos ?? []).map(r => r.fullName))
+    new Set((props.monitoredRepos ?? []).map(r => r.fullName.toLowerCase()))
   );
 
   const userLoginLower = createMemo(() => props.userLogin.toLowerCase());
@@ -142,7 +142,7 @@ export default function IssuesTab(props: IssuesTabProps) {
 
       if (tabFilter.user !== "all") {
         // Items from monitored repos bypass the surfacedBy filter (all activity is shown)
-        if (!monitoredRepoNameSet().has(issue.repoFullName)) {
+        if (!monitoredRepoNameSet().has(issue.repoFullName.toLowerCase())) {
           const validUser = !props.allUsers || props.allUsers.some(u => u.login === tabFilter.user);
           if (validUser) {
             const surfacedBy = issue.surfacedBy ?? [userLoginLower()];
@@ -343,7 +343,7 @@ export default function IssuesTab(props: IssuesTabProps) {
                         isHighlighted={highlightedReposIssues().has(repoGroup().repoFullName)}
                         onToggle={() => toggleExpandedRepo(tabKey(), repoGroup().repoFullName)}
                         badges={
-                          <Show when={monitoredRepoNameSet().has(repoGroup().repoFullName)}>
+                          <Show when={monitoredRepoNameSet().has(repoGroup().repoFullName.toLowerCase())}>
                             <Tooltip content="Showing all activity, not just yours" focusable>
                               <span class="badge badge-xs badge-ghost" aria-label="monitoring all activity">Monitoring all</span>
                             </Tooltip>

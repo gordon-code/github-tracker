@@ -1,7 +1,7 @@
 import { updateGraphqlRateLimit, type getClient } from "./github";
 import { isGitHubApiOutage } from "./github-status";
 import { extractPartialGraphqlData } from "../lib/graphql-partial";
-import { isUnauthorizedError } from "../lib/http-errors";
+import { isPrimaryRateLimitError, isUnauthorizedError } from "../lib/http-errors";
 import {
   extractRetryAfterSeconds,
   isSecondaryRateLimitError,
@@ -78,20 +78,6 @@ function graphqlErrors(err: unknown): GraphqlErrorItem[] {
 }
 
 const OPTIONAL_ACTOR_FIELDS = new Set<unknown>(["author", "enqueuer"]);
-
-function isPrimaryRateLimitError(err: unknown, errors: readonly GraphqlErrorItem[]): boolean {
-  if (errors.some((e) => e.type === "RATE_LIMITED")) return true;
-  if (!err || typeof err !== "object") return false;
-  const e = err as {
-    status?: unknown;
-    headers?: Record<string, string | number | undefined>;
-    response?: { status?: unknown; headers?: Record<string, string | number | undefined> };
-  };
-  const status = e.status ?? e.response?.status;
-  if (status !== 403 && status !== 429) return false;
-  const remaining = e.response?.headers?.["x-ratelimit-remaining"] ?? e.headers?.["x-ratelimit-remaining"];
-  return remaining !== undefined && String(remaining) === "0";
-}
 
 /** Sends one query. Resolves with whatever GitHub returned; rejects only on a 401. */
 async function runQuery<T extends RateLimited>(

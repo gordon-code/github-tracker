@@ -973,7 +973,7 @@ describe("fetchIssuesAndPullRequests — monitoredRepos", () => {
     expect(result.pullRequests).toEqual([]);
   });
 
-  it("unfiltered search query does not contain 'involves:'", async () => {
+  it("uses unfiltered search when the monitored repo differs in case", async () => {
     const queriesUsed: string[] = [];
     const octokit = makeOctokit(
       async () => ({ data: {} }),
@@ -994,7 +994,7 @@ describe("fetchIssuesAndPullRequests — monitoredRepos", () => {
       }
     );
 
-    const monitoredRepo = { owner: "org", name: "monitored", fullName: "org/monitored" };
+    const monitoredRepo = { owner: "Org", name: "Monitored", fullName: "Org/Monitored" };
     await fetchIssuesAndPullRequests(
       octokit as never,
       [monitoredRepo],

@@ -55,6 +55,8 @@ interface OrgContentProps {
 }
 
 function OrgContent(props: OrgContentProps) {
+  const isMonitored = (repo: RepoEntry) => props.monitoredSet.has(repo.fullName.toLowerCase());
+
   return (
     <>
       <Show when={props.state.loading}>
@@ -124,21 +126,21 @@ function OrgContent(props: OrgContentProps) {
                           </div>
                         </div>
                       </label>
-                      <Show when={props.isSelected(repo().fullName) && props.onMonitorToggle && !props.upstreamSelectedSet.has(repo().fullName)}>
-                        <Tooltip content={props.monitoredSet.has(repo().fullName) ? "Stop monitoring all activity" : "Monitor all activity"}>
+                      <Show when={props.isSelected(repo().fullName) && props.onMonitorToggle && !props.upstreamSelectedSet.has(repo().fullName.toLowerCase())}>
+                        <Tooltip content={isMonitored(repo()) ? "Stop monitoring all activity" : "Monitor all activity"}>
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              props.onMonitorToggle?.(props.toRepoRef(repo()), !props.monitoredSet.has(repo().fullName));
+                              props.onMonitorToggle?.(props.toRepoRef(repo()), !isMonitored(repo()));
                             }}
                             class="btn btn-ghost btn-sm btn-circle mr-2"
                             classList={{
-                              "text-info": props.monitoredSet.has(repo().fullName),
-                              "text-base-content/20": !props.monitoredSet.has(repo().fullName),
+                              "text-info": isMonitored(repo()),
+                              "text-base-content/20": !isMonitored(repo()),
                             }}
-                            aria-label={props.monitoredSet.has(repo().fullName) ? "Stop monitoring all activity" : "Monitor all activity"}
-                            aria-pressed={props.monitoredSet.has(repo().fullName)}
+                            aria-label={isMonitored(repo()) ? "Stop monitoring all activity" : "Monitor all activity"}
+                            aria-pressed={isMonitored(repo())}
                           >
                             <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width={2} aria-hidden="true">
                               <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
@@ -348,11 +350,11 @@ export default function RepoSelector(props: RepoSelectorProps) {
   // ── Selection helpers ──────────────────────────────────────────────────────
 
   const selectedSet = createMemo(() =>
-    new Set(props.selected.map((r) => r.fullName))
+    new Set(props.selected.map((r) => r.fullName.toLowerCase()))
   );
 
   const monitoredSet = createMemo(() =>
-    new Set((props.monitoredRepos ?? []).map((r) => r.fullName))
+    new Set((props.monitoredRepos ?? []).map((r) => r.fullName.toLowerCase()))
   );
 
   // Plain let — not signals; mutating a signal inside createMemo causes infinite re-evaluation.
@@ -445,7 +447,7 @@ export default function RepoSelector(props: RepoSelectorProps) {
       );
       props.onChange(pruned);
       for (const r of removed) {
-        if (monitoredSet().has(r.fullName)) {
+        if (monitoredSet().has(r.fullName.toLowerCase())) {
           props.onMonitorToggle?.(r, false);
         }
       }
@@ -457,12 +459,12 @@ export default function RepoSelector(props: RepoSelectorProps) {
   }
 
   function isSelected(fullName: string) {
-    return selectedSet().has(fullName);
+    return selectedSet().has(fullName.toLowerCase());
   }
 
   function toggleRepo(repo: RepoEntry) {
     if (isSelected(repo.fullName)) {
-      props.onChange(props.selected.filter((r) => r.fullName !== repo.fullName));
+      props.onChange(props.selected.filter((r) => r.fullName.toLowerCase() !== repo.fullName.toLowerCase()));
     } else {
       props.onChange([...props.selected, toRepoRef(repo)]);
     }
@@ -486,23 +488,23 @@ export default function RepoSelector(props: RepoSelectorProps) {
 
   function selectAllInOrg(state: OrgRepoState) {
     const visible = filteredReposForOrg(state);
-    const current = new Map(props.selected.map((r) => [r.fullName, r]));
-    for (const repo of visible) current.set(repo.fullName, toRepoRef(repo));
+    const current = new Map(props.selected.map((r) => [r.fullName.toLowerCase(), r]));
+    for (const repo of visible) current.set(repo.fullName.toLowerCase(), toRepoRef(repo));
     props.onChange([...current.values()]);
   }
 
   function deselectAllInOrg(state: OrgRepoState) {
-    const visible = new Set(filteredReposForOrg(state).map((r) => r.fullName));
-    props.onChange(props.selected.filter((r) => !visible.has(r.fullName)));
+    const visible = new Set(filteredReposForOrg(state).map((r) => r.fullName.toLowerCase()));
+    props.onChange(props.selected.filter((r) => !visible.has(r.fullName.toLowerCase())));
   }
 
   // ── Global select/deselect all ────────────────────────────────────────────
 
   function selectAll() {
-    const current = new Map(props.selected.map((r) => [r.fullName, r]));
+    const current = new Map(props.selected.map((r) => [r.fullName.toLowerCase(), r]));
     for (const state of orgStates()) {
       for (const repo of filteredReposForOrg(state)) {
-        current.set(repo.fullName, toRepoRef(repo));
+        current.set(repo.fullName.toLowerCase(), toRepoRef(repo));
       }
     }
     props.onChange([...current.values()]);
@@ -510,28 +512,38 @@ export default function RepoSelector(props: RepoSelectorProps) {
 
   function deselectAll() {
     const allVisible = new Set(
-      orgStates().flatMap((s) => filteredReposForOrg(s).map((r) => r.fullName))
+      orgStates().flatMap((s) => filteredReposForOrg(s).map((r) => r.fullName.toLowerCase()))
     );
-    props.onChange(props.selected.filter((r) => !allVisible.has(r.fullName)));
+    props.onChange(props.selected.filter((r) => !allVisible.has(r.fullName.toLowerCase())));
   }
 
   // ── Upstream selection helpers ────────────────────────────────────────────
 
   const upstreamSelectedSet = createMemo(() =>
-    new Set((props.upstreamRepos ?? []).map((r) => r.fullName))
+    new Set((props.upstreamRepos ?? []).map((r) => r.fullName.toLowerCase()))
   );
 
   function isUpstreamSelected(fullName: string) {
-    return upstreamSelectedSet().has(fullName);
+    return upstreamSelectedSet().has(fullName.toLowerCase());
   }
 
   function toggleUpstreamRepo(repo: RepoRef) {
     const current = props.upstreamRepos ?? [];
     if (isUpstreamSelected(repo.fullName)) {
-      props.onUpstreamChange?.(current.filter((r) => r.fullName !== repo.fullName));
+      props.onUpstreamChange?.(current.filter((r) => r.fullName.toLowerCase() !== repo.fullName.toLowerCase()));
     } else {
       props.onUpstreamChange?.([...current, repo]);
     }
+  }
+
+  function duplicateError(name: string): string | null {
+    const fullName = name.toLowerCase();
+    if (selectedSet().has(fullName)) return "Already in your selected repositories";
+    if (upstreamSelectedSet().has(fullName)) return "Already in upstream repositories";
+    if (discoveredRepos().some((r) => r.fullName.toLowerCase() === fullName)) {
+      return "Already discovered — select it from the list below";
+    }
+    return null;
   }
 
   async function handleManualAdd() {
@@ -542,19 +554,9 @@ export default function RepoSelector(props: RepoSelectorProps) {
       return;
     }
     const [owner, name] = raw.split("/");
-    const fullName = `${owner}/${name}`;
-
-    // Check duplicates against org repos, upstream selected, and discovered
-    if (selectedSet().has(fullName)) {
-      setManualEntryError("Already in your selected repositories");
-      return;
-    }
-    if (upstreamSelectedSet().has(fullName)) {
-      setManualEntryError("Already in upstream repositories");
-      return;
-    }
-    if (discoveredRepos().some((r) => r.fullName === fullName)) {
-      setManualEntryError("Already discovered — select it from the list below");
+    const duplicate = duplicateError(raw);
+    if (duplicate) {
+      setManualEntryError(duplicate);
       return;
     }
 
@@ -564,10 +566,12 @@ export default function RepoSelector(props: RepoSelectorProps) {
       return;
     }
 
+    let newRepo: RepoRef;
     setValidatingManual(true);
     setManualEntryError(null);
     try {
-      await client.request("GET /repos/{owner}/{repo}", { owner, repo: name });
+      const { data } = await client.request("GET /repos/{owner}/{repo}", { owner, repo: name });
+      newRepo = { owner: data.owner.login, name: data.name, fullName: data.full_name };
     } catch (err) {
       const status = typeof err === "object" && err !== null && "status" in err
         ? (err as { status: number }).status
@@ -582,7 +586,12 @@ export default function RepoSelector(props: RepoSelectorProps) {
       setValidatingManual(false);
     }
 
-    const newRepo: RepoRef = { owner, name, fullName };
+    // GitHub may have redirected the old name, or the selection changed in flight.
+    const canonicalDuplicate = duplicateError(newRepo.fullName);
+    if (canonicalDuplicate) {
+      setManualEntryError(canonicalDuplicate);
+      return;
+    }
     props.onUpstreamChange?.([...(props.upstreamRepos ?? []), newRepo]);
     setManualEntry("");
     setManualEntryError(null);
@@ -594,8 +603,8 @@ export default function RepoSelector(props: RepoSelectorProps) {
 
   // Manually-added upstream repos not in the discovered list
   const manualUpstreamRepos = createMemo(() => {
-    const discoveredSet = new Set(discoveredRepos().map(r => r.fullName));
-    return (props.upstreamRepos ?? []).filter(r => !discoveredSet.has(r.fullName));
+    const discoveredSet = new Set(discoveredRepos().map((r) => r.fullName.toLowerCase()));
+    return (props.upstreamRepos ?? []).filter(r => !discoveredSet.has(r.fullName.toLowerCase()));
   });
 
   // Upstream repos visible in the discovery list (discovered + manually added that aren't org repos)
@@ -888,7 +897,7 @@ export default function RepoSelector(props: RepoSelectorProps) {
                     <span class="text-sm flex-1">{repo.fullName}</span>
                     <button
                       type="button"
-                      onClick={() => props.onUpstreamChange?.((props.upstreamRepos ?? []).filter(r => r.fullName !== repo.fullName))}
+                      onClick={() => props.onUpstreamChange?.((props.upstreamRepos ?? []).filter(r => r.fullName.toLowerCase() !== repo.fullName.toLowerCase()))}
                       class="btn btn-ghost btn-xs"
                       aria-label={`Remove ${repo.fullName}`}
                     >

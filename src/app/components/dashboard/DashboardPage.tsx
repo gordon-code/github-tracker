@@ -10,7 +10,7 @@ import PullRequestsTab from "./PullRequestsTab";
 import TrackedTab from "./TrackedTab";
 import PersonalSummaryStrip from "./PersonalSummaryStrip";
 import { config, setConfig, getCustomTab, isBuiltinTab, isActionsBasedTab, isTabUnscoped, updateJiraConfig, type TrackedUser } from "../../stores/config";
-import { viewState, updateViewState, setSortPreference, pruneClosedTrackedItems, removeCustomTabState, untrackJiraItem, setTabFilter, IssueFiltersSchema, PullRequestFiltersSchema, ActionsFiltersSchema, pruneJiraCustomOrder, JIRA_CUSTOM_ORDER_SCOPE } from "../../stores/view";
+import { type TrackedItem, viewState, updateViewState, setSortPreference, pruneClosedTrackedItems, reconcileTrackedLocations, removeCustomTabState, untrackJiraItem, setTabFilter, IssueFiltersSchema, PullRequestFiltersSchema, ActionsFiltersSchema, pruneJiraCustomOrder, JIRA_CUSTOM_ORDER_SCOPE } from "../../stores/view";
 import DependenciesTab from "./DependenciesTab";
 import { isDependencyPr, expandBotLogins, needsBodyFallback, parseRenovateBody, type VersionInfo } from "../../lib/dependency-detection";
 import { isRepoExcludedFromDependencies } from "../../lib/dependency-exclusion";
@@ -19,7 +19,7 @@ import { fetchDashboardIssueBodies, fetchDepPRBodies, fallbackToPreviousEnrichme
 import { PR_ENRICHMENT_NOTIFICATION_SOURCE, DASHBOARD_BODIES_STORAGE_KEY } from "../../../shared/types";
 import type { SortOption } from "../shared/SortDropdown";
 import type { Issue, PullRequest, WorkflowRun, HotPRStatusUpdate } from "../../services/api";
-import { fetchOrgs } from "../../services/api";
+import { fetchClosedPins, fetchOrgs } from "../../services/api";
 import {
   createPollCoordinator,
   createHotPollCoordinator,
@@ -168,8 +168,8 @@ let _pollFetchSeq = 0;
 
 function polledRepoSet(): Set<string> {
   const repos = new Set<string>();
-  for (const r of config.selectedRepos) repos.add(r.fullName);
-  for (const r of config.upstreamRepos) repos.add(r.fullName);
+  for (const r of config.selectedRepos) repos.add(r.fullName.toLowerCase());
+  for (const r of config.upstreamRepos) repos.add(r.fullName.toLowerCase());
   return repos;
 }
 
@@ -180,7 +180,7 @@ function buildRefreshScope(startedAt: number): RefreshScope {
       (user()?.login ?? "").toLowerCase(),
       // Type matters: bots are also searched as `login[bot]`.
       config.trackedUsers.map((u) => `${u.login.toLowerCase()}:${u.type}`).toSorted(),
-      config.monitoredRepos.map((r) => r.fullName).toSorted(),
+      config.monitoredRepos.map((r) => r.fullName.toLowerCase()).toSorted(),
     ]),
     startedAt,
   };
@@ -195,37 +195,38 @@ function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
   setCleanRefreshScope(!truncated && !hadErrors ? (snap.cleanRefreshScope ?? null) : null);
 }
 
-/**
- * Only a complete, clean refresh for the current scope can establish that a
- * missing item closed. It must include the item's repo and start no earlier
- * than the time the item was pinned.
- */
-function pruneTrackedItemsForCleanRefresh(
-  issues: readonly Issue[],
-  pullRequests: readonly PullRequest[],
-  scope: RefreshScope,
-): void {
-  if (!config.enableTracking || viewState.trackedItems.length === 0) return;
+function matchesCurrentScope(scope: RefreshScope): boolean {
+  if (!config.enableTracking || viewState.trackedItems.length === 0) return false;
+  const current = buildRefreshScope(scope.startedAt);
+  return current.searchKey === scope.searchKey && setsEqual(new Set(scope.repos), new Set(current.repos));
+}
 
-  const currentScope = buildRefreshScope(scope.startedAt);
-  if (scope.searchKey !== currentScope.searchKey) return;
+// The view store syncs independently of IndexedDB. Invalidate pending closures
+// synchronously when another tab starts a refresh, regardless of clock or write order.
+const REFRESH_ID_KEY = "github-tracker:refresh-id";
+let leadershipEpoch = 0;
 
-  const fetchedRepos = new Set(scope.repos);
-  // An import or another tab can change the repo set while retaining the pinned repo.
-  if (fetchedRepos.size === 0 || !setsEqual(fetchedRepos, new Set(currentScope.repos))) return;
+function pinCheckGuard(refreshId: string | null): () => boolean {
+  const leadership = leadershipEpoch;
+  return () => refreshId !== null && leadership === leadershipEpoch && refreshId === currentRefreshId();
+}
 
-  const liveIssueIds = new Set(issues.map((i) => i.id));
-  const livePrIds = new Set(pullRequests.map((p) => p.id));
-
-  const pruneKeys = new Set<string>();
-  for (const item of viewState.trackedItems) {
-    if (item.source === "jira") continue; // explicit guard — Jira items handled separately
-    if (!fetchedRepos.has(item.repoFullName)) continue; // repo deselected or not fetched — keep item
-    if (scope.startedAt < item.addedAt) continue; // item tracked after this refresh started — keep item
-    const isLive = item.type === "issue" ? liveIssueIds.has(item.id) : livePrIds.has(item.id);
-    if (!isLive) pruneKeys.add(`${item.type}:${item.id}`);
+function beginRefresh(): string | null {
+  try {
+    const id = crypto.randomUUID();
+    localStorage.setItem(REFRESH_ID_KEY, id);
+    return id;
+  } catch {
+    return null;
   }
-  if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
+}
+
+function currentRefreshId(): string | null {
+  try {
+    return localStorage.getItem(REFRESH_ID_KEY);
+  } catch {
+    return null;
+  }
 }
 
 // Jira state — module-level to persist across DashboardPage remounts (e.g., Settings → Dashboard navigation)
@@ -657,10 +658,10 @@ const _consecutiveInterruptedRefreshes = { graphql: 0, rest: 0 };
 
 /** Fetched runs win; previous runs are kept only for selected repos with no fetched runs. */
 function mergeRunsForSkippedRepos(previous: readonly WorkflowRun[], fetched: readonly WorkflowRun[]): WorkflowRun[] {
-  const selectedRepos = new Set(config.selectedRepos.map((r) => r.fullName));
-  const fetchedRepos = new Set(fetched.map((run) => run.repoFullName));
+  const selectedRepos = new Set(config.selectedRepos.map((r) => r.fullName.toLowerCase()));
+  const fetchedRepos = new Set(fetched.map((run) => run.repoFullName.toLowerCase()));
   return mergeById(
-    previous.filter((run) => selectedRepos.has(run.repoFullName) && !fetchedRepos.has(run.repoFullName)),
+    previous.filter((run) => selectedRepos.has(run.repoFullName.toLowerCase()) && !fetchedRepos.has(run.repoFullName.toLowerCase())),
     fetched,
   );
 }
@@ -679,6 +680,8 @@ async function pollFetch(force = false): Promise<DashboardData> {
     fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch || pollSeq !== _pollFetchSeq;
   // Captured before fetching: config or tracked items can change while the fetch is in flight.
   const requestedScope = untrack(() => buildRefreshScope(Date.now()));
+  const isCurrentRefresh = pinCheckGuard(beginRefresh());
+  const canUpdatePins = () => !isStalePoll() && isCurrentRefresh() && matchesCurrentScope(requestedScope);
   try {
     // Two-phase rendering: phase 1 callback fires with light issues + PRs
     // so the UI renders immediately. Phase 2 (enrichment + workflow runs)
@@ -737,6 +740,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
       return data;
     }
 
+    const isCompleteClean = !hasErrors && !(data.resultsTruncated ?? false);
     const now = new Date();
     const currentLogin = user()?.login ?? "";
     const previousIssues = unwrap(dashboardData.issues);
@@ -750,10 +754,10 @@ async function pollFetch(force = false): Promise<DashboardData> {
       Boolean(interrupted?.[scope]) && _consecutiveInterruptedRefreshes[scope] <= MAX_CONSECUTIVE_INTERRUPTED_MERGES;
     const polledRepos = keepPrevious("graphql") ? polledRepoSet() : null;
     const issues = polledRepos
-      ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName)), data.issues)
+      ? mergeById(previousIssues.filter((i) => polledRepos.has(i.repoFullName.toLowerCase())), data.issues)
       : data.issues;
     const pullRequests = polledRepos
-      ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName)), freshPullRequests)
+      ? mergeById(previousPullRequests.filter((pr) => polledRepos.has(pr.repoFullName.toLowerCase())), freshPullRequests)
       : freshPullRequests;
     for (const pr of pullRequests) {
       applyRecentReadyGuard(pr);
@@ -769,7 +773,6 @@ async function pollFetch(force = false): Promise<DashboardData> {
     if (committedData) {
       realDataCommitted = true;
     }
-    const isCompleteClean = !hasErrors && !(data.resultsTruncated ?? false);
     batch(() => {
       setLastFetchHadErrors(hasErrors);
       setResultsTruncated(data.resultsTruncated ?? false);
@@ -782,9 +785,6 @@ async function pollFetch(force = false): Promise<DashboardData> {
       setDashboardData("workflowRuns", reconcile(filteredRuns, KEYED));
       setDashboardData({ loading: false, lastRefreshedAt: now });
     });
-    if (isCompleteClean) {
-      untrack(() => pruneTrackedItemsForCleanRefresh(issues, pullRequests, requestedScope));
-    }
     if (_dashboardBodyCache.size > 0 && abandonedDepsMap().size === 0) {
       seedCachedDashboardBodies();
     }
@@ -807,6 +807,20 @@ async function pollFetch(force = false): Promise<DashboardData> {
             broadcast({ type: "refreshed", login: snapshotLogin, at: Date.now() });
           }
         })();
+      }
+    }
+    // Only the search that observed the omission can check it. Snapshot consumers
+    // receive pin updates through view persistence, without spending another request.
+    if (canUpdatePins()) {
+      const missing = reconcileTrackedLocations(data.issues, data.pullRequests);
+      if (isCompleteClean && missing.length) {
+        const repos = new Set(requestedScope.repos);
+        const candidates = missing.filter((pin) =>
+          repos.has(pin.repoFullName.toLowerCase()) && pin.addedAt <= requestedScope.startedAt,
+        );
+        const closed = await fetchClosedPins(candidates, canUpdatePins);
+        if (isStalePoll()) throw new StaleIdentityError();
+        if (canUpdatePins() && cleanRefreshScope() === requestedScope) pruneClosedTrackedItems(closed);
       }
     }
     _targetedPushedEnrichmentDegraded = false;
@@ -942,6 +956,10 @@ function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch:
     setDashboardData("workflowRuns", reconcile(mergedRuns, KEYED));
   });
 
+  if (config.enableTracking && viewState.trackedItems.length) {
+    reconcileTrackedLocations(data.issues, data.pullRequests);
+  }
+
   const targetedBackfillErrors = data.errors.filter(isBackfillError);
   pushApiErrors(data.errors.filter((err) => !isBackfillError(err)));
   if (
@@ -1042,10 +1060,6 @@ export default function DashboardPage() {
       setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
       setDashboardData({ loading: false, lastRefreshedAt: snap.lastRefreshedAt });
     });
-    if (!snap.fetchHadErrors && !snap.resultsTruncated && snap.cleanRefreshScope) {
-      const adoptedScope = snap.cleanRefreshScope;
-      untrack(() => pruneTrackedItemsForCleanRefresh(snap.issues, snap.pullRequests, adoptedScope));
-    }
     markSeen(
       {
         issueIds: snap.issues.map((i) => i.id),
@@ -1432,6 +1446,8 @@ export default function DashboardPage() {
     }
 
     if (!_hotCoordinator()) {
+      let hotPins: TrackedItem[] = [];
+      let canPruneHotPins = () => false;
       _setHotCoordinator(createHotPollCoordinator(
         () => config.hotPollInterval,
         (prUpdates, runUpdates, fetchGeneration, epoch) => {
@@ -1462,24 +1478,20 @@ export default function DashboardPage() {
           // The debounced write costs one structured clone of the store per cycle
           // (a few ms at ~1000 items) and only fires while hot items are in flight.
           persistDashboardSnapshot();
-          // Prune tracked PRs that became closed/merged via hot poll.
-          // Clean full refreshes and clean follower snapshot adoption prune via
-          // pruneTrackedItemsForCleanRefresh, whereas hot poll receives terminal
-          // CLOSED/MERGED status updates directly.
-          if (config.enableTracking && viewState.trackedItems.length > 0 && prUpdates.size > 0) {
-            const pruneKeys = new Set<string>();
-            for (const [prId, update] of prUpdates) {
-              if (update.state === "CLOSED" || update.state === "MERGED") {
-                if (viewState.trackedItems.some(t => t.type === "pullRequest" && t.id === prId)) {
-                  pruneKeys.add(`pullRequest:${prId}`);
-                }
-              }
-            }
-            if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
+          // The hot query returns database IDs and terminal states directly.
+          if (config.enableTracking && canPruneHotPins()) {
+            pruneClosedTrackedItems(hotPins.filter((pin) => {
+              const state = prUpdates.get(pin.id)?.state;
+              return state === "CLOSED" || state === "MERGED";
+            }));
           }
         },
         {
           onStart: (prDbIds, runIds) => {
+            canPruneHotPins = pinCheckGuard(currentRefreshId());
+            hotPins = viewState.trackedItems.filter((item) =>
+              item.source === "github" && item.type === "pullRequest" && prDbIds.has(item.id),
+            );
             if (!setsEqual(hotPollingPRIds(), prDbIds)) setHotPollingPRIds(prDbIds);
             if (!setsEqual(hotPollingRunIds(), runIds)) setHotPollingRunIds(runIds);
           },
@@ -1543,6 +1555,7 @@ export default function DashboardPage() {
       onBecomeLeader: () => {
         lastRemoteRefreshAt = 0;
       },
+      onLoseLeader: () => { leadershipEpoch++; },
       getHeartbeatTimeoutMs: () =>
         Math.max(3 * HEARTBEAT_INTERVAL_MS, Math.round((3 * bgIntervalSec() * 1000) / 5)),
       getLogin: () => user()?.login,
@@ -1767,7 +1780,7 @@ export default function DashboardPage() {
 
     const builtinFilter = { org, repo };
     const login = userLogin().toLowerCase();
-    const monitoredSet = new Set((config.monitoredRepos ?? []).map((r) => r.fullName));
+    const monitoredSet = new Set((config.monitoredRepos ?? []).map((r) => r.fullName.toLowerCase()));
     const users = allUsers();
     const exclusiveData = exclusiveCustomTabData();
     const customCounts: Record<string, number> = {};
@@ -1792,7 +1805,7 @@ export default function DashboardPage() {
           if (f.comments === "none" && (i.comments ?? 0) > 0) return false;
           if (f.user !== "all") {
             const validUser = !users.length || users.some((u) => u.login === f.user);
-            if (validUser && !monitoredSet.has(i.repoFullName)) {
+            if (validUser && !monitoredSet.has(i.repoFullName.toLowerCase())) {
               const surfacedBy = i.surfacedBy ?? [login];
               if (!surfacedBy.includes(f.user)) return false;
             }
@@ -1833,7 +1846,7 @@ export default function DashboardPage() {
           }
           if (f.user !== "all") {
             const validUser = !users.length || users.some((u) => u.login === f.user);
-            if (validUser && !monitoredSet.has(p.repoFullName)) {
+            if (validUser && !monitoredSet.has(p.repoFullName.toLowerCase())) {
               const surfacedBy = p.surfacedBy ?? [login];
               if (!surfacedBy.includes(f.user)) return false;
             }

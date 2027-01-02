@@ -1,5 +1,5 @@
 import * as z from "zod/mini";
-import { createStore, produce } from "solid-js/store";
+import { createStore, produce, unwrap } from "solid-js/store";
 import { untrack } from "solid-js";
 import { pushNotification } from "../lib/errors";
 import { createFieldPersistence } from "../lib/field-persistence";
@@ -123,6 +123,7 @@ export const EXPORTED_VIEW_PREF_KEYS = [
 function coerceStrippedItemEntry(raw: unknown): unknown {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const entry = { ...(raw as Record<string, unknown>) };
+  delete entry.pinId;
   delete entry.htmlUrl;
   delete entry.jiraStatus;
   if (!("title" in entry)) entry.title = "";
@@ -201,6 +202,11 @@ export function applyImportedViewState(raw: unknown): void {
           : rawObj[key];
       const validated = validateViewStateField(key, value);
       if (validated !== undefined) {
+        if (key === "trackedItems") {
+          for (const item of validated as TrackedItem[]) {
+            if (item.source === "github") item.pinId = crypto.randomUUID();
+          }
+        }
         patch[key] = validated;
       }
     }
@@ -618,7 +624,7 @@ export function trackItem(item: TrackedItem): void {
         if (draft.trackedItems.length >= TRACKED_ITEMS_CAP) {
           draft.trackedItems.shift();
         }
-        draft.trackedItems.push(item);
+        draft.trackedItems.push(item.source === "github" ? { ...item, pinId: crypto.randomUUID() } : item);
       }
     })
   );
@@ -706,13 +712,42 @@ export function pruneJiraCustomOrder(activeJiraKeys: Set<string>): void {
   );
 }
 
-export function pruneClosedTrackedItems(pruneKeys: Set<string>): void {
-  setViewState(
-    produce((draft) => {
-      draft.trackedItems = draft.trackedItems.filter(
-        (i) => !pruneKeys.has(`${i.type}:${i.id}`)
-      );
-    })
+type LiveItem = { id: number; repoFullName: string; number: number };
+
+/** Update the repository and number of transferred items and return pins absent from this search. */
+export function reconcileTrackedLocations(issues: readonly LiveItem[], pullRequests: readonly LiveItem[]): TrackedItem[] {
+  const byType = {
+    issue: new Map(issues.map((item) => [item.id, item])),
+    pullRequest: new Map(pullRequests.map((item) => [item.id, item])),
+  };
+  const live = (pin: TrackedItem) => pin.source === "github" && pin.type !== "jiraIssue"
+    ? byType[pin.type].get(pin.id)
+    : undefined;
+  const moved = (pin: TrackedItem) => {
+    const item = live(pin);
+    return item && (item.repoFullName !== pin.repoFullName || item.number !== pin.number) ? item : undefined;
+  };
+  if (viewState.trackedItems.some(moved)) {
+    viewPersistence.updateStoredField("trackedItems", unwrap(viewState.trackedItems), (items) =>
+      items.map((pin) => {
+        const item = moved(pin);
+        return item ? { ...pin, repoFullName: item.repoFullName, number: item.number } : pin;
+      }),
+    );
+  }
+  return viewState.trackedItems.filter((pin) => pin.source === "github" && pin.type !== "jiraIssue" && !live(pin));
+}
+
+/** Match the pin checked by the request, even if the item has since been pinned again.
+ * Legacy pins without a UUID must still be the same in-memory object. */
+export function pruneClosedTrackedItems(confirmed: readonly TrackedItem[]): void {
+  if (!confirmed.length) return;
+  const identity = (item: TrackedItem) => item.pinId
+    ? `${item.type}:${item.id}:${item.pinId}`
+    : unwrap(item);
+  const closed = new Set(confirmed.map(identity));
+  viewPersistence.updateStoredField("trackedItems", unwrap(viewState.trackedItems), (items) =>
+    items.filter((item) => !closed.has(identity(item))),
   );
 }
 
