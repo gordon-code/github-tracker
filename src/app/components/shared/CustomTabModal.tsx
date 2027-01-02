@@ -38,9 +38,13 @@ export default function CustomTabModal(props: CustomTabModalProps) {
   const [baseType, setBaseType] = createSignal<"issues" | "pullRequests" | "actions">(
     props.editingTab?.baseType ?? "issues"
   );
+  // Imported settings can list one repository under multiple spellings.
+  const availableRepos = createMemo(() => [
+    ...new Map(props.availableRepos.map((repo) => [repo.fullName.toLowerCase(), repo])).values(),
+  ]);
   const { selectedOrgs, selectedRepos, toggleOrg, toggleRepo, buildRepoList: buildRepoScope } = createOrgRepoSelection({
     getOpen: () => props.open,
-    getAvailableRepos: () => props.availableRepos,
+    getAvailableRepos: availableRepos,
     getInitialOrgs: () => props.editingTab?.orgScope ?? [],
     getInitialRepos: () => (props.editingTab?.repoScope ?? []).map((r) => r.fullName),
   });
@@ -243,7 +247,7 @@ export default function CustomTabModal(props: CustomTabModalProps) {
                   <div class="overflow-y-auto max-h-[300px] space-y-3">
                     <OrgRepoCheckboxTree
                       availableOrgs={props.availableOrgs}
-                      availableRepos={props.availableRepos}
+                      availableRepos={availableRepos()}
                       checkedOrgs={selectedOrgs()}
                       checkedRepos={selectedRepos()}
                       onToggleOrg={toggleOrg}

@@ -444,6 +444,32 @@ describe("CustomTabModal — scope accordion", () => {
     expect(arg.repoScope).toEqual([{ owner: "myorg", name: "repo1", fullName: "myorg/repo1" }]);
   });
 
+  it.each([1, 2])("shows one checkbox for imported repository spellings and saves the state after click %i", (clicks) => {
+    const repos = [
+      { owner: "TestOrg", name: "TestRepo", fullName: "TestOrg/TestRepo" },
+      { owner: "testorg", name: "testrepo", fullName: "testorg/testrepo" },
+    ];
+    const tab = makeTab();
+    render(() => (
+      <CustomTabModal
+        open={true}
+        onClose={vi.fn()}
+        editingTab={tab}
+        availableOrgs={repos.map((repo) => repo.owner)}
+        availableRepos={repos}
+      />
+    ));
+    fireEvent.click(screen.getByRole("button", { name: /scope/i }));
+    const box = screen.getByRole<HTMLInputElement>("checkbox", { name: /^testrepo$/i });
+    const displayed = repos.find((repo) => repo.name === box.closest("label")?.textContent);
+    for (let i = 0; i < clicks; i++) fireEvent.click(box);
+    expect(box.checked).toBe(clicks === 1);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(mockUpdateCustomTab).toHaveBeenCalledWith(tab.id, expect.objectContaining({
+      repoScope: clicks === 1 ? [displayed] : [],
+    }));
+  });
+
   it("toggles all repositories of a mixed-case owner as one organisation", () => {
     render(() => (
       <CustomTabModal
