@@ -536,6 +536,16 @@ export default function RepoSelector(props: RepoSelectorProps) {
     }
   }
 
+  function duplicateError(name: string): string | null {
+    const fullName = name.toLowerCase();
+    if (selectedSet().has(fullName)) return "Already in your selected repositories";
+    if (upstreamSelectedSet().has(fullName)) return "Already in upstream repositories";
+    if (discoveredRepos().some((r) => r.fullName.toLowerCase() === fullName)) {
+      return "Already discovered — select it from the list below";
+    }
+    return null;
+  }
+
   async function handleManualAdd() {
     const raw = manualEntry().trim();
     if (!raw) return;
@@ -544,19 +554,9 @@ export default function RepoSelector(props: RepoSelectorProps) {
       return;
     }
     const [owner, name] = raw.split("/");
-    const fullName = raw.toLowerCase();
-
-    // Check duplicates against org repos, upstream selected, and discovered
-    if (selectedSet().has(fullName)) {
-      setManualEntryError("Already in your selected repositories");
-      return;
-    }
-    if (upstreamSelectedSet().has(fullName)) {
-      setManualEntryError("Already in upstream repositories");
-      return;
-    }
-    if (discoveredRepos().some((r) => r.fullName.toLowerCase() === fullName)) {
-      setManualEntryError("Already discovered — select it from the list below");
+    const duplicate = duplicateError(raw);
+    if (duplicate) {
+      setManualEntryError(duplicate);
       return;
     }
 
@@ -586,6 +586,12 @@ export default function RepoSelector(props: RepoSelectorProps) {
       setValidatingManual(false);
     }
 
+    // GitHub may have redirected the old name, or the selection changed in flight.
+    const canonicalDuplicate = duplicateError(newRepo.fullName);
+    if (canonicalDuplicate) {
+      setManualEntryError(canonicalDuplicate);
+      return;
+    }
     props.onUpstreamChange?.([...(props.upstreamRepos ?? []), newRepo]);
     setManualEntry("");
     setManualEntryError(null);

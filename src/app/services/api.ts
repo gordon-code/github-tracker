@@ -1,11 +1,11 @@
-import { getClient, cachedRequest, updateGraphqlRateLimit } from "./github";
+import { getClient, cachedRequest, getGraphqlRateLimit, updateGraphqlRateLimit } from "./github";
 import {
   isSecondaryRateLimitError,
   extractRetryAfterSeconds,
   recordSecondaryRateLimit,
   isSecondaryRateLimited,
 } from "../lib/secondary-rate-limit";
-import { isUnauthorizedError, rethrowIfUnauthorized } from "../lib/http-errors";
+import { isPrimaryRateLimitError, isUnauthorizedError, rethrowIfUnauthorized } from "../lib/http-errors";
 import { extractErroredNodeIndices, extractPartialGraphqlData } from "../lib/graphql-partial";
 import { captureException } from "../lib/sentry-facade";
 import { pushNotification, dismissNotificationBySource } from "../lib/errors";
@@ -3139,22 +3139,24 @@ function mergeTrackedUserResults(
   }
 }
 
-// A filtered search can omit open pins. Check only missing candidates, in at most
+// Even monitor-all excludes archived repos. Check only missing pins, in at most
 // four batches at the 200-item tracking cap. Never infer closure from a failed lookup.
-export async function fetchClosedPinKeys(pins: readonly TrackedItem[]): Promise<string[]> {
+export async function fetchClosedPins(pins: readonly TrackedItem[]): Promise<TrackedItem[]> {
   const client = getClient();
   if (!client) return [];
   const candidates = pins.slice(0, TRACKED_ITEMS_CAP).filter((pin) =>
     VALID_REPO_NAME.test(pin.repoFullName) && pin.number != null &&
     Number.isInteger(pin.number) && pin.number > 0 && pin.number <= 2_147_483_647, // GraphQL Int
   );
-  const closed: string[] = [];
+  const closed: TrackedItem[] = [];
   const batchSize = 50;
   type Response = {
     [alias: `r${number}`]: { item: { databaseId: number; state: string } | null } | null;
     rateLimit?: GraphQLRateLimit;
   };
   for (let start = 0; start < candidates.length; start += batchSize) {
+    const quota = getGraphqlRateLimit();
+    if (quota?.remaining === 0 && quota.resetAt.getTime() > Date.now()) break;
     if (isSecondaryRateLimited("graphql") || getClient() !== client) break;
     const batch = candidates.slice(start, start + batchSize);
     const fields = batch.map((pin, index) => {
@@ -3176,18 +3178,20 @@ export async function fetchClosedPinKeys(pins: readonly TrackedItem[]): Promise<
         recordSecondaryRateLimit("graphql", extractRetryAfterSeconds(err));
         break;
       }
-      // A missing or inaccessible repository need not block the rest of the batch.
+      if (isUnauthorizedError(err) || isPrimaryRateLimitError(err, extractGraphqlResponseErrors(err) ?? [])) break;
+      // Keep unavailable pins and check independent batches even after a network error.
       data = extractPartialGraphqlData<Response>(err);
     }
-    if (!data) break;
+    if (!data) continue;
     if (data.rateLimit) updateGraphqlRateLimit(data.rateLimit);
     for (const [index, pin] of batch.entries()) {
       const item = data[`r${index}`]?.item;
       if (item?.databaseId === pin.id &&
           (item.state === "CLOSED" || (pin.type === "pullRequest" && item.state === "MERGED"))) {
-        closed.push(`${pin.type}:${pin.id}`);
+        closed.push(pin);
       }
     }
+    if (data.rateLimit?.remaining === 0) break;
   }
   return closed;
 }

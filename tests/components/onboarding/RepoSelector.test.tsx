@@ -794,6 +794,21 @@ describe("RepoSelector — upstream discovery", () => {
     ]);
   });
 
+  it("rejects the former name of an already selected repository", async () => {
+    const user = userEvent.setup();
+    const onUpstreamChange = vi.fn();
+    mockRequest.mockResolvedValueOnce({ data: { owner: { login: "Org" }, name: "Current", full_name: "Org/Current" } });
+    render(() => (
+      <RepoSelector selectedOrgs={["myorg"]} selected={[]} onChange={vi.fn()} showUpstreamDiscovery={true}
+        upstreamRepos={[{ owner: "org", name: "current", fullName: "org/current" }]}
+        onUpstreamChange={onUpstreamChange} />
+    ));
+    await user.type(await screen.findByRole("textbox", { name: /add upstream repo/i }), "org/old");
+    await user.click(screen.getByRole("button", { name: /^Add$/ }));
+    expect(onUpstreamChange).not.toHaveBeenCalled();
+    screen.getByText(/already in upstream/i);
+  });
+
   it("manual entry: invalid format (no slash) shows validation error", async () => {
     const user = userEvent.setup();
 

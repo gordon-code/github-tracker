@@ -1533,7 +1533,8 @@ describe("DashboardPage — tracked tab", () => {
     return graphql;
   }
 
-  it("auto-prunes tracked items absent from monitor-all poll data", async () => {
+  it("prunes a verified closed issue missing from monitor-all", async () => {
+    const lookup = mockClosedPin(999);
     render(() => <DashboardPage />);
     configStore.updateConfig({
       enableTracking: true,
@@ -1553,7 +1554,7 @@ describe("DashboardPage — tracked tab", () => {
     });
     _resetHasFetchedFresh(true);
 
-    // A complete monitor-all search needs no individual lookup.
+    // Even a complete monitor-all search can miss an open issue.
     if (capturedFetchAll) {
       vi.mocked(pollService.fetchAllData).mockResolvedValue({
         issues: [],
@@ -1564,9 +1565,8 @@ describe("DashboardPage — tracked tab", () => {
       await capturedFetchAll();
     }
 
-    await waitFor(() => {
-      expect(viewStore.viewState.trackedItems.length).toBe(0);
-    });
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(viewStore.viewState.trackedItems.length).toBe(0);
   });
 
   it("does not prune tracked items after a refresh interrupted by a secondary rate limit", async () => {
@@ -1791,6 +1791,86 @@ describe("DashboardPage — tracked tab", () => {
       await capturedFetchAll!();
       expect(trackedIds()).toEqual([]);
       expect(graphql).toHaveBeenCalledTimes(3);
+    });
+
+    it("keeps an open issue omitted by monitor-all after its repository is archived", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A], monitoredRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      viewStore.trackItem(pin);
+      const lookup = mockClosedPin(pin.id).mockResolvedValueOnce({ r0: { item: { databaseId: pin.id, state: "OPEN" } } });
+      await capturedFetchAll!();
+      expect(trackedIds()).toEqual([pin.id]);
+      expect(lookup).toHaveBeenCalledOnce();
+    });
+
+    it.each([0, -1000])("keeps a replacement pin during lookup with a %i ms clock change", async (offset) => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      const addedAt = Date.now();
+      viewStore.trackItem({ ...pin, addedAt });
+      const pending = Promise.withResolvers<unknown>();
+      const lookup = mockClosedPin(pin.id).mockReturnValueOnce(pending.promise);
+      const refresh = capturedFetchAll!();
+      await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+      viewStore.untrackItem(pin.id, pin.type);
+      viewStore.trackItem({ ...pin, addedAt: addedAt + offset });
+      pending.resolve({ r0: { item: { databaseId: pin.id, state: "CLOSED" } } });
+      await refresh;
+      expect(trackedIds()).toEqual([pin.id]);
+    });
+
+    it("only prunes the PR pin that was checked by the hot poll", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      const first = { ...pin, type: "pullRequest" as const };
+      viewStore.trackItem(first);
+      viewStore.trackItem({ ...first, id: 556, number: 56 });
+      const options = vi.mocked(pollService.createHotPollCoordinator).mock.calls.at(-1)![2]!;
+      options.onStart!(new Set([555, 556]), new Set());
+      viewStore.untrackItem(first.id, first.type);
+      viewStore.trackItem(first);
+      const merged = { state: "MERGED", checkStatus: "success", mergeStateStatus: "CLEAN", reviewDecision: null } as const;
+      capturedOnHotData!(new Map([[555, merged], [556, merged]]), new Map(), 0, mockIdentityEpochValue);
+      expect(trackedIds()).toEqual([555]);
+    });
+
+    it("sends no lookup when every pin appears in the refresh", async () => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      vi.mocked(pollService.fetchAllData).mockResolvedValue({ ...empty, issues: [makeIssue(pin)] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      viewStore.trackItem(pin);
+      const lookup = mockClosedPin(pin.id);
+      await capturedFetchAll!();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(trackedIds()).toEqual([pin.id]);
+    });
+
+    it.each([
+      { reason: "independent failure", status: 503, calls: 2 },
+      { reason: "exhausted quota", status: 200, calls: 1 },
+      { reason: "authentication failure", status: 401, calls: 1 },
+      { reason: "secondary rate limit", status: 429, calls: 1 },
+      { reason: "primary rate limit", status: 403, calls: 1 },
+    ])("handles the next lookup batch after $reason", async ({ status, calls }) => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      const pins = Array.from({ length: 51 }, (_, i) => ({ ...pin, id: i + 1, number: i + 1 }));
+      viewStore.updateViewState({ trackedItems: pins });
+      const lookup = mockClosedPin(51);
+      if (status === 200) {
+        lookup.mockResolvedValueOnce({ rateLimit: { remaining: 0, limit: 5000, resetAt: new Date(Date.now() + 60000).toISOString() } });
+      } else {
+        const headers = status === 403 ? { "x-ratelimit-remaining": "0" } : {};
+        lookup.mockRejectedValueOnce(Object.assign(new Error("Lookup failed"), { status, headers }));
+      }
+      await capturedFetchAll!();
+      expect(lookup).toHaveBeenCalledTimes(calls);
+      expect(trackedIds()).toEqual(pins.slice(0, calls === 2 ? 50 : 51).map((p) => p.id));
     });
 
     it("rechecks the scope when a missing pin lookup finishes", async () => {

@@ -226,17 +226,6 @@ describe("dashboard-snapshot", () => {
     expect(loaded?.cleanRefreshScope?.repos).toEqual(["org/repo"]);
   });
 
-  it("rejects a refresh that starts earlier but finishes later", async () => {
-    const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
-    const snapshot = (startedAt: number, finishedAt: number) => makeSampleState({
-      lastRefreshedAt: new Date(finishedAt),
-      cleanRefreshScope: { repos: ["org/repo"], searchKey: '["alice",[],[]]', startedAt },
-    });
-    expect(await writeSnapshot(snapshot(20, 30), "alice", "immediate")).toBe(true);
-    expect(await writeSnapshot(snapshot(10, 40), "alice", "immediate")).toBe(false);
-    expect((await loadSnapshot("alice"))?.cleanRefreshScope?.startedAt).toBe(20);
-  });
-
   it("rejects stale writes with older or null lastRefreshedAt for the same user, while allowing equal/newer or other-user writes", async () => {
     const { writeSnapshot, loadSnapshot } = await import("../../src/app/lib/dashboard-snapshot");
     const t1 = new Date("2026-10-30T12:00:00.000Z");

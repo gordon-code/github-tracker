@@ -144,7 +144,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     vi.restoreAllMocks();
   });
 
-  async function createTab(login = "alice", closedIssueId?: number): Promise<SimulatedTab> {
+  async function createTab(login = "alice", closedIssueId?: number, lookup?: ReturnType<typeof vi.fn>): Promise<SimulatedTab> {
     vi.resetModules();
 
     let currentUser: { login: string; avatar_url: string; name: string | null } | null = {
@@ -234,7 +234,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     }));
 
     const client = closedIssueId === undefined ? null : {
-      graphql: vi.fn().mockResolvedValue({ r0: { item: { databaseId: closedIssueId, state: "CLOSED" } } }),
+      graphql: lookup ?? vi.fn().mockResolvedValue({ r0: { item: { databaseId: closedIssueId, state: "CLOSED" } } }),
     };
     vi.doMock("../../../src/app/services/github", () => ({
       getCoreRateLimit: () => null,
@@ -1412,10 +1412,9 @@ describe("DashboardPage multi-tab background polling integration", () => {
 
   it("applyFollowerSnapshot does not prune tracked items when the leader's refresh was partial, and prunes after a clean one", async () => {
     setDocumentVisibility("hidden");
-    const leader = await createTab("alice", 811);
+    const leader = await createTab("alice");
     await leader.snapshot.clearSnapshot();
-    await seedTrackedIssue(811);
-    const follower = await createTab("alice");
+    const follower = await createTab("alice", 811);
     // Module registry still holds the follower's (last created) stores.
     const { viewState, issue } = await seedTrackedIssue(811);
     leader.mount();
@@ -1441,7 +1440,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
 
     expect(viewState.trackedItems.map((t) => t.id)).toEqual([811]);
 
-    // A clean leader refresh without the item means it was closed.
+    // A clean leader refresh lets the follower check the pin directly.
     dispatchVisibility("hidden");
     follower.markExternalRefreshSpy.mockClear();
     leader.setFetchResult({
@@ -1540,9 +1539,56 @@ describe("DashboardPage multi-tab background polling integration", () => {
     expect(viewState.trackedItems.map((item) => item.id)).toEqual([829]);
   });
 
-  it("does not sync a local pin removal when the leader loses the snapshot write race", async () => {
+  it.each([1000, 0, -1000])("keeps a reopened pin before the follower writes with a %i ms clock change", async (offset) => {
+    setDocumentVisibility("hidden");
+    const pending = Promise.withResolvers<unknown>();
+    const lookup = vi.fn().mockReturnValue(pending.promise);
+    const leader = await createTab("alice", 830, lookup);
+    await leader.snapshot.clearSnapshot();
+    const { viewState, issue } = await seedTrackedIssue(830);
+    const follower = await createTab("alice");
+    leader.mount();
+    follower.setFetchResult({ ...emptyData, issues: [issue] });
+    follower.mount();
+    const write = Promise.withResolvers<boolean>();
+    vi.spyOn(follower.snapshot, "writeSnapshot").mockReturnValueOnce(write.promise);
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    const slow = leader.triggerPoll();
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+    vi.setSystemTime(start + offset);
+    await follower.triggerPoll();
+    pending.resolve({ r0: { item: { databaseId: 830, state: "CLOSED" } } });
+    await slow;
+    write.resolve(true);
+    expect(viewState.trackedItems.map((item) => item.id)).toEqual([830]);
+  });
+
+  it("never replays a stored closure for a reopened issue", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
+    await leader.snapshot.clearSnapshot();
+    const follower = await createTab("alice");
+    const { viewState, issue } = await seedTrackedIssue(832);
+    leader.mount();
+    follower.setFetchResult({ ...emptyData, issues: [issue] });
+    follower.mount();
+    await follower.triggerPoll();
+    await follower.snapshot.flushSnapshot();
+    const local = (await follower.snapshot.loadSnapshot("alice"))!;
+    const legacy = { ...local, issues: [], cleanRefreshScope: { ...local.cleanRefreshScope!, closedPinKeys: ["issue:832"] } };
+    vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValueOnce(legacy);
+    leader.bgPoll.broadcast({ type: "refreshed", login: "alice", at: Date.now() });
+    await vi.waitFor(() => expect(follower.capturedShouldSkipCatchUp()?.()).toBe(true));
+    dispatchVisibility("visible");
+    await vi.waitFor(() => expect(follower.markExternalRefreshSpy).toHaveBeenCalled());
+    expect(viewState.trackedItems.map((item) => item.id)).toEqual([832]);
+  });
+
+  it("keeps the pin when the follower saw it before the leader finished searching", async () => {
+    setDocumentVisibility("hidden");
+    const leader = await createTab("alice", 830);
     await leader.snapshot.clearSnapshot();
     const { config, viewState, issue } = await seedTrackedIssue(830);
     Object.assign(config, { monitoredRepos: config.selectedRepos });
@@ -1564,11 +1610,10 @@ describe("DashboardPage multi-tab background polling integration", () => {
     pending.resolve(emptyData);
     await slow;
     await leader.snapshot.flushSnapshot();
-    expect((await leader.snapshot.loadSnapshot("alice"))?.issues.map((item) => item.id)).toEqual([830]);
     expect(viewState.trackedItems.map((item) => item.id)).toEqual([830]);
   });
 
-  it("rejects an earlier leader refresh that finishes after the follower saw the pin", async () => {
+  it("keeps a pin when an earlier leader refresh finishes after the follower saw it", async () => {
     setDocumentVisibility("hidden");
     const leader = await createTab("alice");
     await leader.snapshot.clearSnapshot();
@@ -1585,7 +1630,6 @@ describe("DashboardPage multi-tab background polling integration", () => {
     const scope = local.cleanRefreshScope!;
     vi.spyOn(follower.snapshot, "loadSnapshot").mockResolvedValueOnce({
       ...local, issues: [],
-      refreshStartedAt: scope.startedAt - 1000,
       cleanRefreshScope: { ...scope, startedAt: scope.startedAt - 1000 },
       lastRefreshedAt: new Date(local.lastRefreshedAt!.getTime() + 1000),
     });
@@ -1594,7 +1638,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
     dispatchVisibility("visible");
     await vi.waitFor(() => expect(follower.capturedShouldSkipCatchUp()?.()).toBe(false));
     expect(viewState.trackedItems.map((item) => item.id)).toEqual([831]);
-    expect(follower.markExternalRefreshSpy).not.toHaveBeenCalled();
+    expect(follower.markExternalRefreshSpy).toHaveBeenCalled();
   });
 
   it("applyFollowerSnapshot rejects a snapshot whose lastRefreshedAt is older than local data even when savedAt is newer", async () => {
@@ -1656,7 +1700,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
       const { config: leaderConfig } = await import("../../../src/app/stores/config");
       Object.assign(leaderConfig, { monitoredRepos: leaderConfig.selectedRepos });
       await leader.snapshot.clearSnapshot();
-      const follower = await createTab("alice");
+      const follower = await createTab("alice", 841);
       const { config, viewState } = await seedTrackedIssue(841);
       Object.assign(config, { monitoredRepos: config.selectedRepos });
 
@@ -1683,7 +1727,7 @@ describe("DashboardPage multi-tab background polling integration", () => {
       // Scope mismatch -> tracked item is kept.
       expect(viewState.trackedItems.map((t) => t.id)).toEqual([841]);
 
-      // 2. Now follower's config matches leader's scope -> adopting a clean leader snapshot prunes closed item 841.
+      // 2. A matching scope lets the follower verify closure directly.
       dispatchVisibility("hidden");
       follower.markExternalRefreshSpy.mockClear();
       Object.assign(config, { trackedUsers: [], upstreamRepos: [] });

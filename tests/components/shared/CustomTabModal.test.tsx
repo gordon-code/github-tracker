@@ -225,6 +225,17 @@ describe("CustomTabModal — edit mode", () => {
     expect(toggle.checked).toBe(true);
   });
 
+  it("saves the current repository spelling after a case-only change", () => {
+    const tab = makeTab({ orgScope: [], repoScope: [{ owner: "MyOrg", name: "Repo1", fullName: "MyOrg/Repo1" }] });
+    renderModal(true, tab);
+    fireEvent.click(screen.getByRole("button", { name: /scope/i }));
+    expect(findCheckboxByLabelText("repo1").checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(mockUpdateCustomTab).toHaveBeenCalledWith(tab.id, expect.objectContaining({
+      repoScope: [{ owner: "myorg", name: "repo1", fullName: "myorg/repo1" }],
+    }));
+  });
+
   it("calls updateCustomTab with correct id and updates on save", () => {
     const tab = makeTab({ id: "tab001", name: "Old Name", baseType: "issues" });
     renderModal(true, tab);

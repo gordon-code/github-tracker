@@ -31,8 +31,6 @@ export interface RefreshScope {
   searchKey: string;
   /** Wall-clock timestamp (ms) captured before the fetch started. */
   startedAt: number;
-  /** Filtered-search pins verified closed by this refresh, shared with followers. */
-  closedPinKeys?: string[];
 }
 
 export interface DashboardSnapshotState {
@@ -40,8 +38,6 @@ export interface DashboardSnapshotState {
   pullRequests: PullRequest[];
   workflowRuns: WorkflowRun[];
   lastRefreshedAt: Date | null;
-  /** Used for ordering even when a partial refresh has no clean scope. */
-  refreshStartedAt?: number;
   /** The issues/PRs came from a truncated search, so open items may be missing. */
   resultsTruncated?: boolean;
   /** The refresh behind this data failed in part, so open items may be missing. */
@@ -59,7 +55,6 @@ export interface DashboardSnapshot extends DashboardSnapshotState {
 interface SnapshotMeta {
   login: string;
   lastRefreshedAt: Date | null;
-  refreshStartedAt?: number;
 }
 
 interface SnapshotDB {
@@ -140,25 +135,16 @@ function parseRefreshScope(value: unknown): RefreshScope | undefined {
   ) {
     return undefined;
   }
-  const keys = raw.closedPinKeys;
-  return {
-    repos: [...raw.repos], searchKey: raw.searchKey, startedAt: raw.startedAt,
-    ...(Array.isArray(keys) && keys.every((key) => typeof key === "string") ? { closedPinKeys: [...keys] } : {}),
-  };
-}
-
-function parseStart(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  return { repos: [...raw.repos], searchKey: raw.searchKey, startedAt: raw.startedAt };
 }
 
 function pickCompletenessFlags(
-  source: { refreshStartedAt?: unknown; resultsTruncated?: unknown; fetchHadErrors?: unknown; cleanRefreshScope?: unknown },
-): Pick<DashboardSnapshotState, "refreshStartedAt" | "resultsTruncated" | "fetchHadErrors" | "cleanRefreshScope"> {
+  source: { resultsTruncated?: unknown; fetchHadErrors?: unknown; cleanRefreshScope?: unknown },
+): Pick<DashboardSnapshotState, "resultsTruncated" | "fetchHadErrors" | "cleanRefreshScope"> {
   const resultsTruncated = source.resultsTruncated === true;
   const fetchHadErrors = source.fetchHadErrors === true;
   const cleanRefreshScope = !resultsTruncated && !fetchHadErrors ? parseRefreshScope(source.cleanRefreshScope) : undefined;
   return {
-    refreshStartedAt: cleanRefreshScope?.startedAt ?? parseStart(source.refreshStartedAt),
     ...(resultsTruncated ? { resultsTruncated: true } : {}),
     ...(fetchHadErrors ? { fetchHadErrors: true } : {}),
     ...(cleanRefreshScope ? { cleanRefreshScope } : {}),
@@ -178,15 +164,11 @@ function parseTimestampMs(value: unknown): number | null {
 }
 
 function isStoredSnapshotNewer(
-  existing: Record<string, unknown> | DashboardSnapshot | undefined,
+  existing: Record<string, unknown> | undefined,
   payload: DashboardSnapshot,
 ): boolean {
   if (!existing || typeof existing.login !== "string") return false;
   if (existing.login.toLowerCase() !== payload.login.toLowerCase()) return false;
-  const existingStart = parseStart(existing.refreshStartedAt) ?? parseRefreshScope(existing.cleanRefreshScope)?.startedAt;
-  if (existingStart !== undefined && payload.refreshStartedAt !== undefined) {
-    return existingStart > payload.refreshStartedAt;
-  }
   const existingMs = parseTimestampMs(existing.lastRefreshedAt);
   if (existingMs === null) return false;
   const incomingMs = parseTimestampMs(payload.lastRefreshedAt);
@@ -276,9 +258,7 @@ async function performWrite(payload: DashboardSnapshot, token: number): Promise<
       return false;
     }
     await tx.store.put(payload, RECORD_KEY);
-    await tx.store.put({
-      login: payload.login, lastRefreshedAt: payload.lastRefreshedAt, refreshStartedAt: payload.refreshStartedAt,
-    }, META_KEY);
+    await tx.store.put({ login: payload.login, lastRefreshedAt: payload.lastRefreshedAt }, META_KEY);
     await tx.done;
     return token === _writeToken;
   } catch (err) {
@@ -403,9 +383,6 @@ export function writeSnapshot(
     return Promise.resolve(false);
   }
 
-  const payload = buildSnapshotPayload(state, login);
-  if (_pendingPayload && isStoredSnapshotNewer(_pendingPayload, payload)) return Promise.resolve(false);
-
   _discardQueued = false;
   const coalesceOntoImmediate =
     mode === "debounced" && _pendingMode === "immediate" && _pendingTimer !== null;
@@ -416,7 +393,7 @@ export function writeSnapshot(
   const commitPromise = new Promise<boolean>((resolve) => {
     _pendingResolvers.push(resolve);
   });
-  _pendingPayload = payload;
+  _pendingPayload = buildSnapshotPayload(state, login);
   _pendingToken = capturedToken;
 
   if (coalesceOntoImmediate) {

@@ -155,6 +155,7 @@ const EXPECTED_TRACKED_ITEM_KEYS = [
   "jiraProjectKey",
   "jiraStatus",
   "number",
+  "pinId",
   "repoFullName",
   "source",
   "title",
@@ -348,6 +349,7 @@ describe("buildExportPayload — _viewPreferences", () => {
           source: "github",
           repoFullName: "org/repo",
           title: "Secret issue title",
+          pinId: "local-only",
           addedAt: 2000,
           htmlUrl: "https://github.com/org/repo/issues/42",
         },
@@ -373,6 +375,7 @@ describe("buildExportPayload — _viewPreferences", () => {
       expect("title" in entry).toBe(false);
       expect("htmlUrl" in entry).toBe(false);
       expect("jiraStatus" in entry).toBe(false);
+      expect("pinId" in entry).toBe(false);
     }
     expect(entries[0]).toMatchObject({ id: 2, number: 42, type: "issue", source: "github", repoFullName: "org/repo", addedAt: 2000 });
     expect(entries[1]).toMatchObject({ id: 3, type: "jiraIssue", source: "jira", jiraKey: "PROJ-123", jiraProjectKey: "PROJ", addedAt: 3000 });

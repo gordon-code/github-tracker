@@ -19,7 +19,7 @@ import { fetchDashboardIssueBodies, fetchDepPRBodies, fallbackToPreviousEnrichme
 import { PR_ENRICHMENT_NOTIFICATION_SOURCE, DASHBOARD_BODIES_STORAGE_KEY } from "../../../shared/types";
 import type { SortOption } from "../shared/SortDropdown";
 import type { Issue, PullRequest, WorkflowRun, HotPRStatusUpdate } from "../../services/api";
-import { fetchClosedPinKeys, fetchOrgs } from "../../services/api";
+import { fetchClosedPins, fetchOrgs } from "../../services/api";
 import {
   createPollCoordinator,
   createHotPollCoordinator,
@@ -127,7 +127,6 @@ interface DashboardStore {
   workflowRuns: WorkflowRun[];
   loading: boolean;
   lastRefreshedAt: Date | null;
-  refreshStartedAt: number | undefined;
 }
 
 function makeInitialDashboardState(): DashboardStore {
@@ -137,7 +136,6 @@ function makeInitialDashboardState(): DashboardStore {
     workflowRuns: [],
     loading: true,
     lastRefreshedAt: null,
-    refreshStartedAt: undefined,
   };
 }
 
@@ -192,27 +190,24 @@ function buildRefreshScope(startedAt: number): RefreshScope {
 function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
   const truncated = snap.resultsTruncated ?? false;
   const hadErrors = snap.fetchHadErrors ?? false;
-  setDashboardData("refreshStartedAt", snap.cleanRefreshScope?.startedAt ?? snap.refreshStartedAt);
   setResultsTruncated(truncated);
   setLastFetchHadErrors(hadErrors);
   setCleanRefreshScope(!truncated && !hadErrors ? (snap.cleanRefreshScope ?? null) : null);
 }
 
-/** Recheck scope and pin times after any asynchronous verification and on snapshot adoption. */
+function matchesCurrentScope(scope: RefreshScope): boolean {
+  if (!config.enableTracking || viewState.trackedItems.length === 0) return false;
+  const current = buildRefreshScope(scope.startedAt);
+  return current.searchKey === scope.searchKey &&
+    setsEqual(new Set(scope.repos.map((repo) => repo.toLowerCase())), new Set(current.repos));
+}
+
 function missingTrackedItems(
   issues: readonly Issue[],
   pullRequests: readonly PullRequest[],
   scope: RefreshScope,
 ): TrackedItem[] {
-  if (!config.enableTracking || viewState.trackedItems.length === 0) return [];
-
-  const currentScope = buildRefreshScope(scope.startedAt);
-  if (scope.searchKey !== currentScope.searchKey) return [];
-
   const fetchedRepos = new Set(scope.repos.map((repo) => repo.toLowerCase()));
-  // An import or another tab can change the repo set while retaining the pinned repo.
-  if (fetchedRepos.size === 0 || !setsEqual(fetchedRepos, new Set(currentScope.repos))) return [];
-
   const liveIssueIds = new Set(issues.map((i) => i.id));
   const livePrIds = new Set(pullRequests.map((p) => p.id));
   return viewState.trackedItems.filter((item) =>
@@ -222,23 +217,41 @@ function missingTrackedItems(
   );
 }
 
-function monitorsAllActivity(item: TrackedItem): boolean {
-  return config.monitoredRepos.some((r) => r.fullName.toLowerCase() === item.repoFullName.toLowerCase());
+// The view store syncs independently of IndexedDB. Invalidate pending closures
+// synchronously when another tab starts a refresh, regardless of clock or write order.
+const REFRESH_ID_KEY = "github-tracker:refresh-id";
+
+function beginRefresh(): string | null {
+  try {
+    const id = crypto.randomUUID();
+    localStorage.setItem(REFRESH_ID_KEY, id);
+    return id;
+  } catch {
+    return null;
+  }
 }
 
-function pruneTrackedItemsForCleanRefresh(
+function currentRefreshId(): string | null {
+  try {
+    return localStorage.getItem(REFRESH_ID_KEY);
+  } catch {
+    return null;
+  }
+}
+
+async function checkMissingPins(
   issues: readonly Issue[],
   pullRequests: readonly PullRequest[],
   scope: RefreshScope,
-): void {
-  const confirmed = new Set(scope.closedPinKeys);
-  const pruneKeys = new Set<string>();
-  for (const item of missingTrackedItems(issues, pullRequests, scope)) {
-    const key = `${item.type}:${item.id}`;
-    // Only monitor-all searches cover every open item in a repository.
-    if (monitorsAllActivity(item) || confirmed.has(key)) pruneKeys.add(key);
-  }
-  if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
+  refreshId: string | null,
+): Promise<void> {
+  if (!refreshId || refreshId !== currentRefreshId() || !matchesCurrentScope(scope)) return;
+  const seq = _pollFetchSeq;
+  const missing = missingTrackedItems(issues, pullRequests, scope);
+  if (!missing.length) return;
+  const closed = await fetchClosedPins(missing);
+  if (!closed.length || seq !== _pollFetchSeq || refreshId !== currentRefreshId()) return;
+  if (cleanRefreshScope() === scope && matchesCurrentScope(scope)) pruneClosedTrackedItems(closed);
 }
 
 // Jira state — module-level to persist across DashboardPage remounts (e.g., Settings → Dashboard navigation)
@@ -692,6 +705,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
     fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch || pollSeq !== _pollFetchSeq;
   // Captured before fetching: config or tracked items can change while the fetch is in flight.
   const requestedScope = untrack(() => buildRefreshScope(Date.now()));
+  const refreshId = beginRefresh();
   try {
     // Two-phase rendering: phase 1 callback fires with light issues + PRs
     // so the UI renders immediately. Phase 2 (enrichment + workflow runs)
@@ -721,7 +735,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
               KEYED,
             ),
           );
-          setDashboardData({ loading: false, lastRefreshedAt: new Date(), refreshStartedAt: requestedScope.startedAt });
+          setDashboardData({ loading: false, lastRefreshedAt: new Date() });
         });
       }
     }, force);
@@ -751,13 +765,6 @@ async function pollFetch(force = false): Promise<DashboardData> {
     }
 
     const isCompleteClean = !hasErrors && !(data.resultsTruncated ?? false);
-    const missing = isCompleteClean ? missingTrackedItems(data.issues, data.pullRequests, requestedScope) : [];
-    const toVerify = missing.filter((item) => !monitorsAllActivity(item));
-    if (toVerify.length > 0) {
-      requestedScope.closedPinKeys = await fetchClosedPinKeys(toVerify);
-      if (isStalePoll()) throw new StaleIdentityError();
-    }
-
     const now = new Date();
     const currentLogin = user()?.login ?? "";
     const previousIssues = unwrap(dashboardData.issues);
@@ -800,7 +807,7 @@ async function pollFetch(force = false): Promise<DashboardData> {
       setDashboardData("issues", reconcile(issues, KEYED));
       setDashboardData("pullRequests", reconcile(pullRequests, KEYED));
       setDashboardData("workflowRuns", reconcile(filteredRuns, KEYED));
-      setDashboardData({ loading: false, lastRefreshedAt: now, refreshStartedAt: requestedScope.startedAt });
+      setDashboardData({ loading: false, lastRefreshedAt: now });
     });
     if (_dashboardBodyCache.size > 0 && abandonedDepsMap().size === 0) {
       seedCachedDashboardBodies();
@@ -825,17 +832,10 @@ async function pollFetch(force = false): Promise<DashboardData> {
           }
         })();
       }
-      if (missing.length > 0) {
-        // Pin removals sync separately from the dashboard. A losing writer must not
-        // publish a removal, but unavailable snapshot storage shouldn't block cleanup.
-        const written = await writePromise;
-        const stored = written ? null : await loadSnapshot(snapshotLogin);
-        if (isStalePoll()) throw new StaleIdentityError();
-        const newer = (stored?.refreshStartedAt ?? 0) > requestedScope.startedAt;
-        if (!newer && cleanRefreshScope() === requestedScope) {
-          untrack(() => pruneTrackedItemsForCleanRefresh(issues, pullRequests, requestedScope));
-        }
-      }
+    }
+    if (isCompleteClean) {
+      await checkMissingPins(issues, pullRequests, requestedScope, refreshId);
+      if (isStalePoll()) throw new StaleIdentityError();
     }
     _targetedPushedEnrichmentDegraded = false;
     // Callers (backfill-error escalation, new-item detection) see only freshly fetched PRs.
@@ -864,7 +864,6 @@ function currentSnapshotState(): DashboardSnapshotState {
     pullRequests: unwrap(dashboardData.pullRequests),
     workflowRuns: unwrap(dashboardData.workflowRuns),
     lastRefreshedAt: dashboardData.lastRefreshedAt,
-    refreshStartedAt: dashboardData.refreshStartedAt,
     ...(truncated ? { resultsTruncated: true } : {}),
     ...(hadErrors ? { fetchHadErrors: true } : {}),
     ...(scope ? { cleanRefreshScope: { ...scope, repos: [...scope.repos] } } : {}),
@@ -1051,12 +1050,7 @@ export default function DashboardPage() {
     }
     const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
     const snapTime = snap.lastRefreshedAt?.getTime() || snap.savedAt || 0;
-    const startedAt = snap.cleanRefreshScope?.startedAt ?? snap.refreshStartedAt;
-    const currentStart = dashboardData.refreshStartedAt;
-    const older = startedAt !== undefined && currentStart !== undefined
-      ? startedAt < currentStart
-      : currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs;
-    if (older) {
+    if (currentRefreshedMs > 0 && snapTime > 0 && snapTime < currentRefreshedMs) {
       lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
       if (
         typeof document !== "undefined" &&
@@ -1076,10 +1070,6 @@ export default function DashboardPage() {
       setDashboardData("workflowRuns", reconcile(workflowRuns, KEYED));
       setDashboardData({ loading: false, lastRefreshedAt: snap.lastRefreshedAt });
     });
-    if (!snap.fetchHadErrors && !snap.resultsTruncated && snap.cleanRefreshScope) {
-      const adoptedScope = snap.cleanRefreshScope;
-      untrack(() => pruneTrackedItemsForCleanRefresh(snap.issues, snap.pullRequests, adoptedScope));
-    }
     markSeen(
       {
         issueIds: snap.issues.map((i) => i.id),
@@ -1099,6 +1089,9 @@ export default function DashboardPage() {
       _coordinator()?.markExternalRefresh(snap.lastRefreshedAt);
     }
     lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
+    if (!snap.fetchHadErrors && !snap.resultsTruncated && snap.cleanRefreshScope) {
+      await checkMissingPins(snap.issues, snap.pullRequests, snap.cleanRefreshScope, currentRefreshId());
+    }
   }
 
   // Narrow reactivity: extract authMethod so unrelated jira config changes don't recreate the client
@@ -1422,7 +1415,7 @@ export default function DashboardPage() {
     const hasUnappliedFreshRemoteRefresh = (): boolean => {
       if (isLeader() || lastRemoteRefreshAt <= lastAppliedRemoteRefreshAt) return false;
       const currentRefreshedMs = dashboardData.lastRefreshedAt?.getTime() ?? 0;
-      if (lastRemoteRefreshAt < (dashboardData.refreshStartedAt ?? currentRefreshedMs)) return false;
+      if (lastRemoteRefreshAt < currentRefreshedMs) return false;
       const elapsed = Date.now() - lastRemoteRefreshAt;
       const maxWindowMs = isBackgroundSyncEligible()
         ? 2 * bgIntervalSec() * 1000
@@ -1466,6 +1459,8 @@ export default function DashboardPage() {
     }
 
     if (!_hotCoordinator()) {
+      let hotPins: TrackedItem[] = [];
+      let hotRefreshId: string | null = null;
       _setHotCoordinator(createHotPollCoordinator(
         () => config.hotPollInterval,
         (prUpdates, runUpdates, fetchGeneration, epoch) => {
@@ -1496,24 +1491,20 @@ export default function DashboardPage() {
           // The debounced write costs one structured clone of the store per cycle
           // (a few ms at ~1000 items) and only fires while hot items are in flight.
           persistDashboardSnapshot();
-          // Prune tracked PRs that became closed/merged via hot poll.
-          // Clean full refreshes and clean follower snapshot adoption prune via
-          // pruneTrackedItemsForCleanRefresh, whereas hot poll receives terminal
-          // CLOSED/MERGED status updates directly.
-          if (config.enableTracking && viewState.trackedItems.length > 0 && prUpdates.size > 0) {
-            const pruneKeys = new Set<string>();
-            for (const [prId, update] of prUpdates) {
-              if (update.state === "CLOSED" || update.state === "MERGED") {
-                if (viewState.trackedItems.some(t => t.type === "pullRequest" && t.id === prId)) {
-                  pruneKeys.add(`pullRequest:${prId}`);
-                }
-              }
-            }
-            if (pruneKeys.size > 0) pruneClosedTrackedItems(pruneKeys);
+          // The hot query returns database IDs and terminal states directly.
+          if (config.enableTracking && hotRefreshId && hotRefreshId === currentRefreshId()) {
+            pruneClosedTrackedItems(hotPins.filter((pin) => {
+              const state = prUpdates.get(pin.id)?.state;
+              return state === "CLOSED" || state === "MERGED";
+            }));
           }
         },
         {
           onStart: (prDbIds, runIds) => {
+            hotRefreshId = currentRefreshId();
+            hotPins = viewState.trackedItems.filter((item) =>
+              item.source === "github" && item.type === "pullRequest" && prDbIds.has(item.id),
+            );
             if (!setsEqual(hotPollingPRIds(), prDbIds)) setHotPollingPRIds(prDbIds);
             if (!setsEqual(hotPollingRunIds(), runIds)) setHotPollingRunIds(runIds);
           },

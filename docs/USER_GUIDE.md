@@ -560,7 +560,7 @@ The Tracked tab lets you pin issues and PRs into a personal TODO list that you c
 
 **Reordering:** Use the chevron buttons on the left side of each row to move items up or down. Items slide smoothly into their new position.
 
-**Auto-removal** keeps the list up to date when issues close or PRs close or merge. For repositories where you monitor all activity, a complete refresh removes pins missing from the open results. For other selected and upstream repositories, the dashboard checks missing items directly with GitHub. Open items stay pinned even if you stop monitoring all activity or tracking a user. If a lookup fails, the pin stays until a later refresh can confirm closure. Partial and truncated refreshes keep pins. The hot poll can still remove closed or merged PRs within seconds.
+**Auto-removal** checks missing pins directly with GitHub after a complete refresh. A pin disappears only when GitHub confirms that the same issue or PR closed or merged. Open items stay pinned even when you change who you track, turn off monitor-all, or a repository is archived. If a lookup fails, the pin stays until a later refresh can confirm closure. The hot poll can also confirm closed or merged PRs within seconds.
 
 **Relationship to other features:** The Tracked tab bypasses the org/repo filter — it always shows all your pinned items regardless of which repo filter is active. Ignoring an item from the Issues or Pull Requests tab also removes it from the tracked list. The tracked list is preserved when tracking is disabled and restored when re-enabled.
 
