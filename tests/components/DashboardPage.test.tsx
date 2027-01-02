@@ -1837,6 +1837,29 @@ describe("DashboardPage — tracked tab", () => {
       expect(trackedIds()).toEqual([555]);
     });
 
+    it.each(["full", "targeted"])("checks a transferred issue at the location seen by a %s refresh", async (kind) => {
+      configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A, REPO_B] });
+      render(() => <DashboardPage />);
+      await capturedFetchAll!();
+      viewStore.trackItem(pin);
+      const lookup = mockClosedPin(pin.id);
+      const moved = { ...pin, repoFullName: REPO_B.fullName, number: 88 };
+      const live = { ...empty, issues: [makeIssue(moved)] };
+      if (kind === "targeted") {
+        capturedOnTargetedData!(live, [REPO_B.fullName], mockIdentityEpochValue);
+      } else {
+        vi.mocked(pollService.fetchAllData).mockResolvedValue(live);
+        await capturedFetchAll!();
+      }
+      expect(lookup).not.toHaveBeenCalled();
+      expect(viewStore.viewState.trackedItems[0]).toMatchObject(moved);
+      vi.mocked(pollService.fetchAllData).mockResolvedValue(empty);
+      await capturedFetchAll!();
+      expect(lookup.mock.calls[0][0]).toContain('repository(owner: "org", name: "repo-b")');
+      expect(lookup.mock.calls[0][0]).toContain("issue(number: 88)");
+      expect(trackedIds()).toEqual([]);
+    });
+
     it("sends no lookup when every pin appears in the refresh", async () => {
       configStore.updateConfig({ enableTracking: true, selectedRepos: [REPO_A] });
       vi.mocked(pollService.fetchAllData).mockResolvedValue({ ...empty, issues: [makeIssue(pin)] });

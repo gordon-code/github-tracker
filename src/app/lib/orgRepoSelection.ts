@@ -39,10 +39,12 @@ export function createOrgRepoSelection(opts: OrgRepoSelectionOptions): OrgRepoSe
 
   function toggleOrg(org: string) {
     const next = new Set(selectedOrgs());
-    if (next.delete(org)) {
+    const selected = [...next].find((name) => name.toLowerCase() === org.toLowerCase());
+    if (selected !== undefined) {
+      next.delete(selected);
       const remaining = new Set(selectedRepos());
       for (const r of opts.getAvailableRepos()) {
-        if (r.owner === org) remaining.delete(r.fullName);
+        if (r.owner.toLowerCase() === org.toLowerCase()) remaining.delete(r.fullName);
       }
       setSelectedRepos(remaining);
     } else {

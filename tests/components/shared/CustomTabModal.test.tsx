@@ -444,6 +444,35 @@ describe("CustomTabModal — scope accordion", () => {
     expect(arg.repoScope).toEqual([{ owner: "myorg", name: "repo1", fullName: "myorg/repo1" }]);
   });
 
+  it("toggles all repositories of a mixed-case owner as one organisation", () => {
+    render(() => (
+      <CustomTabModal
+        open={true}
+        onClose={vi.fn()}
+        availableOrgs={["Org", "org"]}
+        availableRepos={[
+          { owner: "Org", name: "first", fullName: "Org/first" },
+          { owner: "org", name: "second", fullName: "org/second" },
+        ]}
+      />
+    ));
+    fireEvent.input(screen.getByRole("textbox"), { target: { value: "Mixed case" } });
+    fireEvent.click(screen.getByRole("button", { name: /scope/i }));
+    const [owner] = screen.getAllByRole("checkbox", { name: /^org$/i });
+    const first = screen.getByRole("checkbox", { name: "first" });
+    const second = screen.getByRole("checkbox", { name: "second" });
+    fireEvent.click(second);
+    fireEvent.click(owner);
+    expect((first as HTMLInputElement).disabled).toBe(true);
+    expect((second as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getAllByRole("checkbox", { name: /^org$/i })).toHaveLength(1);
+    fireEvent.click(owner);
+    expect((first as HTMLInputElement).checked).toBe(false);
+    expect((second as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /create/i }));
+    expect(mockAddCustomTab.mock.calls[0][0]).toMatchObject({ orgScope: [], repoScope: [] });
+  });
+
   it("deselecting org removes repos from that org cascade", () => {
     // Render with two orgs
     const [open] = createSignal(true);

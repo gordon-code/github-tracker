@@ -3141,7 +3141,10 @@ function mergeTrackedUserResults(
 
 // Even monitor-all excludes archived repos. Check only missing pins, in at most
 // four batches at the 200-item tracking cap. Never infer closure from a failed lookup.
-export async function fetchClosedPins(pins: readonly TrackedItem[]): Promise<TrackedItem[]> {
+export async function fetchClosedPins(
+  pins: readonly TrackedItem[],
+  stillCurrent: () => boolean,
+): Promise<TrackedItem[]> {
   const client = getClient();
   if (!client) return [];
   const candidates = pins.slice(0, TRACKED_ITEMS_CAP).filter((pin) =>
@@ -3155,6 +3158,7 @@ export async function fetchClosedPins(pins: readonly TrackedItem[]): Promise<Tra
     rateLimit?: GraphQLRateLimit;
   };
   for (let start = 0; start < candidates.length; start += batchSize) {
+    if (start > 0 && !stillCurrent()) break;
     const quota = getGraphqlRateLimit();
     if (quota?.remaining === 0 && quota.resetAt.getTime() > Date.now()) break;
     if (isSecondaryRateLimited("graphql") || getClient() !== client) break;

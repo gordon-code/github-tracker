@@ -316,6 +316,28 @@ describe("initViewPersistence", () => {
     localStorageMock.setItem(VIEW_KEY, JSON.stringify({ ...currentOnDisk(), ...overrides }));
   }
 
+  it("keeps a pin for retry when saving its automatic removal fails", async () => {
+    await withViewPersistence(() => {
+      trackItem({ source: "github", type: "issue", id: 1, number: 1, repoFullName: "org/repo", title: "", addedAt: 1 });
+      flushViewPersistence();
+      const checked = [...viewState.trackedItems];
+      const write = vi.spyOn(localStorageMock, "setItem").mockImplementationOnce(() => {
+        throw new Error("QuotaExceededError");
+      });
+      try {
+        pruneClosedTrackedItems(checked);
+        vi.advanceTimersByTime(500);
+        expect(write).toHaveBeenCalledOnce();
+        expect(viewState.trackedItems).toEqual(checked);
+        expect(currentOnDisk().trackedItems).toEqual(checked);
+        pruneClosedTrackedItems(checked);
+        expect(currentOnDisk().trackedItems).toEqual([]);
+      } finally {
+        write.mockRestore();
+      }
+    });
+  });
+
   it("persists state changes to localStorage via createEffect", async () => {
     await withViewPersistence(async (dispose) => {
       setGlobalFilter("testorg", "testrepo");

@@ -10,7 +10,7 @@ import PullRequestsTab from "./PullRequestsTab";
 import TrackedTab from "./TrackedTab";
 import PersonalSummaryStrip from "./PersonalSummaryStrip";
 import { config, setConfig, getCustomTab, isBuiltinTab, isActionsBasedTab, isTabUnscoped, updateJiraConfig, type TrackedUser } from "../../stores/config";
-import { type TrackedItem, viewState, updateViewState, setSortPreference, pruneClosedTrackedItems, removeCustomTabState, untrackJiraItem, setTabFilter, IssueFiltersSchema, PullRequestFiltersSchema, ActionsFiltersSchema, pruneJiraCustomOrder, JIRA_CUSTOM_ORDER_SCOPE } from "../../stores/view";
+import { type TrackedItem, viewState, updateViewState, setSortPreference, pruneClosedTrackedItems, reconcileTrackedLocations, removeCustomTabState, untrackJiraItem, setTabFilter, IssueFiltersSchema, PullRequestFiltersSchema, ActionsFiltersSchema, pruneJiraCustomOrder, JIRA_CUSTOM_ORDER_SCOPE } from "../../stores/view";
 import DependenciesTab from "./DependenciesTab";
 import { isDependencyPr, expandBotLogins, needsBodyFallback, parseRenovateBody, type VersionInfo } from "../../lib/dependency-detection";
 import { isRepoExcludedFromDependencies } from "../../lib/dependency-exclusion";
@@ -198,28 +198,18 @@ function applySnapshotCompleteness(snap: DashboardSnapshotState): void {
 function matchesCurrentScope(scope: RefreshScope): boolean {
   if (!config.enableTracking || viewState.trackedItems.length === 0) return false;
   const current = buildRefreshScope(scope.startedAt);
-  return current.searchKey === scope.searchKey &&
-    setsEqual(new Set(scope.repos.map((repo) => repo.toLowerCase())), new Set(current.repos));
-}
-
-function missingTrackedItems(
-  issues: readonly Issue[],
-  pullRequests: readonly PullRequest[],
-  scope: RefreshScope,
-): TrackedItem[] {
-  const fetchedRepos = new Set(scope.repos.map((repo) => repo.toLowerCase()));
-  const liveIssueIds = new Set(issues.map((i) => i.id));
-  const livePrIds = new Set(pullRequests.map((p) => p.id));
-  return viewState.trackedItems.filter((item) =>
-    item.source === "github" && item.type !== "jiraIssue" &&
-    fetchedRepos.has(item.repoFullName.toLowerCase()) && scope.startedAt >= item.addedAt &&
-    !(item.type === "issue" ? liveIssueIds : livePrIds).has(item.id),
-  );
+  return current.searchKey === scope.searchKey && setsEqual(new Set(scope.repos), new Set(current.repos));
 }
 
 // The view store syncs independently of IndexedDB. Invalidate pending closures
 // synchronously when another tab starts a refresh, regardless of clock or write order.
 const REFRESH_ID_KEY = "github-tracker:refresh-id";
+let leadershipEpoch = 0;
+
+function pinCheckGuard(refreshId: string | null): () => boolean {
+  const leadership = leadershipEpoch;
+  return () => refreshId !== null && leadership === leadershipEpoch && refreshId === currentRefreshId();
+}
 
 function beginRefresh(): string | null {
   try {
@@ -237,21 +227,6 @@ function currentRefreshId(): string | null {
   } catch {
     return null;
   }
-}
-
-async function checkMissingPins(
-  issues: readonly Issue[],
-  pullRequests: readonly PullRequest[],
-  scope: RefreshScope,
-  refreshId: string | null,
-): Promise<void> {
-  if (!refreshId || refreshId !== currentRefreshId() || !matchesCurrentScope(scope)) return;
-  const seq = _pollFetchSeq;
-  const missing = missingTrackedItems(issues, pullRequests, scope);
-  if (!missing.length) return;
-  const closed = await fetchClosedPins(missing);
-  if (!closed.length || seq !== _pollFetchSeq || refreshId !== currentRefreshId()) return;
-  if (cleanRefreshScope() === scope && matchesCurrentScope(scope)) pruneClosedTrackedItems(closed);
 }
 
 // Jira state — module-level to persist across DashboardPage remounts (e.g., Settings → Dashboard navigation)
@@ -705,7 +680,8 @@ async function pollFetch(force = false): Promise<DashboardData> {
     fetchEpoch !== identityEpoch() || sessionEpoch !== _dashboardSessionEpoch || pollSeq !== _pollFetchSeq;
   // Captured before fetching: config or tracked items can change while the fetch is in flight.
   const requestedScope = untrack(() => buildRefreshScope(Date.now()));
-  const refreshId = beginRefresh();
+  const isCurrentRefresh = pinCheckGuard(beginRefresh());
+  const canUpdatePins = () => !isStalePoll() && isCurrentRefresh() && matchesCurrentScope(requestedScope);
   try {
     // Two-phase rendering: phase 1 callback fires with light issues + PRs
     // so the UI renders immediately. Phase 2 (enrichment + workflow runs)
@@ -833,9 +809,19 @@ async function pollFetch(force = false): Promise<DashboardData> {
         })();
       }
     }
-    if (isCompleteClean) {
-      await checkMissingPins(issues, pullRequests, requestedScope, refreshId);
-      if (isStalePoll()) throw new StaleIdentityError();
+    // Only the search that observed the omission can check it. Snapshot consumers
+    // receive pin updates through view persistence, without spending another request.
+    if (canUpdatePins()) {
+      const missing = reconcileTrackedLocations(data.issues, data.pullRequests);
+      if (isCompleteClean && missing.length) {
+        const repos = new Set(requestedScope.repos);
+        const candidates = missing.filter((pin) =>
+          repos.has(pin.repoFullName.toLowerCase()) && pin.addedAt <= requestedScope.startedAt,
+        );
+        const closed = await fetchClosedPins(candidates, canUpdatePins);
+        if (isStalePoll()) throw new StaleIdentityError();
+        if (canUpdatePins() && cleanRefreshScope() === requestedScope) pruneClosedTrackedItems(closed);
+      }
     }
     _targetedPushedEnrichmentDegraded = false;
     // Callers (backfill-error escalation, new-item detection) see only freshly fetched PRs.
@@ -970,6 +956,10 @@ function handleTargetedData(data: DashboardData, affectedRepos: string[], epoch:
     setDashboardData("workflowRuns", reconcile(mergedRuns, KEYED));
   });
 
+  if (config.enableTracking && viewState.trackedItems.length) {
+    reconcileTrackedLocations(data.issues, data.pullRequests);
+  }
+
   const targetedBackfillErrors = data.errors.filter(isBackfillError);
   pushApiErrors(data.errors.filter((err) => !isBackfillError(err)));
   if (
@@ -1089,9 +1079,6 @@ export default function DashboardPage() {
       _coordinator()?.markExternalRefresh(snap.lastRefreshedAt);
     }
     lastAppliedRemoteRefreshAt = Math.max(lastAppliedRemoteRefreshAt, targetAt);
-    if (!snap.fetchHadErrors && !snap.resultsTruncated && snap.cleanRefreshScope) {
-      await checkMissingPins(snap.issues, snap.pullRequests, snap.cleanRefreshScope, currentRefreshId());
-    }
   }
 
   // Narrow reactivity: extract authMethod so unrelated jira config changes don't recreate the client
@@ -1460,7 +1447,7 @@ export default function DashboardPage() {
 
     if (!_hotCoordinator()) {
       let hotPins: TrackedItem[] = [];
-      let hotRefreshId: string | null = null;
+      let canPruneHotPins = () => false;
       _setHotCoordinator(createHotPollCoordinator(
         () => config.hotPollInterval,
         (prUpdates, runUpdates, fetchGeneration, epoch) => {
@@ -1492,7 +1479,7 @@ export default function DashboardPage() {
           // (a few ms at ~1000 items) and only fires while hot items are in flight.
           persistDashboardSnapshot();
           // The hot query returns database IDs and terminal states directly.
-          if (config.enableTracking && hotRefreshId && hotRefreshId === currentRefreshId()) {
+          if (config.enableTracking && canPruneHotPins()) {
             pruneClosedTrackedItems(hotPins.filter((pin) => {
               const state = prUpdates.get(pin.id)?.state;
               return state === "CLOSED" || state === "MERGED";
@@ -1501,7 +1488,7 @@ export default function DashboardPage() {
         },
         {
           onStart: (prDbIds, runIds) => {
-            hotRefreshId = currentRefreshId();
+            canPruneHotPins = pinCheckGuard(currentRefreshId());
             hotPins = viewState.trackedItems.filter((item) =>
               item.source === "github" && item.type === "pullRequest" && prDbIds.has(item.id),
             );
@@ -1568,6 +1555,7 @@ export default function DashboardPage() {
       onBecomeLeader: () => {
         lastRemoteRefreshAt = 0;
       },
+      onLoseLeader: () => { leadershipEpoch++; },
       getHeartbeatTimeoutMs: () =>
         Math.max(3 * HEARTBEAT_INTERVAL_MS, Math.round((3 * bgIntervalSec() * 1000) / 5)),
       getLogin: () => user()?.login,

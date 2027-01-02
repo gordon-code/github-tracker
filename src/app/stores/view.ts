@@ -712,6 +712,32 @@ export function pruneJiraCustomOrder(activeJiraKeys: Set<string>): void {
   );
 }
 
+type LiveItem = { id: number; repoFullName: string; number: number };
+
+/** Update the repository and number of transferred items and return pins absent from this search. */
+export function reconcileTrackedLocations(issues: readonly LiveItem[], pullRequests: readonly LiveItem[]): TrackedItem[] {
+  const byType = {
+    issue: new Map(issues.map((item) => [item.id, item])),
+    pullRequest: new Map(pullRequests.map((item) => [item.id, item])),
+  };
+  const live = (pin: TrackedItem) => pin.source === "github" && pin.type !== "jiraIssue"
+    ? byType[pin.type].get(pin.id)
+    : undefined;
+  const moved = (pin: TrackedItem) => {
+    const item = live(pin);
+    return item && (item.repoFullName !== pin.repoFullName || item.number !== pin.number) ? item : undefined;
+  };
+  if (viewState.trackedItems.some(moved)) {
+    viewPersistence.updateStoredField("trackedItems", unwrap(viewState.trackedItems), (items) =>
+      items.map((pin) => {
+        const item = moved(pin);
+        return item ? { ...pin, repoFullName: item.repoFullName, number: item.number } : pin;
+      }),
+    );
+  }
+  return viewState.trackedItems.filter((pin) => pin.source === "github" && pin.type !== "jiraIssue" && !live(pin));
+}
+
 /** Match the pin checked by the request, even if the item has since been pinned again.
  * Legacy pins without a UUID must still be the same in-memory object. */
 export function pruneClosedTrackedItems(confirmed: readonly TrackedItem[]): void {
@@ -720,7 +746,9 @@ export function pruneClosedTrackedItems(confirmed: readonly TrackedItem[]): void
     ? `${item.type}:${item.id}:${item.pinId}`
     : unwrap(item);
   const closed = new Set(confirmed.map(identity));
-  setViewState("trackedItems", (items) => items.filter((item) => !closed.has(identity(item))));
+  viewPersistence.updateStoredField("trackedItems", unwrap(viewState.trackedItems), (items) =>
+    items.filter((item) => !closed.has(identity(item))),
+  );
 }
 
 /**
