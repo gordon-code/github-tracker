@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.4...github-tracker@0.5.0) (2027-01-02)
+
+
+### Features
+
+* **merge-queue:** show merge queue badge on pull request rows ([#235](https://github.com/gordon-code/github-tracker/issues/235)) ([16ac277](https://github.com/gordon-code/github-tracker/commit/16ac2777311aef6bb4f6f83d0b135856ab25f8b7))
+
+
+### Bug Fixes
+
+* **dashboard:** preserve tracked items across partial loads and repo reselection ([#237](https://github.com/gordon-code/github-tracker/issues/237)) ([744558b](https://github.com/gordon-code/github-tracker/commit/744558b22671ddf8c7ac50d5f8856bbe8cd21dba))
+* **dashboard:** preserves pins when the refresh scope changes ([#243](https://github.com/gordon-code/github-tracker/issues/243)) ([af90b57](https://github.com/gordon-code/github-tracker/commit/af90b575d2a404dcf7b34c1e43d598204e025c59))
+* **deps:** update all non-major dependencies ([#231](https://github.com/gordon-code/github-tracker/issues/231)) ([e4b55eb](https://github.com/gordon-code/github-tracker/commit/e4b55eba7d35dfbac62d9461a2841f196bc21153))
+* **deps:** update dependency ws to v8.23.4 [security] ([#239](https://github.com/gordon-code/github-tracker/issues/239)) ([7556cc9](https://github.com/gordon-code/github-tracker/commit/7556cc96fdd5d0b1a7db1d8e24cf53cb328aaaa7))
+
 ## [0.4.4](https://github.com/gordon-code/github-tracker/compare/github-tracker@0.4.3...github-tracker@0.4.4) (2026-12-28)
 
 
